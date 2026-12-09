@@ -143,13 +143,11 @@ fn append_details(
 
 fn media_fields(source: &reader::Source) -> [String; 2] {
     use crate::audio::AudioFormat;
-    let format = source.format();
-    let bits_per_channel = match format {
-        AudioFormat::Dsd(dsd) => u64::from(dsd.rate.hz()),
-        AudioFormat::Pcm(pcm) => u64::from(pcm.rate) * u64::from(pcm.bits),
+    let rate = match source.format() {
+        AudioFormat::Dsd(dsd) => dsd.rate.hz(),
+        AudioFormat::Pcm(pcm) => pcm.rate,
     };
-    let bitrate = bits_per_channel * u64::from(format.channels());
-    [source.container().into(), bitrate.to_string()]
+    [source.container().into(), rate.to_string()]
 }
 
 fn parse_track(path: &str, number: &str) -> Result<TrackRef> {
@@ -192,7 +190,7 @@ impl Bridge {
                 let tracks = import(paths)?;
                 let mut reply = vec![
                     match *action {
-                        "IMPORT_DETAIL" => "MEDIA_DETAIL",
+                        "IMPORT_DETAIL" => "RATE_DETAIL",
                         "IMPORT" => "ENTRIES",
                         _ => "TRACKS",
                     }
@@ -209,7 +207,7 @@ impl Bridge {
                 Ok(reply)
             }
             ["DETAILS", entries @ ..] if entries.len() % 2 == 0 => {
-                let mut reply = vec!["MEDIA_DETAIL".into()];
+                let mut reply = vec!["RATE_DETAIL".into()];
                 for entry in entries.chunks_exact(2) {
                     let track = parse_track(entry[0], entry[1])?;
                     let source =
@@ -218,10 +216,10 @@ impl Bridge {
                 }
                 Ok(reply)
             }
-            ["MEDIA_INFO", path, number] => {
+            ["MEDIA_RATE", path, number] => {
                 let track = parse_track(path, number)?;
                 let source = reader::open(&track).with_context(|| format!("reading {track}"))?;
-                let mut reply = vec!["MEDIA_INFO".into()];
+                let mut reply = vec!["MEDIA_RATE".into()];
                 reply.extend(media_fields(&source));
                 Ok(reply)
             }
@@ -433,7 +431,7 @@ pub fn run() -> Result<()> {
                     "IMPORT"
                         | "IMPORT_DETAIL"
                         | "DETAILS"
-                        | "MEDIA_INFO"
+                        | "MEDIA_RATE"
                         | "SOURCE"
                         | "ARTWORK"
                         | "QUEUE"
@@ -463,25 +461,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn playlist_media_reports_source_bits_instead_of_carrier_bits() {
+    fn playlist_media_reports_source_sample_rates() {
         let folder = crate::test_dir::tempdir().unwrap();
         let dsf = folder.path().join("stereo.dsf");
-        std::fs::write(&dsf, reader::dsf::tests::dsf_file(8, 64, 1)).unwrap();
+        let mut sample = reader::dsf::tests::dsf_file(8, 64, 1);
+        std::fs::write(&dsf, &sample).unwrap();
+        let dsd256 = folder.path().join("dsd256.dsf");
+        sample[56..60].copy_from_slice(&11_289_600_u32.to_le_bytes());
+        std::fs::write(&dsd256, sample).unwrap();
         let flac = folder.path().join("stereo.flac");
         let mut header = b"fLaC\x80\x00\x00\x22".to_vec();
         header.extend(reader::flac::tests::streaminfo(96_000, 24, 2, 96_000));
         std::fs::write(&flac, header).unwrap();
 
         let mut bridge = Bridge::default();
-        for (file, kind, bitrate) in [(dsf, "DSF", "5644800"), (flac, "FLAC", "4608000")] {
+        for (file, kind, rate) in [
+            (dsf, "DSF", "2822400"),
+            (dsd256, "DSF", "11289600"),
+            (flac, "FLAC", "96000"),
+        ] {
             let path = file.to_str().unwrap();
             let reply = bridge.request(&["IMPORT_DETAIL", path]).unwrap();
-            assert_eq!(reply[0], "MEDIA_DETAIL");
+            assert_eq!(reply[0], "RATE_DETAIL");
             assert_eq!(reply.len(), 20);
-            assert_eq!(&reply[18..], &[kind, bitrate]);
+            assert_eq!(&reply[18..], &[kind, rate]);
             assert_eq!(
-                bridge.request(&["MEDIA_INFO", path, ""]).unwrap(),
-                ["MEDIA_INFO", kind, bitrate]
+                bridge.request(&["MEDIA_RATE", path, ""]).unwrap(),
+                ["MEDIA_RATE", kind, rate]
             );
         }
     }

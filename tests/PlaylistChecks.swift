@@ -122,7 +122,20 @@ struct PlaylistChecks {
 
         try await checkColdResume(in: folder)
         try checkArtworkAndAlbumOrder(in: folder)
+        try checkSampleRateLabels()
         print("Playlist, artwork, and playback-state checks passed")
+    }
+
+    private static func checkSampleRateLabels() throws {
+        let decimal = FloatingPointFormatStyle<Double>.number.precision(.fractionLength(1))
+        let dsd256 = MediaInfo(fileType: "DSF", rate: "11289600")
+        let dsd64 = MediaInfo(fileType: "SACD", rate: "2822400")
+        precondition(dsd256?.sampleRateLabel == 11.2.formatted(decimal) + " MHz")
+        precondition(dsd64?.sampleRateLabel == 2.8.formatted(decimal) + " MHz")
+        precondition(MediaInfo(fileType: "FLAC", rate: "96000")?.sampleRateLabel == "96 kHz")
+        let old = Data(#"{"fileType":"DSF","bitsPerSecond":22579200}"#.utf8)
+        let legacy = try JSONDecoder().decode(MediaInfo.self, from: old)
+        precondition(legacy.fileType == "DSF" && legacy.sampleRateHz == nil)
     }
 
     @MainActor private static func checkColdResume(in folder: URL) async throws {

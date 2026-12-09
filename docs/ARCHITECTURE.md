@@ -9,8 +9,8 @@ The native SwiftUI app bundles a single long-lived Rust helper. SwiftUI manages 
 | Request | Responsibility |
 | --- | --- |
 | `DEVICES` | Enumerate Core Audio devices by UID and name without selecting a playback target. |
-| `IMPORT_DETAIL` / `DETAILS` | Resolve a deliberate import or reread metadata for exact track references. Return tags, media type, and source audio bitrate. |
-| `MEDIA_INFO` | Read media type and source audio bitrate when an older playlist entry lacks them. |
+| `IMPORT_DETAIL` / `DETAILS` | Resolve a deliberate import or reread metadata for exact track references. Return tags, media type, and source sample rate. |
+| `MEDIA_RATE` | Read media type and source sample rate when an older playlist entry lacks them. |
 | `SOURCE` | Resolve the playlist entry to its media file for Finder, following the FILE reference of a cue track. |
 | `ARTWORK` | Read the selected recording's embedded cover on demand and return hex-encoded bytes and the path of the underlying audio file for a cue entry. |
 | `QUEUE` | Replace the ordered queue. Each entry contains its path, optional source track number, and optional index of a surviving occurrence in the previous queue. |
@@ -35,7 +35,7 @@ Swift requests artwork for the visible recording. ID3 PIC/APIC and FLAC PICTURE 
 
 Each playlist occurrence has a UUID separate from the underlying file path and source track number. A repeat import or queue insertion can contain another occurrence of the same recording. SACD and cue entries group by source file. Audio files group by the combination of album folder, album title, and tagged album artist. Recognizable disc subfolders of one tagged album share the enclosing album folder. Imports sort affected sections by disc and track number, with stable order for ties. The album menu uses the same sort. Playlist sections follow adjacent tracks so manual ordering stays meaningful.
 
-Playlist rows show the same disc and track numbers used for sorting, plus media type and audio bitrate. The bitrate is the raw source rate across all channels, before compression and transport overhead. When a saved row lacks media information, the app reads it on demand from the referenced file.
+Playlist rows show the same disc and track numbers used for sorting, plus media type and source sample rate. DSD rows use MHz, with 11.2 MHz for DSD256 and 2.8 MHz for DSD64. PCM rows use kHz. When a saved row lacks the sample rate, the app reads it on demand from the referenced file.
 
 Playing a playlist track uses that playlist as the initial queue. Editing that playlist updates the linked queue in place. Explicit queue edits or album-only playback produce an independent queue. The worker resolves edits against the occurrence that is actually playing. Removing that occurrence ends playback and releases the DAC.
 

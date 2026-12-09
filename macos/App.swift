@@ -298,9 +298,9 @@ private struct TrackRow: View {
     @StateObject private var loaded = TrackRowMedia()
 
     private var details: String {
-        let media = track.media ?? loaded.info
+        let media = track.media?.sampleRateHz == nil ? loaded.info ?? track.media : track.media
         return ["Disc \(track.discIndex)", track.trackIndex.map { "Track \($0)" },
-                media?.fileType ?? track.fallbackFileType, media?.bitrateLabel]
+                media?.fileType ?? track.fallbackFileType, media?.sampleRateLabel]
             .compactMap { $0 }.joined(separator: " · ")
     }
 
@@ -316,11 +316,11 @@ private struct TrackRow: View {
                     Text(credit.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
                 }
                 Text(details).font(.caption).foregroundStyle(.secondary)
-                    .monospacedDigit().help("Source audio bitrate before compression or transport")
+                    .monospacedDigit().help("Source sample rate")
             }
         }.padding(.vertical, 3)
             .task(id: track.id) {
-                guard track.media == nil, !Task.isCancelled else { return }
+                guard track.media?.sampleRateHz == nil, !Task.isCancelled else { return }
                 let info = await MediaInfo.read(track, through: backend)
                 if !Task.isCancelled { loaded.info = info }
             }

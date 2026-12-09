@@ -63,24 +63,28 @@ struct Recording: Identifiable, Codable {
 
 struct MediaInfo: Codable {
     let fileType: String
-    let bitsPerSecond: UInt64
+    let sampleRateHz: UInt32?
 
-    init?(fileType: String, bitrate: String) {
-        guard !fileType.isEmpty, let bitsPerSecond = UInt64(bitrate), bitsPerSecond > 0 else { return nil }
+    init?(fileType: String, rate: String) {
+        guard !fileType.isEmpty, let sampleRateHz = UInt32(rate), sampleRateHz > 0 else { return nil }
         self.fileType = fileType
-        self.bitsPerSecond = bitsPerSecond
+        self.sampleRateHz = sampleRateHz
     }
 
-    var bitrateLabel: String {
-        let scale = bitsPerSecond >= 1_000_000 ? 1_000_000.0 : 1_000.0
-        let rate = (Double(bitsPerSecond) / scale).formatted(.number.precision(.fractionLength(0...2)))
-        return rate + (bitsPerSecond >= 1_000_000 ? " Mb/s" : " kb/s")
+    var sampleRateLabel: String? {
+        guard let sampleRateHz else { return nil }
+        if ["DSF", "DSDIFF", "SACD"].contains(fileType) {
+            // DSD256 is commonly displayed as 11.2 MHz. Keep the exact rate for playback info.
+            let mhz = sampleRateHz == 11_289_600 ? 11.2 : Double(sampleRateHz) / 1_000_000
+            return mhz.formatted(.number.precision(.fractionLength(1))) + " MHz"
+        }
+        return (Double(sampleRateHz) / 1000).formatted(.number.precision(.fractionLength(0...3))) + " kHz"
     }
 
     static func read(_ track: Recording, through backend: Backend) async -> Self? {
-        guard let reply = try? await backend.request(["MEDIA_INFO", track.path, track.trackNumber]),
-              reply.count == 3, reply[0] == "MEDIA_INFO" else { return nil }
-        return Self(fileType: reply[1], bitrate: reply[2])
+        guard let reply = try? await backend.request(["MEDIA_RATE", track.path, track.trackNumber]),
+              reply.count == 3, reply[0] == "MEDIA_RATE" else { return nil }
+        return Self(fileType: reply[1], rate: reply[2])
     }
 }
 

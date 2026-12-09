@@ -8,7 +8,7 @@ The source checkout is on `macos-gui`, based on `1701fd0`. At the start of this 
 | --- | --- |
 | Artwork | Embedded DSF and DSDIFF ID3 and FLAC PICTURE artwork. Scoped sidecar lookup for audio files, cue sheets, SACD images, and multi-disc album folders. Thumbnails are generated on demand with ImageIO. |
 | Classical metadata | Album artist, composer, conductor, orchestra or ensemble, soloist, work, movement and movement number, disc number, track number, date, and genre where supplied. Existing playlists can reread metadata in place. |
-| Albums | Adjacent playlist tracks are grouped by folder and album. Imports sort affected albums by disc and track number. The album menu also sorts the selected section. Playlist rows show disc, track, file type, and source audio bitrate. The track context menu reveals the media file in Finder. |
+| Albums | Adjacent playlist tracks are grouped by folder and album. Imports sort affected albums by disc and track number. The album menu also sorts the selected section. Playlist rows show disc, track, file type, and source sample rate. The track context menu reveals the media file in Finder. |
 | Queue | Separate playback queue view with play, reorder, remove, and clear actions. Tracks and albums can play next or append during playback. Repeat supports off, track, and queue. |
 | State | The playlist selection, queue, repeat mode, output UID, track, and position persist. Playback resumes only on an explicit action. For old playlists, missing new metadata and playback fields are valid. |
 | Appearance | The app and its native panels use dark mode. The UI emphasizes usable controls and track information. |
@@ -22,7 +22,7 @@ The playback worker owns queue advancement and the DAC. Swift owns playlist pers
 - The app ran Bin Hu's *Prelude* on the Cayin RU7 as stereo DSD256, using native USB at 352,800 Hz. After pause and Quit, relaunch restored the output UID, queue, and the 0:04 bookmark while stopped. The explicit Resume button returned to DSD256 around 0:04. Stop returned the transport to idle. Play Next inserted a duplicate track immediately after the playing occurrence while the native playback clock continued.
 - The no-hardware startup check observed only `HELLO` and `DEVICES` before user input, and checked the explicit resume offset and the final checkpoint written on Quit. The repeat advancement policy is covered by a Rust test.
 - The playlist checks cover separate folders with matching album tags and Finder source resolution for audio files, cue tracks, and SACD images. In the rebuilt app, the saved *Ciaccona* entries appeared in two folder-based sections, and **Reveal in Finder** selected the original DSD256 *Adagio* file.
-- The disc-and-track sort passed the Swift playlist checks, including sorting a manually reordered album and importing into an existing album section. Rust's 148 tests passed with source bitrate coverage for DSF and FLAC. The rebuilt app displayed **Disc 1 · Track 2 · DSF · 22.58 Mb/s** for the saved *Adagio*.
+- The disc-and-track sort passed the Swift playlist checks, including sorting a manually reordered album and importing into an existing album section. Sample-rate checks cover DSD64, DSD256, and FLAC PCM. Saved entries from the previous display update their sample rate on demand.
 - The validated CLI at `target/release/dsd-rust` has SHA-256 `f990a4c6583962355a2c55a8a42005ad1aef78f44bfd2e7e598a5fb275da0d4d`, identical to the pre-session hash.
 
 ## Limits and handoff
