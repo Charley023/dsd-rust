@@ -38,6 +38,8 @@ Swift requests artwork for the visible recording. ID3 PIC/APIC and FLAC PICTURE 
 
 Each playlist occurrence has a UUID separate from the underlying file path and source track number. A repeat import or queue insertion can contain another occurrence of the same recording. SACD and cue entries group by source file. Audio files group by the combination of album folder, album title, and tagged album artist. Recognizable disc subfolders of one tagged album share the enclosing album folder. Imports sort affected sections by disc and track number, with stable order for ties. The album menu uses the same sort. Playlist sections follow adjacent tracks so manual ordering stays meaningful.
 
+Album headings are regular scrolling rows. The chevron on the left hides or shows the associated tracks. Collapse state belongs to the window and does not affect the saved playlist or playback queue.
+
 Playlist rows show the same disc and track numbers used for sorting, plus media type and source sample rate. DSD rows use MHz, with 11.2 MHz for DSD256 and 2.8 MHz for DSD64. PCM rows use kHz. When a saved row lacks the sample rate, the app reads it on demand from the referenced file.
 
 Double-clicking a playlist track replaces the queue with the clicked track and the tracks below it in that album section, then starts at the clicked track. The album menu can also play the entire section. Both actions create an independent queue. Starting a track with the transport Play button or the track's **Play track** menu action uses the full playlist as a linked queue. The worker resolves edits to a linked queue against the occurrence that is actually playing. Removing that occurrence ends playback and releases the DAC.

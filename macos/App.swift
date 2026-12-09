@@ -44,6 +44,24 @@ private final class PlaylistEditor: ObservableObject {
     @Published var confirmingDelete = false
     @Published var dropTarget = false
     @Published var showingQueue = false
+    @Published private var collapsedAlbumAnchors: Set<UUID> = []
+
+    func isCollapsed(_ album: AlbumGroup) -> Bool {
+        album.tracks.contains { collapsedAlbumAnchors.contains($0.id) }
+    }
+
+    func toggleAlbum(_ album: AlbumGroup) {
+        let anchors = collapsedAlbumAnchors.intersection(album.ids)
+        if anchors.isEmpty {
+            collapsedAlbumAnchors.insert(album.id)
+        } else {
+            collapsedAlbumAnchors.subtract(anchors)
+        }
+    }
+}
+
+private extension AlbumGroup {
+    var headingID: String { id.uuidString }
 }
 
 struct PlayerWindow: View {
@@ -184,8 +202,9 @@ struct PlayerWindow: View {
                 Text("Drop files here to add tracks.").foregroundStyle(.secondary).padding(.horizontal)
             }
             List(selection: Binding(get: { player.selection }, set: player.selectTrack)) {
-                ForEach(Array(player.albums.enumerated()), id: \.element.id) { index, album in
-                    Section {
+                ForEach(Array(player.albums.enumerated()), id: \.element.headingID) { index, album in
+                    albumHeading(album, index: index)
+                    if !editor.isCollapsed(album) {
                         ForEach(album.tracks) { row in
                             TrackRow(track: row, playing: player.playingRecording?.id == row.id,
                                      backend: player.backend)
@@ -199,30 +218,6 @@ struct PlayerWindow: View {
                                     Button("Reveal in Finder") { player.revealInFinder(row) }
                                 }
                         }
-                    } header: {
-                        HStack {
-                            Text(album.title).font(.headline).textCase(nil)
-                            Spacer(minLength: 5)
-                            Menu {
-                                Button("Play album") { player.playAlbum(album) }.disabled(!player.hasOutput)
-                                Button("Play album next") { player.addToQueue(album.tracks, next: true) }
-                                Button("Add album to queue") { player.addToQueue(album.tracks, next: false) }
-                                Menu("Copy album to playlist") {
-                                    ForEach(player.saved.lists) { list in
-                                        Button(list.name) { player.copyAlbum(album, to: list.id) }
-                                    }
-                                }
-                                Divider()
-                                Button("Sort by Disc and Track") { player.sortAlbum(album.id) }
-                                    .disabled(album.tracks.count < 2)
-                                Button("Move album up") { player.moveAlbum(album.id, by: -1) }.disabled(index == 0)
-                                Button("Move album down") { player.moveAlbum(album.id, by: 1) }
-                                    .disabled(index + 1 == player.albums.count)
-                                Button("Remove album from playlist", role: .destructive) { player.removeAlbum(album) }
-                            } label: { Image(systemName: "ellipsis.circle") }
-                            .accessibilityLabel("Album actions")
-                            .menuStyle(.borderlessButton).fixedSize()
-                        }
                     }
                 }
             }
@@ -233,6 +228,44 @@ struct PlayerWindow: View {
                 control("Remove track", "minus", disabled: selectedIndex == nil) { player.removeSelection() }
             }.padding([.horizontal, .bottom], 8)
         }.frame(minWidth: 250, maxWidth: 345)
+    }
+
+    private func albumHeading(_ album: AlbumGroup, index: Int) -> some View {
+        let collapsed = editor.isCollapsed(album)
+        return HStack(spacing: 6) {
+            Button { editor.toggleAlbum(album) } label: {
+                Image(systemName: collapsed ? "chevron.right" : "chevron.down")
+                    .font(.caption.weight(.semibold))
+                    .frame(width: 20, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel((collapsed ? "Expand " : "Collapse ") + album.title)
+            .help(collapsed ? "Expand album" : "Collapse album")
+            Text(album.title).font(.headline)
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 5)
+            Menu {
+                Button("Play album") { player.playAlbum(album) }.disabled(!player.hasOutput)
+                Button("Play album next") { player.addToQueue(album.tracks, next: true) }
+                Button("Add album to queue") { player.addToQueue(album.tracks, next: false) }
+                Menu("Copy album to playlist") {
+                    ForEach(player.saved.lists) { list in
+                        Button(list.name) { player.copyAlbum(album, to: list.id) }
+                    }
+                }
+                Divider()
+                Button("Sort by Disc and Track") { player.sortAlbum(album.id) }
+                    .disabled(album.tracks.count < 2)
+                Button("Move album up") { player.moveAlbum(album.id, by: -1) }.disabled(index == 0)
+                Button("Move album down") { player.moveAlbum(album.id, by: 1) }
+                    .disabled(index + 1 == player.albums.count)
+                Button("Remove album from playlist", role: .destructive) { player.removeAlbum(album) }
+            } label: { Image(systemName: "ellipsis.circle") }
+            .accessibilityLabel("Album actions")
+            .menuStyle(.borderlessButton).fixedSize()
+        }
+        .padding(.vertical, 4)
     }
 
     private var detailsPane: some View {
