@@ -19,7 +19,9 @@ use crate::output::stream::PlaybackState;
 use crate::output::usb::descriptors::NativeDsd;
 use crate::output::usb::device::{Dac, Held};
 use crate::output::usb::stream::NativeStream;
-use crate::player::{DeviceInfo, PARK, PREFILL_TIMEOUT, Progress, Target, TrackInfo, seek_to};
+use crate::player::{
+    DeviceInfo, PARK, PREFILL_TIMEOUT, Progress, SeekPosition, Target, TrackInfo, seek_to,
+};
 use crate::reader::tags::TrackTags;
 use crate::reader::{self, DsdSource, TrackRef};
 
@@ -285,14 +287,14 @@ impl NativeSession {
         self.state.paused.load(Ordering::Relaxed)
     }
 
-    /// Move the play position by `delta` seconds, clamped to the file.
+    /// Move to a position within the recording.
     ///
     /// The engine sends DSD silence throughout, so the DAC keeps lock across the jump and
     /// the seek costs it no relock.
-    pub fn seek(&self, delta: f64) -> Result<()> {
+    pub fn seek(&self, position: SeekPosition) -> Result<()> {
         self.state.seeking.store(true, Ordering::Relaxed);
         self.feed.seeking.store(true, Ordering::Relaxed);
-        let result = self.reposition(delta);
+        let result = self.reposition(position);
         self.feed.seeking.store(false, Ordering::Relaxed);
         self.await_prefill();
         self.state.seeking.store(false, Ordering::Relaxed);
@@ -301,17 +303,17 @@ impl NativeSession {
 
     /// Take the source from the parked reader, move it, and drop the queue that was filled
     /// from the old position, moving the counters with it.
-    fn reposition(&self, delta: f64) -> Result<()> {
-        let target = seek_to(
+    fn reposition(&self, position: SeekPosition) -> Result<()> {
+        let target = position.target(
             self.elapsed(),
-            delta,
             f64::from(self.info.format.rate.hz()) / 8.0,
             self.info.bytes_per_channel,
         );
+        let slot = native::BYTES_PER_SUBSLOT as u64;
         let mut source = self.source.lock().unwrap_or_else(PoisonError::into_inner);
-        let reached = source.seek(target)?;
+        let reached = source.seek(target / slot * slot)?;
         self.state.drop_queued();
-        let frames = reached / native::BYTES_PER_SUBSLOT as u64;
+        let frames = reached / slot;
         self.state.frames_played.store(frames, Ordering::Relaxed);
         self.feed.frames_written.store(frames, Ordering::Relaxed);
         self.feed.finished.store(false, Ordering::Relaxed);

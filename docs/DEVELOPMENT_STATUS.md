@@ -11,6 +11,7 @@ The source checkout is on `macos-gui`, based on `1701fd0`. At the start of this 
 | Albums | Adjacent playlist tracks are grouped by folder and album. Imports sort affected albums by disc and track number. The album menu also sorts the selected section. Playlist rows show disc, track, file type, and source sample rate. The track context menu reveals the media file in Finder. |
 | Queue | Double-clicking a playlist track replaces the queue and plays from that track through the end of its album section. The queue view supports play, reorder, remove, and clear. Tracks and albums can play next or append during playback. Repeat supports off, track, and queue. |
 | State | The playlist selection, queue, repeat mode, output UID, track, and position persist. Playback resumes only on an explicit action. For old playlists, missing new metadata and playback fields are valid. |
+| Seeking | Click the progress bar to jump or drag to preview a timestamp before seeking on release. Seeking preserves the current playing or paused state. |
 | Appearance | The app and its native panels use dark mode. The UI emphasizes usable controls and track information. |
 
 The playback worker owns queue advancement and the DAC. Swift owns playlist persistence and maps queue edits by occurrence ID. Resume seeks before the output starts. It initializes progress and prefill from the landed frame. The USB transfer implementation and audio packing remain at the existing design.
@@ -23,6 +24,7 @@ The playback worker owns queue advancement and the DAC. Swift owns playlist pers
 - The no-hardware startup check observed only `HELLO` and `DEVICES` before user input, and checked the explicit resume offset and the final checkpoint written on Quit. The repeat advancement policy is covered by a Rust test.
 - The playlist checks cover separate folders with matching album tags and Finder source resolution for audio files, cue tracks, and SACD images. In the rebuilt app, the saved *Ciaccona* entries appeared in two folder-based sections, and **Reveal in Finder** selected the original DSD256 *Adagio* file.
 - The disc-and-track sort passed the Swift playlist checks, including sorting a manually reordered album and importing into an existing album section. Sample-rate checks cover DSD64, DSD256, and FLAC PCM. Saved entries from the previous display update their sample rate on demand.
+- The scrubber passed click, drag, and paused-seek checks in an isolated macOS fixture. The bridge recorded one absolute seek per gesture. The Rust tests cover absolute time and endpoint clamping. A scrub on the physical DAC remains part of the hardware checks.
 - The validated CLI at `target/release/dsd-rust` has SHA-256 `f990a4c6583962355a2c55a8a42005ad1aef78f44bfd2e7e598a5fb275da0d4d`, identical to the pre-session hash.
 
 ## Limits and handoff

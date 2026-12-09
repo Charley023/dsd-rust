@@ -169,6 +169,8 @@ struct PlaylistChecks {
                 DEVICES*) printf 'DEVICES\tTest Output\tTest Output\n' ;;
                 QUEUE*|REPEAT*) printf 'STATUS\tstopped\t0\t0\t0\t\t\t\t0\t\t\t\n' ;;
                 PLAY*) printf 'STATUS\tplaying\t0\t27.25\t120\tDSD256\tTest Output\tnative DSD\t352800\t\tinteger\t\n' ;;
+                PAUSE*) printf 'STATUS\tpaused\t0\t27.25\t120\tDSD256\tTest Output\tnative DSD\t352800\t\tinteger\t\n' ;;
+                SEEK_AT*) printf 'STATUS\tpaused\t0\t45.75\t120\tDSD256\tTest Output\tnative DSD\t352800\t\tinteger\t\n' ;;
                 STATUS*) printf 'STATUS\tplaying\t0\t28.5\t120\tDSD256\tTest Output\tnative DSD\t352800\t\tinteger\t\n' ;;
                 STOP*) printf 'STATUS\tstopped\t0\t0\t0\t\t\t\t0\t\t\t\n' ;;
             esac
@@ -203,6 +205,16 @@ struct PlaylistChecks {
         for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
         precondition(restarted.error.isEmpty && restarted.playingRecording?.id == finale.id)
         precondition(restarted.queued.map(\.id) == [finale.id])
+        restarted.seek(to: 10, track: next.id)
+        precondition(!restarted.busy)
+        restarted.command(["PAUSE"])
+        for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+        restarted.seek(to: 45.75, track: finale.id)
+        for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+        precondition(restarted.error.isEmpty && restarted.transport.state == "paused")
+        precondition(restarted.transport.elapsed == 45.75 && restarted.bookmark?.elapsed == 45.75)
+        let afterSeek = try String(contentsOf: log, encoding: .utf8)
+        precondition(afterSeek.hasSuffix("PAUSE\nSEEK_AT\t0\t45.75\n"))
         await restarted.shutdown()
     }
 

@@ -5,7 +5,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::output::hal::Volume;
-use crate::player::{DeviceInfo, PlayOptions, Playback, Progress, Target, TrackInfo};
+use crate::player::{DeviceInfo, PlayOptions, Playback, Progress, SeekPosition, Target, TrackInfo};
 use crate::reader::TrackRef;
 
 const POLL: Duration = Duration::from_millis(20);
@@ -29,7 +29,10 @@ enum Command {
     PauseToggle,
     Stop,
     Skip(i32),
-    Seek(f64),
+    Seek {
+        position: SeekPosition,
+        expected_index: Option<usize>,
+    },
     Volume(f32),
     Barrier(Sender<()>),
     Quit,
@@ -194,7 +197,18 @@ impl Engine {
 
     /// Move the play position by `delta` seconds within the current track.
     pub fn seek(&self, delta: f64) {
-        self.send(Command::Seek(delta));
+        self.send(Command::Seek {
+            position: SeekPosition::Relative(delta),
+            expected_index: None,
+        });
+    }
+
+    /// Ignore a scrub when playback has already advanced to another track.
+    pub fn seek_at(&self, index: usize, seconds: f64) {
+        self.send(Command::Seek {
+            position: SeekPosition::Absolute(seconds),
+            expected_index: Some(index),
+        });
     }
 
     /// Move the device's volume by `decibels`.
@@ -293,7 +307,14 @@ impl Worker {
                     self.start(next as usize);
                 }
             }
-            Command::Seek(delta) => self.seek(delta),
+            Command::Seek {
+                position,
+                expected_index,
+            } => {
+                if expected_index.is_none_or(|index| index == self.index) {
+                    self.seek(position);
+                }
+            }
             Command::Volume(decibels) => self.set_volume(decibels),
             Command::Barrier(done) => {
                 let _ = done.send(());
@@ -303,11 +324,11 @@ impl Worker {
     }
 
     /// Move within the current track. Nothing playing has no position to move.
-    fn seek(&mut self, delta: f64) {
+    fn seek(&mut self, position: SeekPosition) {
         let Some(session) = &self.session else {
             return;
         };
-        if let Err(error) = session.seek(delta) {
+        if let Err(error) = session.seek(position) {
             self.stop_playback();
             self.set_error(Some(format!("{error:#}")));
         }

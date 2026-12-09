@@ -478,6 +478,13 @@ final class Player: ObservableObject {
         perform { try await self.sendTransport(fields) }
     }
 
+    func seek(to seconds: Double, track: UUID) {
+        guard playingRecording?.id == track, seconds.isFinite,
+              transport.duration.isFinite, transport.duration > 0 else { return }
+        let target = min(max(0, seconds), transport.duration)
+        command(["SEEK_AT", String(transport.index), String(target)])
+    }
+
     func poll() async {
         guard ready, !busy, !polling, transport.active else { return }
         let before = revision

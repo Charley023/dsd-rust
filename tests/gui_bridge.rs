@@ -21,6 +21,8 @@ fn bridge_negotiates_recovers_from_errors_and_exits_on_eof_or_quit() {
             ("QUEUE\t/missing.dsf\t\t", "STATUS\tstopped\t"),
             ("PLAY\tMissing DAC\t0\tNaN", "ERROR\tinvalid start position"),
             ("ARTWORK\t/missing.dsf\t", "ARTWORK\t/missing.dsf\t"),
+            ("SEEK_AT\t0\t12.25", "STATUS\tstopped\t"),
+            ("SEEK_AT\t0\tNaN", "ERROR\tinvalid seek position"),
             ("STATUS", "STATUS\tstopped\t"),
             ("OPEN\t/missing/path/for/gui/test", "ERROR\t"),
             ("STOP", "STATUS\tstopped\t"),

@@ -350,6 +350,18 @@ impl Bridge {
                     .seek(f64::from(seconds));
                 self.snapshot()
             }
+            ["SEEK_AT", index, seconds] => {
+                let index: usize = index.parse()?;
+                let seconds: f64 = seconds.parse()?;
+                ensure!(
+                    seconds.is_finite() && seconds >= 0.0,
+                    "invalid seek position"
+                );
+                if let Some(engine) = &self.engine {
+                    engine.seek_at(index, seconds);
+                }
+                self.snapshot()
+            }
             ["STOP"] => {
                 if let Some(engine) = &self.engine {
                     engine.stop();

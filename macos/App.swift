@@ -89,15 +89,11 @@ struct PlayerWindow: View {
             }
             Divider()
             VStack(spacing: 10) {
-                HStack {
-                    Text(time(player.transport.elapsed))
-                    ProgressView(value: min(1, max(0, player.transport.elapsed / max(player.transport.duration, 0.001))))
-                    Text(time(player.transport.duration))
-                }.monospacedDigit().font(.caption).foregroundStyle(.secondary)
+                playbackScrubber
                 HStack {
                     Text(player.busy ? "Working…" : player.transport.state.capitalized).foregroundStyle(.secondary)
                     if let bookmark = player.bookmark, !active {
-                        Button("Resume at " + time(bookmark.elapsed)) { player.resumeSaved() }
+                        Button("Resume at " + playbackTime(bookmark.elapsed)) { player.resumeSaved() }
                             .disabled(!player.canResume)
                     }
                     Spacer()
@@ -158,6 +154,14 @@ struct PlayerWindow: View {
                 await player.poll()
             }
         }
+    }
+
+    private var playbackScrubber: some View {
+        let trackID = player.playingRecording?.id
+        return PlaybackScrubber(elapsed: player.transport.elapsed, duration: player.transport.duration,
+                                enabled: trackID != nil && player.ready && !player.busy) { seconds in
+            if let trackID { player.seek(to: seconds, track: trackID) }
+        }.id(trackID)
     }
 
     private var playlistPane: some View {
@@ -280,12 +284,101 @@ struct PlayerWindow: View {
             .disabled(disabled).help(label).accessibilityLabel(label)
     }
 
-    private func time(_ seconds: Double) -> String {
-        let n = Int(seconds.isFinite ? min(max(0, seconds), 1_000_000_000) : 0)
-        return String(format: "%d:%02d", n / 60, n % 60)
+}
+
+private func playbackTime(_ seconds: Double) -> String {
+    let n = Int(seconds.isFinite ? min(max(0, seconds), 1_000_000_000) : 0)
+    return String(format: "%d:%02d", n / 60, n % 60)
+}
+
+private final class ScrubPreview: ObservableObject {
+    @Published var time: Double?
+}
+
+private struct PlaybackScrubber: View {
+    let elapsed: Double
+    let duration: Double
+    let enabled: Bool
+    let seek: (Double) -> Void
+    @StateObject private var preview = ScrubPreview()
+
+    var body: some View {
+        HStack {
+            Text(playbackTime(preview.time ?? elapsed))
+                .frame(width: 52, alignment: .trailing)
+            PlaybackSlider(elapsed: elapsed, duration: duration, enabled: enabled) { seconds in
+                preview.time = seconds
+            } seek: { seconds in
+                preview.time = nil
+                seek(seconds)
+            }.frame(maxWidth: .infinity).frame(height: 22)
+            Text(playbackTime(duration))
+                .frame(width: 52, alignment: .leading)
+        }.monospacedDigit().font(.caption).foregroundStyle(.secondary)
     }
 }
 
+private final class ScrubSlider: NSSlider {
+    private(set) var scrubbing = false
+    var onRelease: ((Double) -> Void)?
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        scrubbing = true
+        super.mouseDown(with: event)
+        scrubbing = false
+        onRelease?(doubleValue)
+    }
+}
+
+private struct PlaybackSlider: NSViewRepresentable {
+    let elapsed: Double
+    let duration: Double
+    let enabled: Bool
+    let preview: (Double) -> Void
+    let seek: (Double) -> Void
+
+    final class Coordinator: NSObject {
+        var preview: (Double) -> Void
+        var seek: (Double) -> Void
+
+        init(preview: @escaping (Double) -> Void, seek: @escaping (Double) -> Void) {
+            self.preview = preview
+            self.seek = seek
+        }
+
+        @objc func sliderChanged(_ slider: ScrubSlider) {
+            if slider.scrubbing {
+                preview(slider.doubleValue)
+            } else {
+                seek(slider.doubleValue)
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(preview: preview, seek: seek) }
+
+    func makeNSView(context: Context) -> ScrubSlider {
+        let slider = ScrubSlider(frame: .zero)
+        slider.isContinuous = true
+        slider.target = context.coordinator
+        slider.action = #selector(Coordinator.sliderChanged(_:))
+        slider.setAccessibilityLabel("Playback position")
+        return slider
+    }
+
+    func updateNSView(_ slider: ScrubSlider, context: Context) {
+        context.coordinator.preview = preview
+        context.coordinator.seek = seek
+        slider.onRelease = seek
+        guard !slider.scrubbing else { return }
+        let length = duration.isFinite ? max(0, duration) : 0
+        slider.isEnabled = enabled && length > 0
+        slider.maxValue = length > 0 ? length : 1
+        slider.doubleValue = elapsed.isFinite ? min(max(0, elapsed), length) : 0
+        slider.setAccessibilityValueDescription(playbackTime(slider.doubleValue))
+    }
+}
 
 private final class TrackRowMedia: ObservableObject {
     @Published var info: MediaInfo?

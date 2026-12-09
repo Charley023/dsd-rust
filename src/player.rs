@@ -38,6 +38,21 @@ pub(crate) fn seek_to(elapsed: f64, delta: f64, per_second: f64, total: u64) -> 
     ((seconds * per_second) as u64).min(total)
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum SeekPosition {
+    Relative(f64),
+    Absolute(f64),
+}
+
+impl SeekPosition {
+    pub(crate) fn target(self, elapsed: f64, per_second: f64, total: u64) -> u64 {
+        match self {
+            Self::Relative(delta) => seek_to(elapsed, delta, per_second, total),
+            Self::Absolute(seconds) => seek_to(0.0, seconds, per_second, total),
+        }
+    }
+}
+
 pub struct PlayOptions {
     pub exclusive: bool,
     pub buffer_ms: u32,
@@ -439,14 +454,14 @@ impl Session {
         self.output.state.paused.load(Ordering::Relaxed)
     }
 
-    /// Move the play position by `delta` seconds, clamped to the recording.
+    /// Move to a position within the recording.
     ///
     /// The callback sends silence throughout, so the DAC keeps lock across the jump and the
     /// seek costs it no relock.
-    pub fn seek(&self, delta: f64) -> Result<()> {
+    pub fn seek(&self, position: SeekPosition) -> Result<()> {
         self.output.state.seeking.store(true, Ordering::Relaxed);
         self.feed.seeking.store(true, Ordering::Relaxed);
-        let result = self.reposition(delta);
+        let result = self.reposition(position);
         self.feed.seeking.store(false, Ordering::Relaxed);
         self.await_prefill();
         self.output.state.seeking.store(false, Ordering::Relaxed);
@@ -455,10 +470,9 @@ impl Session {
 
     /// Take the source from the parked reader, move it, and drop the queue that was filled
     /// from the old position, moving the counters with it.
-    fn reposition(&self, delta: f64) -> Result<()> {
-        let target = seek_to(
+    fn reposition(&self, position: SeekPosition) -> Result<()> {
+        let target = position.target(
             self.progress().elapsed,
-            delta,
             f64::from(self.device.pcm_rate),
             self.track.total_frames,
         );
@@ -643,11 +657,11 @@ impl Playback {
         }
     }
 
-    /// Move the play position by `delta` seconds, clamped to the recording.
-    pub fn seek(&self, delta: f64) -> Result<()> {
+    /// Move to a position within the recording.
+    pub fn seek(&self, position: SeekPosition) -> Result<()> {
         match self {
-            Self::CoreAudio(session) => session.seek(delta),
-            Self::Native(session) => session.seek(delta),
+            Self::CoreAudio(session) => session.seek(position),
+            Self::Native(session) => session.seek(position),
         }
     }
 
@@ -855,7 +869,7 @@ fn queue(
 
 #[cfg(test)]
 mod tests {
-    use crate::player::seek_to;
+    use crate::player::{SeekPosition, seek_to};
 
     /// One second of DSD64 carried as DoP is 176 400 frames.
     const DOP_SECOND: f64 = 176_400.0;
@@ -886,5 +900,17 @@ mod tests {
         let reached = seek_to(1.0, 5.0, 96_000.0, 96_000 * 60);
 
         assert_eq!(reached, 96_000 * 6);
+    }
+
+    #[test]
+    fn an_absolute_seek_uses_the_requested_time_even_when_playback_has_advanced() {
+        let total = 176_400 * 60;
+        let target = SeekPosition::Absolute(12.25);
+        assert_eq!(target.target(10.0, DOP_SECOND, total), 2_160_900);
+        assert_eq!(target.target(30.0, DOP_SECOND, total), 2_160_900);
+        assert_eq!(
+            SeekPosition::Absolute(80.0).target(30.0, DOP_SECOND, total),
+            total
+        );
     }
 }

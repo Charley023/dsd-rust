@@ -17,6 +17,7 @@ The native SwiftUI app bundles a single long-lived Rust helper. SwiftUI manages 
 | `NEXT` | Insert entries after the worker's actual current track. Return the insertion index and transport status. |
 | `REPEAT` | Select off, track, or queue repeat. The worker applies it at natural completion. |
 | `PLAY` | Start the requested queue index on the selected device. An optional offset starts the reader at its supported seek boundary before audio is queued. |
+| `SEEK_AT` | Seek to an absolute timestamp in the current track. The queue index guards against a scrub targeting a track that has already advanced. |
 | `PAUSE`, `SEEK`, `STOP`, `STATUS`, `QUIT` | Control transport and return the actual playback state. |
 
 ## Audio path
@@ -24,6 +25,8 @@ The native SwiftUI app bundles a single long-lived Rust helper. SwiftUI manages 
 The existing reader and transport selection carry stereo DSD256 natively on the Cayin RU7, use DoP where supported, and play FLAC PCM at the source rate. The repeat and album operations reuse ordinary track transitions. The native session may carry its existing USB claim across compatible tracks. True gapless transitions are a separate engineering task.
 
 Explicit resume initializes the reader and progress counters at the landed offset before starting output. It uses the existing seek implementation and sample representation. USB descriptors, claim/transfer code, callback encoding, and audio packing are outside the Session 1 changes.
+
+The playback scrubber previews the target time locally and sends one absolute seek on release. Rust repositions the active reader and reports the actual position at the source's supported seek boundary.
 
 ## Metadata and album artwork
 
