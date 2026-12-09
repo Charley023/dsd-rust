@@ -23,13 +23,12 @@ struct Recording: Identifiable, Codable {
         return track
     }
 
-    fileprivate var albumKey: AlbumKey {
+    fileprivate var sourceAlbumKey: AlbumKey {
         let ext = sourceURL.pathExtension.lowercased()
         if ext == "iso" || ext == "cue" {
-            return AlbumKey(location: path, title: "", artist: "")
+            return .container(path)
         }
-        let folder = albumFolder
-        return AlbumKey(location: folder.path, title: album, artist: metadata?.albumArtist ?? "")
+        return .folder(path: albumFolder.path, title: album.albumTag, artist: metadata?.albumArtist.albumTag ?? "")
     }
 
     var albumFolder: URL {
@@ -102,12 +101,32 @@ struct ClassicalMetadata: Codable {
 
 extension String {
     var nonempty: String? { isEmpty ? nil : self }
+    fileprivate var albumTag: String { trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
 }
 
-private struct AlbumKey: Hashable {
-    let location: String
-    let title: String
-    let artist: String
+private enum AlbumKey: Hashable {
+    case container(String)
+    case folder(path: String, title: String, artist: String)
+    case tagged(title: String, artist: String)
+
+    static func forTracks(_ tracks: [Recording]) -> [Self] {
+        let sourceKeys = tracks.map(\.sourceAlbumKey)
+        var performers: [Self: Set<String>] = [:]
+        for (track, key) in zip(tracks, sourceKeys) {
+            if let artist = track.artist.albumTag.nonempty {
+                performers[key, default: []].insert(artist)
+            }
+        }
+        return sourceKeys.map { key in
+            guard case .folder(_, let title, let albumArtist) = key, !title.isEmpty else { return key }
+            if !albumArtist.isEmpty { return .tagged(title: title, artist: albumArtist) }
+            // A compilation with multiple performers and no album artist keeps its folder identity.
+            if let artists = performers[key], artists.count == 1, let artist = artists.first {
+                return .tagged(title: title, artist: artist)
+            }
+            return key
+        }
+    }
 }
 
 struct AlbumGroup: Identifiable {
@@ -119,11 +138,11 @@ struct AlbumGroup: Identifiable {
     static func orderImport(_ tracks: [Recording]) -> [Recording] {
         var positions: [AlbumKey: Int] = [:]
         var albums: [[Recording]] = []
-        for track in tracks {
-            if let i = positions[track.albumKey] {
+        for (track, key) in zip(tracks, AlbumKey.forTracks(tracks)) {
+            if let i = positions[key] {
                 albums[i].append(track)
             } else {
-                positions[track.albumKey] = albums.count
+                positions[key] = albums.count
                 albums.append([track])
             }
         }
@@ -139,8 +158,7 @@ struct AlbumGroup: Identifiable {
     static func group(_ tracks: [Recording]) -> [Self] {
         var groups: [Self] = []
         var previous: AlbumKey?
-        for track in tracks {
-            let key = track.albumKey
+        for (track, key) in zip(tracks, AlbumKey.forTracks(tracks)) {
             if previous == key {
                 groups[groups.count - 1].tracks.append(track)
             } else {

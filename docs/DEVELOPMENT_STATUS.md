@@ -25,7 +25,7 @@ The playback worker owns queue advancement and the DAC. Swift owns playlist pers
 
 ## Limits and handoff
 
-- Albums from separate source directories remain separate, even if their displayed title matches. Interleaving tracks manually creates separate sections in playlist order. New imports sort using the available track numbers. An explicit metadata refresh keeps existing order.
+- Matching album title and artist now group adjacent tracks across folders, including the two saved *Ciaccona* tracks by Bin Hu. Different editions with identical album and artist tags can share a section. Interleaving tracks manually creates separate sections in playlist order. New imports sort using the available track numbers. An explicit metadata refresh keeps existing order.
 - Artwork depends on supported embedded picture fields and image files in the recording's immediate album folders. SACD cover art uses local images. Oversized or invalid artwork falls back to a local cover or a placeholder.
 - The resume position follows each source's seek granularity. An unexpected application exit can lose up to roughly five seconds of progress. Stop and natural completion clear the bookmark.
 - Manual hardware sign-off remains for audible quality and the RU7 panel during resume, DAC availability from another app after relaunch and release, repeat at real track boundaries, and current-build DoP and FLAC playback. Follow [TESTING.md](TESTING.md).

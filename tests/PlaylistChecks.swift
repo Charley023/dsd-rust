@@ -181,5 +181,22 @@ struct PlaylistChecks {
         let ordered = AlbumGroup.orderImport([track(2, 1), track(1, 11), track(1, 2)])
         precondition(AlbumGroup.group(ordered).count == 1)
         precondition(ordered.map(\.title) == ["1/2", "1/11", "2/1"])
+
+        let prelude = Recording(path: "/test-library/test2.dsf", trackNumber: "",
+                                title: "Prelude", artist: "Bin Hu", album: "Ciaccona")
+        let adagio = Recording(path: "/library/Ciaccona/02 Adagio.dsf", trackNumber: "",
+                               title: "Adagio", artist: "Bin Hu", album: "Ciaccona")
+        let otherEdition = Recording(path: "/library/Another Ciaccona/Prelude.dsf", trackNumber: "",
+                                     title: "Prelude", artist: "Different Performer", album: "Ciaccona")
+        let sections = AlbumGroup.group([prelude, adagio, otherEdition])
+        precondition(sections.map { $0.tracks.map(\.id) } == [[prelude.id, adagio.id], [otherEdition.id]])
+        precondition(AlbumGroup.orderImport([prelude, otherEdition, adagio]).map(\.id)
+                     == [prelude.id, adagio.id, otherEdition.id])
+
+        let firstArtist = Recording(path: "/library/Compilation/01.dsf", trackNumber: "",
+                                    title: "First", artist: "Artist A", album: "Compilation")
+        let secondArtist = Recording(path: "/library/Compilation/02.dsf", trackNumber: "",
+                                     title: "Second", artist: "Artist B", album: "Compilation")
+        precondition(AlbumGroup.group([firstArtist, secondArtist]).count == 1)
     }
 }
