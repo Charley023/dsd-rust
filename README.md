@@ -31,7 +31,10 @@ during playback. The five-second buttons seek within the current recording.
 **Source** describes the recording. **Transport** shows the active session's carrier,
 frame rate, and sample encoding. For example, stereo native DSD256 on a Cayin RU7
 can show a source rate of 11.2896 MHz and a USB frame rate of 352800 Hz. Stop releases
-the output. Quitting closes the helper's input and waits for its playback worker to finish.
+the output. Consecutive compatible tracks share a stream, including native DSD and DoP.
+**Copy playback diagnostics** reports the source and carrier clocks, continuous transitions and
+buffer underruns. The [RU7 acceptance procedure](docs/TESTING.md#phase-3--cayin-ru7-acceptance)
+covers listening tests and DAC release. Quitting closes the helper's input and waits for its playback worker to finish.
 
 The playlist groups albums and exposes whole-album actions in each section. Select a
 track to see available classical metadata and embedded or local cover art. Use **Queue**

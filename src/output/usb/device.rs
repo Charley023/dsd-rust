@@ -269,6 +269,12 @@ impl Dac {
             // SAFETY: interfaces are released below on every exit path.
             unsafe {
                 let Some(device) = find_device_interface(self.vendor, self.product) else {
+                    // A partial claim belongs to the attachment that disappeared. Never
+                    // pair it with the other interface of a subsequently attached DAC.
+                    for interface in [control.take(), streaming.take()].into_iter().flatten() {
+                        call!(interface, USBInterfaceClose);
+                        call!(interface, Release);
+                    }
                     std::thread::sleep(RACE_POLL);
                     continue;
                 };
@@ -433,6 +439,11 @@ impl Held {
                 "read sample clock",
             )?;
         }
+        anyhow::ensure!(
+            request.wLenDone == 4,
+            "short USB clock readback: {} bytes",
+            request.wLenDone
+        );
         Ok(u32::from_le_bytes(value))
     }
 

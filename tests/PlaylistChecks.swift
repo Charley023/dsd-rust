@@ -171,7 +171,11 @@ struct PlaylistChecks {
                 PLAY*) printf 'STATUS\tplaying\t0\t27.25\t120\tDSD256\tTest Output\tnative DSD\t352800\t\tinteger\t\n' ;;
                 PAUSE*) printf 'STATUS\tpaused\t0\t27.25\t120\tDSD256\tTest Output\tnative DSD\t352800\t\tinteger\t\n' ;;
                 SEEK_AT*) printf 'STATUS\tpaused\t0\t45.75\t120\tDSD256\tTest Output\tnative DSD\t352800\t\tinteger\t\n' ;;
-                STATUS*) printf 'STATUS\tplaying\t0\t28.5\t120\tDSD256\tTest Output\tnative DSD\t352800\t\tinteger\t\n' ;;
+                STATUS*) if test -e "$(dirname "$0")/disconnect"; then
+                    printf 'STATUS\tstopped\t0\t0\t0\t\t\t\t0\tUSB disconnected\t\t\n'
+                    continue
+                fi
+                printf 'STATUS\tplaying\t0\t28.5\t120\tDSD256\tTest Output\tnative DSD\t352800\t\tinteger\t\n' ;;
                 STOP*) printf 'STATUS\tstopped\t0\t0\t0\t\t\t\t0\t\t\t\n' ;;
             esac
         done
@@ -215,6 +219,22 @@ struct PlaylistChecks {
         precondition(restarted.transport.elapsed == 45.75 && restarted.bookmark?.elapsed == 45.75)
         let afterSeek = try String(contentsOf: log, encoding: .utf8)
         precondition(afterSeek.hasSuffix("PAUSE\nSEEK_AT\t0\t45.75\n"))
+        let disconnect = folder.appendingPathComponent("disconnect")
+        try Data().write(to: disconnect)
+        await restarted.poll()
+        precondition(!restarted.transport.active && restarted.error.contains("disconnected"))
+        precondition(restarted.bookmark?.elapsed == 45.75)
+        try FileManager.default.removeItem(at: disconnect)
+        restarted.refreshDevices()
+        for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+        let reconnected = try String(contentsOf: log, encoding: .utf8)
+        precondition(reconnected.hasSuffix("STATUS\nDEVICES\n") && !restarted.transport.active)
+        restarted.resumeSaved()
+        for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+        precondition(restarted.transport.active)
+        restarted.command(["STOP"])
+        for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+        precondition(!restarted.transport.active && restarted.bookmark == nil)
         await restarted.shutdown()
     }
 

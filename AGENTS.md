@@ -8,7 +8,7 @@ Develop the native macOS player on the `macos-gui` branch. Read [ROADMAP.md](ROA
 - Use manually curated playlists with album-oriented organization and a consistent dark appearance. Read media that the listener explicitly adds. Keep library scanning, playlist import and export, missing-file recovery, and a mini player outside the product scope.
 - Restore session preferences and the playback position silently. Only an explicit playback action may acquire a DAC.
 - Keep the SwiftUI frontend backed by the existing persistent Rust helper. Audio processing and device ownership belong in Rust. DriverKit and custom system extensions are outside this project.
-- Preserve the CLI and TUI entry points. Reserve true gapless playback and USB transmission engineering for the playback engineering session.
+- Preserve the shared CLI, TUI and SwiftUI playback path. Verify compatible transitions with the per-channel payload and DoP marker tests. Keep RU7 hardware acceptance separate from software continuity results.
 
 ## Working practices
 

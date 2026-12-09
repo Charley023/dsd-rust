@@ -22,6 +22,8 @@ use crate::output::hal::{self, Device, Stream};
 #[derive(Debug, Default)]
 pub struct PlaybackState {
     pub frames_played: AtomicU64,
+    pub callbacks: AtomicU64,
+    pub eof: Arc<AtomicBool>,
     pub underrun_frames: AtomicU64,
     /// Set to drop whatever is queued and send carrier silence, so playback ends without a pop.
     pub silence: AtomicBool,
@@ -42,17 +44,17 @@ impl PlaybackState {
     /// Drop whatever is queued and wait for it, because only the render path owns the
     /// consuming end. A render path that has already stopped never clears the flag, so the
     /// wait is bounded: a moment of stale audio beats a transport that will not move.
-    pub fn drop_queued(&self) {
+    pub fn drop_queued(&self) -> Result<()> {
         self.flush.store(true, Ordering::Release);
         let deadline = Instant::now() + FLUSH_TIMEOUT;
         while self.flush.load(Ordering::Acquire) {
             if Instant::now() >= deadline {
                 self.flush.store(false, Ordering::Release);
-                warn!("the render path did not drop the queue for a seek");
-                return;
+                bail!("output callback stopped responding during seek");
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+        Ok(())
     }
 }
 
@@ -97,11 +99,13 @@ impl IoContext {
             state,
             ..
         } = self;
-        if state.flush.swap(false, Ordering::AcqRel) {
+        state.callbacks.fetch_add(1, Ordering::Relaxed);
+        if state.flush.load(Ordering::Acquire) {
             let queued = consumer.slots();
             if let Ok(stale) = consumer.read_chunk(queued) {
                 stale.commit_all();
             }
+            state.flush.store(false, Ordering::Release);
         }
 
         let sample_bytes = encoding.bytes_per_sample();
@@ -146,7 +150,7 @@ impl IoContext {
         state
             .frames_played
             .fetch_add(ready as u64, Ordering::Relaxed);
-        if !silenced {
+        if !silenced && !state.eof.load(Ordering::Relaxed) {
             state
                 .underrun_frames
                 .fetch_add((frames - ready) as u64, Ordering::Relaxed);
@@ -295,10 +299,12 @@ pub struct Output {
     context: *mut IoContext,
     original_format: AudioStreamBasicDescription,
     original_rate: f64,
+    original_virtual: AudioStreamBasicDescription,
+    original_buffer: Option<u32>,
     mixing_disabled: bool,
     hogged: bool,
     running: bool,
-    format_changed: bool,
+    restore_mixing: bool,
     /// Set when this device was the system output before exclusive use moved it away.
     was_default_output: bool,
     pub encoding: Encoding,
@@ -320,10 +326,15 @@ impl Output {
         let (stream_index, stream) = (choice.index, choice.stream);
         let original_format = stream.physical_format()?;
         let original_rate = device.nominal_sample_rate()?;
+        let original_virtual = stream.virtual_format()?;
+        let original_buffer = buffer_frames
+            .map(|_| device.buffer_frame_size())
+            .transpose()?;
 
         let was_default_output = Device::default_output().is_ok_and(|current| current == device);
         let mut hogged = false;
         let mut mixing_disabled = false;
+        let mut restore_mixing = false;
         if exclusive {
             match device.set_hog_mode(unsafe { libc::getpid() }) {
                 Ok(()) => hogged = true,
@@ -340,13 +351,20 @@ impl Output {
                         };
                         bail!("the device is held exclusively by process {owner}; {advice}");
                     }
-                    warn!("could not take exclusive access: {error}");
+                    bail!("could not acquire exclusive Core Audio access: {error}");
                 }
             }
             if device.supports_mixing_switch() {
-                match device.set_mixing(false) {
-                    Ok(()) => mixing_disabled = true,
-                    Err(error) => debug!("could not disable mixing: {error}"),
+                match device.mixing_enabled() {
+                    Ok(false) => mixing_disabled = true,
+                    Ok(true) => match device.set_mixing(false) {
+                        Ok(()) => {
+                            mixing_disabled = true;
+                            restore_mixing = true;
+                        }
+                        Err(error) => debug!("could not disable mixing: {error}"),
+                    },
+                    Err(error) => debug!("could not read the mixing switch: {error}"),
                 }
             }
         }
@@ -358,25 +376,37 @@ impl Output {
             context: std::ptr::null_mut(),
             original_format,
             original_rate,
+            original_virtual,
+            original_buffer,
             mixing_disabled,
             hogged,
             running: false,
-            format_changed: false,
+            restore_mixing,
             was_default_output,
             encoding: Encoding::Float32,
             buffer_frames: 0,
             state: Arc::new(PlaybackState::default()),
         };
 
+        output.publish_claim();
         if let Err(error) = device.set_nominal_sample_rate(f64::from(pcm_rate)) {
             debug!("nominal sample rate not settable directly: {error}");
         }
-        let format = adopt_format(&stream, &choice.formats, pcm_rate, FORMAT_TIMEOUT)
+        adopt_format(&stream, &choice.formats, pcm_rate, FORMAT_TIMEOUT)
             .with_context(|| format!("device rejected every {pcm_rate} Hz format"))?;
-        output.format_changed = true;
-        output.publish_claim();
 
-        let virtual_format = negotiate_virtual_format(&stream, &format, exclusive)?;
+        let actual = stream.physical_format()?;
+        anyhow::ensure!(
+            actual.mSampleRate == f64::from(pcm_rate)
+                && actual.mChannelsPerFrame >= u32::from(channels)
+                && Encoding::from_format(&actual).is_ok(),
+            "physical output could not preserve the requested rate, width and channels"
+        );
+        let virtual_format = negotiate_virtual_format(&stream, &actual, exclusive)?;
+        anyhow::ensure!(
+            virtual_format.mChannelsPerFrame >= u32::from(channels),
+            "virtual output has too few channels"
+        );
         if virtual_format.mSampleRate != f64::from(pcm_rate) {
             bail!(
                 "device settled on {} Hz instead of {pcm_rate} Hz",
@@ -436,9 +466,11 @@ impl Output {
         let reclaim = Reclaim {
             device: self.device,
             stream: self.stream,
-            format: self.format_changed.then_some(self.original_format),
+            format: self.original_format,
             rate: self.original_rate,
-            mixing_disabled: self.mixing_disabled,
+            virtual_format: self.original_virtual,
+            buffer: self.original_buffer,
+            restore_mixing: self.restore_mixing,
             hogged: self.hogged,
             was_default_output: self.was_default_output,
         };
@@ -506,9 +538,11 @@ impl Drop for Output {
 struct Reclaim {
     device: Device,
     stream: Stream,
-    format: Option<AudioStreamBasicDescription>,
+    format: AudioStreamBasicDescription,
     rate: f64,
-    mixing_disabled: bool,
+    virtual_format: AudioStreamBasicDescription,
+    buffer: Option<u32>,
+    restore_mixing: bool,
     hogged: bool,
     was_default_output: bool,
 }
@@ -520,17 +554,23 @@ static CLAIMED: Mutex<Option<Reclaim>> = Mutex::new(None);
 fn restore(reclaim: &Reclaim) {
     // Wait for the restore to land: leaving a reconfiguration in flight makes the next
     // track's format change fail with EAGAIN.
-    if let Some(format) = reclaim.format {
-        if let Err(error) = reclaim.stream.set_physical_format(&format) {
-            warn!("could not restore the stream format: {error}");
-        } else if let Err(error) = settle(&reclaim.stream, format.mSampleRate, FORMAT_TIMEOUT) {
-            debug!("stream format did not settle back: {error}");
-        }
+    if let Err(error) = reclaim.stream.set_physical_format(&reclaim.format) {
+        warn!("could not restore the stream format: {error}");
+    } else if let Err(error) = settle(&reclaim.stream, reclaim.format.mSampleRate, FORMAT_TIMEOUT) {
+        debug!("stream format did not settle back: {error}");
     }
     if let Err(error) = reclaim.device.set_nominal_sample_rate(reclaim.rate) {
         debug!("could not restore the sample rate: {error}");
     }
-    if reclaim.mixing_disabled
+    if let Err(error) = reclaim.stream.set_virtual_format(&reclaim.virtual_format) {
+        debug!("could not restore virtual stream format: {error}");
+    }
+    if let Some(frames) = reclaim.buffer
+        && let Err(error) = reclaim.device.set_buffer_frame_size(frames)
+    {
+        warn!("could not restore buffer size: {error}");
+    }
+    if reclaim.restore_mixing
         && let Err(error) = reclaim.device.set_mixing(true)
     {
         warn!("could not re-enable mixing: {error}");
@@ -903,6 +943,34 @@ mod tests {
     }
 
     #[test]
+    fn dop_callback_preserves_joined_payload_and_marker_phase() {
+        let dir = crate::test_dir::tempdir().unwrap();
+        let (tracks, expected) = crate::sequence::tests::joined_fixture(dir.path());
+        let run = crate::sequence::Sequence::new(&tracks, 0, crate::engine::Repeat::Off);
+        let mut src = run.source(16).unwrap();
+        let mut payloads = Vec::new();
+        while src.read(&mut payloads).unwrap() > 0 {}
+        let (mut ctx, state) = context(&payloads, 2);
+        let mut frame = 0;
+        let mut decoded = [Vec::new(), Vec::new()];
+        let frames = payloads.len() / 2;
+        while frame < frames {
+            let mut buf = vec![0; (frames - frame).min(13) * 6];
+            ctx.fill(&mut buf, 2);
+            for (dest, part) in decoded.iter_mut().zip(decode(&buf, 2, &mut frame)) {
+                for b in part {
+                    dest.extend((0..8).rev().map(|i| (b >> i) & 1));
+                }
+            }
+        }
+        assert_eq!(decoded, expected);
+        assert_eq!(state.underrun_frames.load(Ordering::Relaxed), 0);
+        state.eof.store(true, Ordering::Relaxed);
+        ctx.fill(&mut [0; 18], 2);
+        assert_eq!(state.underrun_frames.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
     fn an_empty_queue_renders_dsd_silence_instead_of_pcm_zero() {
         let (mut context, state) = context(&[], 2);
         let mut buffer = vec![0_u8; 3 * 2 * 4];
@@ -950,6 +1018,19 @@ mod tests {
         state.paused.store(false, Ordering::Relaxed);
         context.fill(&mut buffer, 2);
         assert_eq!(state.frames_played.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn a_dead_callback_causes_seek_to_fail_before_stale_samples_can_resume() {
+        let state = PlaybackState::default();
+        assert!(
+            state
+                .drop_queued()
+                .unwrap_err()
+                .to_string()
+                .contains("callback stopped")
+        );
+        assert!(!state.flush.load(Ordering::Relaxed));
     }
 
     #[test]

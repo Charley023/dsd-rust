@@ -111,6 +111,14 @@ impl DsdSource for SpanDsd {
         &self.tags
     }
 
+    fn sample_count(&self) -> u64 {
+        self.window.length.saturating_mul(8).min(
+            self.inner
+                .sample_count()
+                .saturating_sub(self.window.start.saturating_mul(8)),
+        )
+    }
+
     fn chunk_bytes(&self) -> usize {
         self.inner.chunk_bytes()
     }

@@ -225,8 +225,7 @@ impl PcmSource for FlacReader {
         Ok(frames)
     }
 
-    /// FLAC is addressable at block boundaries, so a seek lands on the block holding the
-    /// target. Where the file carries a seek table the jump is one read; where it does not,
+    /// Decode the block containing the target, then discard the exact prefix. Where the file carries a seek table the jump is one read; where it does not,
     /// the blocks between here and there are decoded and dropped, so only a seek backwards
     /// through a tableless file costs the whole distance.
     fn seek(&mut self, frame: u64) -> Result<u64> {
@@ -242,6 +241,10 @@ impl PcmSource for FlacReader {
             }
             let frames = (self.pending.len() / self.format.channels as usize) as u64;
             if self.position + frames > target {
+                let skip = target.saturating_sub(self.position);
+                self.pending
+                    .drain(..skip as usize * usize::from(self.format.channels));
+                self.position += skip;
                 break;
             }
             self.position += frames;

@@ -245,6 +245,11 @@ impl Device {
         set(self.0, &address, &u32::from(enabled))
     }
 
+    pub fn mixing_enabled(&self) -> Result<bool> {
+        get::<u32>(self.0, &address(kAudioDevicePropertySupportsMixing, GLOBAL))
+            .map(|enabled| enabled != 0)
+    }
+
     pub fn supports_mixing_switch(&self) -> bool {
         let address = address(kAudioDevicePropertySupportsMixing, GLOBAL);
         has(self.0, &address) && is_settable(self.0, &address)

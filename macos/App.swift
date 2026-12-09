@@ -289,6 +289,9 @@ struct PlayerWindow: View {
                     LabeledContent("Device", value: player.transport.device)
                     if !player.transport.warning.isEmpty { Text(player.transport.warning).foregroundStyle(.orange) }
                 }
+                if active || !player.error.isEmpty {
+                    Button("Copy playback diagnostics") { Task { await player.copyDiagnostics() } }
+                }
                 if let details = recording?.metadata?.details, !details.isEmpty {
                     Divider().padding(.vertical, 4)
                     ForEach(details, id: \.0) { field, value in

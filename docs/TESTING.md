@@ -24,3 +24,33 @@ The existing SACD DST decoder triggers `clippy::needless_range_loop` in a strict
 6. Press **Stop**, then verify the RU7 is available to macOS. Repeat with Quit during playback, and with a deliberate failed next-track open using a temporary test file. Exercise the CLI or TUI using the preserved executable only when the GUI is stopped.
 
 Record the app revision, macOS version, DAC and file format, displayed carrier, and result. Treat what the UI reports, what the DAC displays, and what the listener hears as separate observations.
+
+## Phase 3 · Cayin RU7 acceptance
+
+Use the release app built by `./macos/build.sh`. The preserved CLI at `target/release/dsd-rust` is the earlier reference. For Phase 3 CLI and TUI checks use `target/gui-build/release/dsd-rust`.
+
+1. **Establish an audible reference.** Choose a stereo DSD256 DSF with continuous music through 0:30 and 1:00. Listen to those passages in the original file. To make repeatable boundaries without editing the audio, create an empty temporary folder, link the DSF there as `reference.dsf`, and save the text below as `seams.cue` beside it. Use a source longer than one minute. Import the cue file explicitly into a test playlist. The original file remains available for a direct comparison.
+
+   ```text
+   TITLE "RU7 continuity check"
+   FILE "reference.dsf" WAVE
+     TRACK 01 AUDIO
+       TITLE "Start"
+       INDEX 01 00:00:00
+     TRACK 02 AUDIO
+       TITLE "First join"
+       INDEX 01 00:30:00
+     TRACK 03 AUDIO
+       TITLE "Second join"
+       INDEX 01 01:00:00
+   ```
+
+2. **Check idle ownership.** Connect the RU7 and play a familiar passage through it in Apple Music. Launch DSD Player with its saved queue. Refresh outputs. Apple Music should continue and DSD Player should stay stopped. Pause the other app, select the RU7 in DSD Player, and set a comfortable hardware volume.
+3. **Check native continuity.** Double-click the first cue track with Repeat Off. Let it play *naturally* across both boundaries. Expect the GUI to advance once at each index, elapsed time to restart, the RU7 to retain signal lock, and the sound to match the reference without an extra tick, mute or repeated attack. Within track 3, use **Copy playback diagnostics** in the details pane. Expect `source_hz = 11289600`, `carrier = native DSD`, `carrier_hz = 352800`, `continuous_transitions = 2` and `underrun_frames = 0`. Repeat the run three times. Record the panel indication actually visible on your RU7.
+4. **Check DoP separately.** Repeat step 3 with a DSD64 DSF and the same cue boundaries, or use consecutive movements from a DSD64 SACD image with a known continuous passage. Expect `source_hz = 2822400`, `carrier = DoP`, `carrier_hz = 176400`, an increasing transition count and zero underruns. A silence already on the recording also plays in the continuous stream.
+5. **Exercise controls.** On each transport pause for five seconds, resume, scrub backward and forward, and skip a track. Switch between Repeat Track, Repeat Queue and Off. Check a natural wrap, a duplicate queue entry, Play Next, moving a pending entry and removing the active occurrence. Check the next audible movement against the displayed title. A manual seek or skip is an intentional discontinuity. Stop and confirm that Resume is cleared.
+6. **Change format.** Queue DSD256 → DSD64 → FLAC at a known source rate → DSD256. Use the queue view to verify the order. Allow a relock on each format change. Check the source and carrier before and after each transition, clean output on both channels, and an explicit error for unsupported media. No track should play at a substituted source rate.
+7. **Check release and fault recovery.** For native and DoP individually, try Stop, Quit during playback, and unplugging while playing and while paused. After unplugging, expect stopped state and an error once the watchdog and teardown finish. Reconnect and refresh outputs. Wait at least five seconds and confirm the app stays idle. Try playback through Apple Music and then Pine Player Pro, quitting or stopping one before using the other. Use explicit Play or Resume to reclaim the RU7. Repeat three acquire/Stop cycles and at least one unplug/reconnect cycle on each transport.
+8. **Fail a transition deliberately.** Import two disposable file references. Before starting, rename the *second test copy* so it cannot be opened. Play the first through its end. Expect its audio to finish, a file-specific error, stopped state, and the RU7 available to another player. Restore the test filename. For an acquisition conflict, try exclusive playback while another player has exclusive access and record the actual result and error. Run a final ten-minute DSD256 queue and copy diagnostics during the last movement.
+
+Record revision, macOS version, connection path, source file and format, queue action, copied diagnostics, RU7 panel reading, audible result and whether each other app could play. Mark subjective listening, host counters and any independent digital capture separately. Only a digital capture with payload comparison can extend the automated bit-level result to the physical output.

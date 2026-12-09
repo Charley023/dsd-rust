@@ -82,6 +82,10 @@ pub trait DsdSource: Send {
     /// DSD bytes of audio per channel, excluding container padding.
     fn total_bytes_per_channel(&self) -> u64;
 
+    fn sample_count(&self) -> u64 {
+        self.total_bytes_per_channel().saturating_mul(8)
+    }
+
     /// What the container says the recording is. Empty when it carries no tags.
     fn tags(&self) -> &TrackTags;
 
@@ -133,7 +137,7 @@ pub enum Source {
 }
 
 impl Source {
-    fn of_dsd(source: Box<dyn DsdSource>) -> Self {
+    pub(crate) fn of_dsd(source: Box<dyn DsdSource>) -> Self {
         let channels = source.format().channels as usize;
         let planes = vec![vec![0_u8; source.chunk_bytes()].into(); channels];
         Self::Dsd { source, planes }

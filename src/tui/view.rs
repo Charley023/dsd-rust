@@ -315,6 +315,7 @@ mod tests {
                 queued_frames: 44_100,
                 queue_frames: 88_200,
             },
+            joins: 0,
             playlist_len: 1,
             index: 0,
             error: None,

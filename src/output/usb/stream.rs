@@ -7,8 +7,8 @@
 
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -61,6 +61,7 @@ fn tolerable(result: sys::IOReturn) -> bool {
 
 /// One transfer's data buffer and frame list, both allocated by IOKit for DMA.
 struct Slot {
+    audio_frames: u64,
     data: *mut c_void,
     frames: *mut sys::IOUSBLowLatencyIsocFrame,
 }
@@ -93,6 +94,9 @@ struct Engine {
     state: Arc<PlaybackState>,
     stop: Arc<AtomicBool>,
     running: bool,
+    last_output: Instant,
+    max_packet: usize,
+    failure: Arc<Mutex<Option<String>>>,
     feedback_updates: u64,
     /// Transfers IOKit has taken and not yet completed. Their buffers and this engine have
     /// to outlive every one of them, so nothing is freed while this is above zero.
@@ -103,15 +107,45 @@ struct Engine {
     in_flight: AtomicUsize,
 }
 
+fn usb_error(stage: &str, code: sys::IOReturn) -> String {
+    let reason = match code as u32 {
+        0xe00002c0 | 0xe00002d7 | 0xe00002d9 => "DAC disconnected or offline",
+        _ if code == sys::kIOReturnUnderrun => "USB underrun",
+        _ => "USB transfer failure",
+    };
+    format!("{reason} during {stage} (IOReturn 0x{code:08x}); press Play to retry")
+}
+
+fn check_packet(status: sys::IOReturn, actual: u16, requested: u16) -> Result<()> {
+    if !succeeded(status) {
+        bail!("{}", usb_error("output microframe", status));
+    }
+    if actual != requested {
+        bail!("short USB output microframe: {actual} of {requested} bytes");
+    }
+    Ok(())
+}
+
 impl Engine {
+    fn fail(&mut self, reason: String) {
+        if self.running && !self.stop.load(Ordering::Relaxed) {
+            *self.failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
+        }
+        self.running = false;
+    }
+
     /// Copy queued DSD into one microframe, padding with DSD silence rather than zero so an
     /// underrun never drops the DAC out of lock.
-    fn fill(&mut self, dst: &mut [u8]) {
-        if self.state.flush.swap(false, Ordering::AcqRel) {
+    fn fill(&mut self, dst: &mut [u8]) -> u64 {
+        if self.state.flush.load(Ordering::Acquire) {
             let queued = self.consumer.slots();
             if let Ok(stale) = self.consumer.read_chunk(queued) {
                 stale.commit_all();
             }
+            for slot in &mut self.slots {
+                slot.audio_frames = 0;
+            }
+            self.state.flush.store(false, Ordering::Release);
         }
 
         let held = self.state.silence.load(Ordering::Relaxed)
@@ -119,7 +153,7 @@ impl Engine {
             || self.state.seeking.load(Ordering::Relaxed);
         if held {
             dst.fill(DSD_SILENCE_BYTE);
-            return;
+            return 0;
         }
 
         let want = dst.len();
@@ -136,14 +170,16 @@ impl Engine {
         }
         if written < want {
             dst[written..].fill(DSD_SILENCE_BYTE);
-            let short = (want - written) / self.frame_bytes;
+            let short = if self.state.eof.load(Ordering::Relaxed) {
+                0
+            } else {
+                (want - written) / self.frame_bytes
+            };
             self.state
                 .underrun_frames
                 .fetch_add(short as u64, Ordering::Relaxed);
         }
-        self.state
-            .frames_played
-            .fetch_add((written / self.frame_bytes) as u64, Ordering::Relaxed);
+        (written / self.frame_bytes) as u64
     }
 
     /// Size every microframe of one transfer and hand it to IOKit.
@@ -151,17 +187,26 @@ impl Engine {
         let data = self.slots[slot].data.cast::<u8>();
         let frames = self.slots[slot].frames;
         let mut offset = 0;
+        self.slots[slot].audio_frames = 0;
 
         for index in 0..UFRAMES_PER_XFER {
             self.carry += self.samples;
             let count = self.carry as usize;
             self.carry -= count as f64;
             let bytes = count * self.frame_bytes;
+            if bytes > self.max_packet {
+                self.fail(format!(
+                    "feedback requested {bytes} bytes; endpoint maximum is {}",
+                    self.max_packet
+                ));
+                return;
+            }
 
             // SAFETY: `data` is an IOKit buffer of UFRAMES_PER_XFER * max_packet bytes, and
             // `bytes` never exceeds max_packet for a rate the endpoint advertised.
             let slice = unsafe { std::slice::from_raw_parts_mut(data.add(offset), bytes) };
-            self.fill(slice);
+            let played = self.fill(slice);
+            self.slots[slot].audio_frames += played;
 
             // SAFETY: `frames` has UFRAMES_PER_XFER entries.
             unsafe {
@@ -177,6 +222,7 @@ impl Engine {
             engine: ptr::from_mut(self),
             slot,
         }));
+        let mut last = 0;
         for _ in 0..SUBMIT_ATTEMPTS {
             // SAFETY: the interface is held open and the buffers outlive the transfer.
             let result = unsafe {
@@ -198,36 +244,49 @@ impl Engine {
                 self.in_flight.fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            self.resync_output();
+            last = result;
         }
         // SAFETY: no callback will fire for a transfer that never started.
         drop(unsafe { Box::from_raw(token) });
-        debug!("native DSD output chain stopped: no transfer would schedule");
-        self.running = false;
+        self.fail(usb_error("output scheduling", last));
     }
 
     fn on_complete(&mut self, slot: usize, result: sys::IOReturn) {
         self.transfer_returned();
-        if !tolerable(result) {
-            // Stopping aborts every transfer still on the wire, so an error on the way out
-            // is the teardown working rather than the stream breaking.
-            if !self.stop.load(Ordering::Relaxed) {
-                debug!("native DSD transfer failed: IOReturn 0x{result:08x}");
-            }
-            self.running = false;
+        if !self.running || self.stop.load(Ordering::Relaxed) {
             return;
         }
-        if self.running && !self.stop.load(Ordering::Relaxed) {
-            self.submit(slot);
+        if !succeeded(result) {
+            self.fail(usb_error("output completion", result));
+            return;
         }
+        for index in 0..UFRAMES_PER_XFER {
+            // SAFETY: this slot belongs to the completed transfer until resubmission.
+            let packet = unsafe { &*self.slots[slot].frames.add(index) };
+            if let Err(error) = check_packet(packet.frStatus, packet.frActCount, packet.frReqCount)
+            {
+                self.fail(error.to_string());
+                return;
+            }
+        }
+        self.state
+            .frames_played
+            .fetch_add(self.slots[slot].audio_frames, Ordering::Relaxed);
+        self.last_output = Instant::now();
+        self.submit(slot);
     }
 
     /// Read the DAC's requested rate. High-speed feedback is 16.16 samples per microframe.
     fn on_feedback(&mut self, result: sys::IOReturn) {
         self.transfer_returned();
-        if tolerable(result)
-            && let Some(feedback) = self.feedback.as_ref()
-        {
+        if !self.running || self.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if !tolerable(result) {
+            self.fail(usb_error("feedback completion", result));
+            return;
+        }
+        if let Some(feedback) = self.feedback.as_ref() {
             for index in 0..UFRAMES_PER_XFER {
                 // SAFETY: the frame list and its buffer both have UFRAMES_PER_XFER entries.
                 let (actual, raw) = unsafe {
@@ -303,8 +362,7 @@ impl Engine {
             self.feedback_frame = 0;
             self.resync_feedback();
         }
-        debug!("native DSD feedback chain stopped; holding the last rate");
-        self.feedback_pipe = None;
+        self.fail("USB feedback endpoint stopped accepting transfers".into());
     }
 
     fn bus_frame(&self) -> Option<u64> {
@@ -320,15 +378,6 @@ impl Engine {
             )
         };
         succeeded(result).then_some(frame)
-    }
-
-    /// Re-anchor a chain whose next frame has already passed on the bus.
-    fn resync_output(&mut self) {
-        if let Some(now) = self.bus_frame()
-            && self.next_frame <= now + 2
-        {
-            self.next_frame = now + START_LEAD / 2;
-        }
     }
 
     fn resync_feedback(&mut self) {
@@ -405,6 +454,7 @@ unsafe extern "C" fn on_feedback(refcon: *mut c_void, result: sys::IOReturn, _ar
 
 /// A running native DSD stream. Dropping it stops the engine and hands the DAC back.
 pub struct NativeStream {
+    failure: Arc<Mutex<Option<String>>>,
     stop: Arc<AtomicBool>,
     engine: Option<JoinHandle<Held>>,
 }
@@ -433,6 +483,8 @@ impl NativeStream {
         }
 
         let stop = Arc::new(AtomicBool::new(false));
+        let failure = Arc::new(Mutex::new(None));
+        let thread_failure = Arc::clone(&failure);
         let thread_state = Arc::clone(&state);
         let thread_stop = Arc::clone(&stop);
         let engine = thread::Builder::new()
@@ -442,6 +494,7 @@ impl NativeStream {
                     held,
                     consumer,
                     thread_state,
+                    thread_failure,
                     thread_stop,
                     out_pipe,
                     feedback_pipe,
@@ -452,12 +505,20 @@ impl NativeStream {
             })?;
 
         Ok(Self {
+            failure,
             stop,
             engine: Some(engine),
         })
     }
 
     /// False once the engine thread has ended, whether it was asked to or gave up on its own.
+    pub fn failure(&self) -> Option<String> {
+        self.failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub fn is_running(&self) -> bool {
         self.engine
             .as_ref()
@@ -486,6 +547,7 @@ fn run(
     held: Held,
     consumer: Consumer<u8>,
     state: Arc<PlaybackState>,
+    failure: Arc<Mutex<Option<String>>>,
     stop: Arc<AtomicBool>,
     out_pipe: u8,
     feedback_pipe: Option<u8>,
@@ -511,6 +573,9 @@ fn run(
         state,
         stop: Arc::clone(&stop),
         running: true,
+        max_packet,
+        last_output: Instant::now(),
+        failure,
         feedback_updates: 0,
         in_flight: AtomicUsize::new(0),
     });
@@ -519,7 +584,7 @@ fn run(
     unsafe {
         for _ in 0..NUM_SLOTS {
             let Some(slot) = create_slot(streaming, UFRAMES_PER_XFER * max_packet, false) else {
-                debug!("native DSD: cannot allocate transfer buffers");
+                engine.fail("cannot allocate native USB transfer buffers".into());
                 destroy_slots(streaming, &mut engine);
                 return engine.take_dac();
             };
@@ -528,7 +593,9 @@ fn run(
         if feedback_pipe.is_some() {
             engine.feedback = create_slot(streaming, UFRAMES_PER_XFER * 4, true);
             if engine.feedback.is_none() {
-                engine.feedback_pipe = None;
+                engine.fail("cannot allocate native USB feedback buffer".into());
+                destroy_slots(streaming, &mut engine);
+                return engine.take_dac();
             }
         }
 
@@ -538,7 +605,7 @@ fn run(
             CreateInterfaceAsyncEventSource,
             &raw mut source
         )) {
-            debug!("native DSD: cannot create an async event source");
+            engine.fail("cannot create native USB completion source".into());
             destroy_slots(streaming, &mut engine);
             return engine.take_dac();
         }
@@ -556,11 +623,17 @@ fn run(
             engine.submit_feedback();
         }
         for slot in 0..NUM_SLOTS {
+            if !engine.running {
+                break;
+            }
             engine.submit(slot);
         }
 
         while engine.running && !stop.load(Ordering::Relaxed) {
             sys::CFRunLoopRunInMode(sys::kCFRunLoopDefaultMode, 0.05, 1);
+            if engine.last_output.elapsed() >= Duration::from_secs(2) {
+                engine.fail("native USB completions stopped; check the DAC connection and press Play to retry".into());
+            }
         }
         engine.running = false;
         // Take back every transfer still on the wire and let its completion land. Freeing
@@ -581,6 +654,7 @@ fn run(
             source,
             sys::kCFRunLoopDefaultMode,
         );
+        sys::CFRelease(source.cast());
         debug!(
             "native DSD engine stopped after {} feedback updates",
             engine.feedback_updates
@@ -642,6 +716,7 @@ unsafe fn create_slot(
             return None;
         }
         Some(Slot {
+            audio_frames: 0,
             data,
             frames: frames.cast::<sys::IOUSBLowLatencyIsocFrame>(),
         })
@@ -659,5 +734,32 @@ unsafe fn destroy_slots(streaming: *mut *mut sys::IOUSBInterfaceInterface500, en
                 slot.frames.cast::<c_void>()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_short_or_failed_usb_packet_is_never_acknowledged_as_played() {
+        assert!(check_packet(0, 352, 352).is_ok());
+        assert!(
+            check_packet(0, 344, 352)
+                .unwrap_err()
+                .to_string()
+                .contains("short")
+        );
+        assert!(
+            check_packet(sys::kIOReturnUnderrun, 352, 352)
+                .unwrap_err()
+                .to_string()
+                .contains("underrun")
+        );
+        assert!(
+            check_packet(0xe00002c0_u32 as i32, 0, 352)
+                .unwrap_err()
+                .to_string()
+                .contains("disconnected")
+        );
     }
 }

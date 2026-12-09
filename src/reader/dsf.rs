@@ -18,6 +18,7 @@ pub struct DsfReader<R> {
     bit_order: BitOrder,
     block_bytes: usize,
     audio_bytes_per_channel: u64,
+    sample_count: u64,
     /// Where the audio starts, so a seek can address the blocks from it.
     data_start: u64,
     emitted: u64,
@@ -100,7 +101,9 @@ impl<R: Read + Seek + Send + 'static> DsfReader<R> {
         ensure!(&data[0..4] == b"data", "missing data chunk");
         let data_bytes = u64_at(&data, 4).saturating_sub(DATA_HEADER_LEN as u64);
 
-        let audio_bytes_per_channel = (sample_count / 8).min(data_bytes / u64::from(channels));
+        let audio_bytes_per_channel = sample_count
+            .div_ceil(8)
+            .min(data_bytes / u64::from(channels));
         ensure!(audio_bytes_per_channel > 0, "no audio in data chunk");
 
         let data_start = inner.stream_position()?;
@@ -126,6 +129,7 @@ impl<R: Read + Seek + Send + 'static> DsfReader<R> {
             bit_order,
             block_bytes,
             audio_bytes_per_channel,
+            sample_count,
             data_start,
             emitted: 0,
             scratch: vec![0; block_bytes * channels as usize],
@@ -145,6 +149,10 @@ impl<R: Read + Seek + Send + 'static> DsdSource for DsfReader<R> {
 
     fn total_bytes_per_channel(&self) -> u64 {
         self.audio_bytes_per_channel
+    }
+
+    fn sample_count(&self) -> u64 {
+        self.sample_count
     }
 
     fn chunk_bytes(&self) -> usize {

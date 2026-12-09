@@ -7,6 +7,7 @@ mod native;
 mod output;
 mod player;
 mod reader;
+mod sequence;
 #[cfg(test)]
 mod test_dir;
 mod tui;
@@ -163,14 +164,15 @@ fn play_all(files: &[PathBuf], device: Option<&str>, options: &PlayOptions) -> R
         playlist.extend(reader::tracks_of(file)?);
     }
 
-    for track in &playlist {
-        let played = player::play(track, &mut target, options, &stop);
+    let mut index = 0;
+    while index < playlist.len() {
+        let played = player::play(&playlist, index, &mut target, options, &stop);
         // An interrupt can surface as an error from a half-opened device. The user asked to
         // stop, so that is not worth reporting as a failure.
         if interrupted.load(Ordering::Relaxed) {
             break;
         }
-        played?;
+        index = played?;
     }
     Ok(())
 }

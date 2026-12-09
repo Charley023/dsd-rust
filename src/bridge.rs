@@ -368,19 +368,69 @@ impl Bridge {
                 }
                 self.snapshot()
             }
+            ["DIAGNOSTICS"] => {
+                let status = self.status()?;
+                let mut data = vec!["DIAGNOSTICS".into(), "1".into()];
+                let mut field = |key: &str, value: String| {
+                    data.extend([key.to_owned(), value]);
+                };
+                field("state", status.state.label().into());
+                field("error", status.error.unwrap_or_default());
+                if let (Some(track), Some(device)) = (status.track, status.device) {
+                    let (rate, bits) = match track.format {
+                        crate::audio::AudioFormat::Dsd(f) => (f.rate.hz(), 1),
+                        crate::audio::AudioFormat::Pcm(f) => (f.rate, f.bits),
+                    };
+                    field("queue_index", status.index.to_string());
+                    field("source_container", track.container.into());
+                    field("source_hz", rate.to_string());
+                    field("source_bits", bits.to_string());
+                    field("channels", track.format.channels().to_string());
+                    field("device", device.name);
+                    field("carrier", device.carrier.into());
+                    field("carrier_hz", device.pcm_rate.to_string());
+                    field("encoding", device.transport.into());
+                    field("exclusive", device.exclusive.to_string());
+                    field("mixing_disabled", device.mixing_disabled.to_string());
+                    field("queued_frames", status.progress.queued_frames.to_string());
+                    field("track_frames", status.progress.frames_played.to_string());
+                    field(
+                        "underrun_frames",
+                        status.progress.underrun_frames.to_string(),
+                    );
+                    field("continuous_transitions", status.joins.to_string());
+                }
+                Ok(data)
+            }
             ["STATUS"] => self.snapshot(),
             _ => bail!("unknown request or invalid arguments"),
         }
     }
 
+    fn status(&self) -> Result<Status> {
+        self.engine
+            .as_ref()
+            .map_or_else(|| Ok(Status::default()), Engine::synchronized_status)
+    }
+
     fn snapshot(&self) -> Result<Vec<String>> {
-        let status = match &self.engine {
-            Some(engine) => engine.synchronized_status()?,
-            None => Status::default(),
-        };
+        let status = self.status()?;
         let active = status.state != State::Stopped;
         let track = status.track.filter(|_| active);
         let device = status.device.filter(|_| active);
+        let mut warnings = Vec::new();
+        if let Some(volume) = device.as_ref().and_then(|d| d.volume).filter(|v| *v < 1.0) {
+            warnings.push(format!(
+                "Device volume is {:.0}%. Software volume may alter the stream.",
+                volume * 100.0
+            ));
+        }
+        if status.progress.underrun_frames > 0 {
+            warnings.push(format!(
+                "Buffer underrun: {} carrier frames of silence during this stream.",
+                status.progress.underrun_frames
+            ));
+        }
         Ok(vec![
             "STATUS".into(),
             status.state.label().into(),
@@ -399,16 +449,7 @@ impl Bridge {
                 .as_ref()
                 .map(|d| d.transport.to_owned())
                 .unwrap_or_default(),
-            device
-                .and_then(|d| d.volume)
-                .filter(|v| *v < 1.0)
-                .map(|v| {
-                    format!(
-                        "Device volume is {:.0}%. Software volume may alter the stream.",
-                        v * 100.0
-                    )
-                })
-                .unwrap_or_default(),
+            warnings.join(" "),
         ])
     }
 }

@@ -47,7 +47,7 @@ pub enum Repeat {
 }
 
 impl Repeat {
-    fn next(self, index: usize, len: usize) -> Option<usize> {
+    pub(crate) fn next(self, index: usize, len: usize) -> Option<usize> {
         match self {
             Self::Track if index < len => Some(index),
             _ if index + 1 < len => Some(index + 1),
@@ -94,6 +94,7 @@ pub struct Status {
     pub playlist_len: usize,
     pub index: usize,
     pub error: Option<String>,
+    pub joins: u64,
     /// The device's own volume, which macOS drives whether or not anything is playing.
     pub volume: Option<Volume>,
 }
@@ -248,15 +249,34 @@ impl Worker {
             let timeout = if self.session.is_some() { POLL } else { IDLE };
             match self.commands.recv_timeout(timeout) {
                 Ok(Command::Quit) | Err(RecvTimeoutError::Disconnected) => break,
-                Ok(command) => self.handle(command),
+                Ok(command) => {
+                    self.sync_index();
+                    self.handle(command);
+                }
                 Err(RecvTimeoutError::Timeout) => {}
             }
+            self.sync_index();
             if !self.end_if_stalled() {
                 self.advance_if_complete();
             }
             self.publish();
         }
         self.stop_playback();
+    }
+
+    fn sync_index(&mut self) {
+        if let Some(session) = &self.session {
+            self.index = session.index();
+        }
+    }
+
+    fn edit_session(&mut self, previous: &[Option<usize>]) {
+        if let Some(session) = &self.session
+            && let Err(error) = session.edit(&self.playlist, previous, self.repeat)
+        {
+            self.stop_playback();
+            self.set_error(Some(format!("{error:#}")));
+        }
     }
 
     fn handle(&mut self, command: Command) {
@@ -279,6 +299,7 @@ impl Worker {
                     self.index = 0;
                 }
                 self.playlist = tracks;
+                self.edit_session(&previous);
             }
             Command::InsertNext(tracks, reply) => {
                 let index = if self.session.is_some() {
@@ -286,10 +307,16 @@ impl Worker {
                 } else {
                     0
                 };
+                let mut previous: Vec<_> = (0..self.playlist.len()).map(Some).collect();
+                previous.splice(index..index, std::iter::repeat_n(None, tracks.len()));
                 self.playlist.splice(index..index, tracks);
+                self.edit_session(&previous);
                 let _ = reply.send(index);
             }
-            Command::Repeat(repeat) => self.repeat = repeat,
+            Command::Repeat(repeat) => {
+                self.repeat = repeat;
+                self.edit_session(&(0..self.playlist.len()).map(Some).collect::<Vec<_>>());
+            }
             Command::Toggle => match &self.session {
                 Some(session) => session.set_paused(!session.is_paused()),
                 None if !self.playlist.is_empty() => self.start(self.index),
@@ -317,6 +344,7 @@ impl Worker {
             }
             Command::Volume(decibels) => self.set_volume(decibels),
             Command::Barrier(done) => {
+                self.publish();
                 let _ = done.send(());
             }
             Command::Quit => {}
@@ -358,8 +386,16 @@ impl Worker {
                 if let Some(previous) = previous {
                     previous.finish(target)?;
                 }
-                let track = track.ok_or_else(|| anyhow::anyhow!("no track selected"))?;
-                Playback::open_at(track, target, &self.options, &self.stop, seconds)
+                anyhow::ensure!(track.is_some(), "no track selected");
+                Playback::open_at(
+                    &self.playlist,
+                    index,
+                    self.repeat,
+                    target,
+                    &self.options,
+                    &self.stop,
+                    seconds,
+                )
             },
             Target::release_dac,
         );
@@ -377,6 +413,7 @@ impl Worker {
         if !self.session.as_ref().is_some_and(Playback::is_complete) {
             return;
         }
+        self.sync_index(); // the last buffer can complete after the previous poll
         if let Some(next) = self.repeat.next(self.index, self.playlist.len()) {
             self.start(next);
         } else {
@@ -387,18 +424,20 @@ impl Worker {
     /// A dead engine ends playback with a reason, rather than leaving the transport saying
     /// "playing" over a counter that never moves and a DAC nothing will hand back.
     fn end_if_stalled(&mut self) -> bool {
-        if self.session.as_ref().is_some_and(Playback::reader_exited) {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(Playback::reader_failed_and_drained)
+        {
             self.set_error(Some("audio reader exited".into()));
             self.stop_playback(); // joining the reader supplies the underlying error
             return true;
         }
-        if !self.session.as_ref().is_some_and(Playback::has_stalled) {
+        let Some(reason) = self.session.as_ref().and_then(Playback::failure) else {
             return false;
-        }
+        };
         self.stop_playback();
-        self.set_error(Some(
-            "the DAC stopped accepting transfers, so playback ended".to_owned(),
-        ));
+        self.set_error(Some(reason));
         true
     }
 
@@ -437,6 +476,10 @@ impl Worker {
         let Some(session) = &self.session else {
             status.state = State::Stopped;
             status.progress = Progress::default();
+            status.joins = 0;
+            status.device = None;
+            status.track = None;
+            status.track_ref = None;
             return;
         };
         status.state = if session.is_paused() {
@@ -444,10 +487,13 @@ impl Worker {
         } else {
             State::Playing
         };
-        status.track_ref = self.playlist.get(self.index).cloned();
-        status.track = Some(session.track());
+        let (segment, progress) = session.snapshot();
+        status.index = segment.index;
+        status.track_ref = self.playlist.get(segment.index).cloned();
+        status.track = Some(segment.info);
+        status.joins = session.joins();
         status.device = Some(session.device());
-        status.progress = session.progress();
+        status.progress = progress;
     }
 }
 

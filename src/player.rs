@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::audio::AudioFormat;
 use crate::dsd::DsdRate;
+use crate::engine::Repeat;
 use crate::output::hal::Volume;
 use crate::output::stream::{
     Carrier, DOP_PCM_RATES, DeviceBusy, Output, Request, probe_dop_rate, supported_dop_rates,
@@ -14,6 +15,7 @@ use crate::output::usb::session::NativeSession;
 use crate::output::{self, hal::Device};
 use crate::reader::tags::TrackTags;
 use crate::reader::{self, Source, TrackRef};
+use crate::sequence::{Segment, Sequence};
 use anyhow::{Context, Result, bail};
 use rtrb::{Producer, RingBuffer};
 use tracing::{debug, warn};
@@ -63,6 +65,7 @@ pub struct PlayOptions {
 /// system default elsewhere, so re-resolving between tracks would pick the wrong one.
 pub struct Target {
     pub device: Device,
+    uid: String,
     pub name: String,
     /// Kept so the native USB path can resolve the same DAC: Core Audio and USB report
     /// different names for one device, so only the user's own query matches both.
@@ -94,6 +97,7 @@ impl Target {
             unprobed_rates: unadvertised_dop_rates(&name, &dop_rates),
             probed_rates: Vec::new(),
             dop_rates,
+            uid: device.uid()?,
             device,
             name,
             query: query.map(str::to_owned),
@@ -110,7 +114,7 @@ impl Target {
     /// and a DAC that answers yes skips the native path and the interface race behind it.
     fn carries_dop(&mut self, rate: DsdRate) -> Result<bool> {
         let pcm_rate = rate.dop_pcm_rate();
-        if self.dop_rates.contains(&pcm_rate) {
+        if self.dop_rates.contains(&pcm_rate) || self.probed_rates.contains(&pcm_rate) {
             return Ok(true);
         }
         if !self.unprobed_rates.contains(&pcm_rate) {
@@ -165,11 +169,10 @@ impl Target {
     ///
     /// Core Audio cannot see a device whose interfaces this process holds, and claiming one
     /// re-enumerates it, which retires the `AudioDeviceID` that `device` names. The device is
-    /// looked up by name rather than by the user's query, because a query of `None` means the
-    /// system default, which a device that has just come back is not yet.
+    /// looked up by its original UID because enumeration can change both its ID and the system default.
     fn restore_core_audio(&mut self) -> Result<()> {
         self.release_dac();
-        if !self.stale {
+        if !self.stale && self.device.uid().is_ok_and(|uid| uid == self.uid) {
             return Ok(());
         }
         let name = self.name.clone();
@@ -177,8 +180,9 @@ impl Target {
         loop {
             // A device on its way out is still listed for a moment, but its streams are
             // already gone, so the rates it reports are what says it is really back.
-            if let Ok((device, found)) = output::find_device(Some(&name))
-                && !supported_dop_rates(&device).is_empty()
+            if let Ok((device, found)) = output::find_device(Some(&self.uid))
+                && device.uid().is_ok_and(|uid| uid == self.uid)
+                && device.output_streams().is_ok_and(|s| !s.is_empty())
             {
                 self.device = device;
                 self.name = found;
@@ -226,7 +230,7 @@ fn unadvertised_dop_rates(name: &str, advertised: &[u32]) -> Vec<u32> {
 #[derive(Debug, Default)]
 struct FeedState {
     frames_written: AtomicU64,
-    finished: AtomicBool,
+    finished: Arc<AtomicBool>,
     /// Set to park the reader, so a seek can take the source and drop the queue knowing
     /// nothing from the old position is still on its way.
     seeking: AtomicBool,
@@ -280,6 +284,8 @@ impl Progress {
 
 /// One track playing to one device: the reader thread, the carrier queue, and the callback.
 pub struct Session {
+    sequence: Sequence,
+    heartbeat: std::cell::Cell<(u64, Instant)>,
     output: Output,
     /// Shared with the reader thread, which gives it up whenever a seek asks for it.
     source: Arc<Mutex<Source>>,
@@ -294,13 +300,13 @@ pub struct Session {
 impl Session {
     /// Open the recording, take over the device, prefill the queue, and start the callback.
     pub fn open(
-        track: &TrackRef,
+        sequence: &Sequence,
         target: &Target,
         options: &PlayOptions,
         stop: &Arc<AtomicBool>,
         seconds: f64,
     ) -> Result<Self> {
-        let mut source = reader::open(track)?;
+        let mut source = sequence.source(16)?;
         let format = source.format();
         let channels = format.channels() as usize;
         let pcm_rate = format.carrier_rate();
@@ -364,36 +370,56 @@ impl Session {
                 .flatten(),
         };
 
-        let feed = Arc::new(FeedState::default());
+        let feed = Arc::new(FeedState {
+            finished: Arc::clone(&output.state.eof),
+            ..Default::default()
+        });
         feed.frames_written.store(initial_frame, Ordering::Relaxed);
         output
             .state
             .frames_played
             .store(initial_frame, Ordering::Relaxed);
         let source = Arc::new(Mutex::new(source));
+        let feeder_stop = Arc::new(AtomicBool::new(false));
         let feeder = spawn_feeder(
             Arc::clone(&source),
             producer,
             Arc::clone(&feed),
-            Arc::clone(stop),
+            Arc::clone(&feeder_stop),
         );
 
         let prefill = (capacity / channels / 2) as u64;
-        while feed.frames_written.load(Ordering::Relaxed)
-            < initial_frame.saturating_add(prefill).min(info.total_frames)
+        while feed.frames_written.load(Ordering::Relaxed) < initial_frame.saturating_add(prefill)
             && !feed.finished.load(Ordering::Relaxed)
+            && !feeder.is_finished()
             && !stop.load(Ordering::Relaxed)
         {
             thread::sleep(Duration::from_millis(5));
         }
 
-        output.start()?;
+        if stop.load(Ordering::Relaxed)
+            || (feeder.is_finished()
+                && feed.frames_written.load(Ordering::Relaxed) == initial_frame)
+        {
+            feeder_stop.store(true, Ordering::Relaxed);
+            feeder
+                .join()
+                .map_err(|_| anyhow::anyhow!("audio reader panicked"))??;
+            bail!("audio reader stopped before Core Audio started");
+        }
+        if let Err(error) = output.start() {
+            feeder_stop.store(true, Ordering::Relaxed);
+            let _ = feeder.join();
+            return Err(error);
+        }
         Ok(Self {
+            sequence: sequence.clone(),
+            heartbeat: std::cell::Cell::new((0, Instant::now())),
             output,
             source,
             feeder: Some(feeder),
             feed,
-            stop: Arc::clone(stop),
+            stop: feeder_stop,
             queue_frames: (capacity / channels) as u64,
             track: info,
             device,
@@ -402,7 +428,7 @@ impl Session {
 
     /// Open a track, giving a device that is still settling from the previous one more goes.
     pub fn open_retrying(
-        track: &TrackRef,
+        sequence: &Sequence,
         target: &Target,
         options: &PlayOptions,
         stop: &Arc<AtomicBool>,
@@ -410,14 +436,14 @@ impl Session {
     ) -> Result<Self> {
         let mut last = None;
         for attempt in 1..=SETUP_ATTEMPTS {
-            let error = match Self::open(track, target, options, stop, seconds) {
+            let error = match Self::open(sequence, target, options, stop, seconds) {
                 Ok(session) => return Ok(session),
                 Err(error) => error,
             };
             if attempt == SETUP_ATTEMPTS || error.downcast_ref::<DeviceBusy>().is_none() {
                 return Err(error);
             }
-            debug!("{error}; retrying {track}");
+            debug!("{error}; retrying Core Audio acquisition");
             thread::sleep(SETTLE);
             last = Some(error);
         }
@@ -461,11 +487,11 @@ impl Session {
     pub fn seek(&self, position: SeekPosition) -> Result<()> {
         self.output.state.seeking.store(true, Ordering::Relaxed);
         self.feed.seeking.store(true, Ordering::Relaxed);
-        let result = self.reposition(position);
+        self.reposition(position)?;
         self.feed.seeking.store(false, Ordering::Relaxed);
         self.await_prefill();
         self.output.state.seeking.store(false, Ordering::Relaxed);
-        result
+        Ok(())
     }
 
     /// Take the source from the parked reader, move it, and drop the queue that was filled
@@ -474,11 +500,11 @@ impl Session {
         let target = position.target(
             self.progress().elapsed,
             f64::from(self.device.pcm_rate),
-            self.track.total_frames,
+            u64::MAX,
         );
         let mut source = self.source.lock().unwrap_or_else(PoisonError::into_inner);
         let frames = source.seek(target)?;
-        self.output.state.drop_queued();
+        self.output.state.drop_queued()?;
         self.output
             .state
             .frames_played
@@ -508,7 +534,9 @@ impl Session {
         self.output.stop();
         self.stop.store(true, Ordering::Relaxed);
         let result = match self.feeder.take() {
-            Some(feeder) => feeder.join().unwrap_or_else(|_| Ok(())),
+            Some(feeder) => feeder
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("audio reader panicked"))),
             None => Ok(()),
         };
         self.stop.store(false, Ordering::Relaxed);
@@ -536,23 +564,27 @@ impl Playback {
     /// Open `track`. PCM and DSD alike go through Core Audio at the rate the recording
     /// wants; only a DAC whose PCM rates cannot carry a DSD file as DoP takes the native
     /// path, where 32 DSD bits ride in each frame instead of 16.
-    pub fn open(
-        track: &TrackRef,
-        target: &mut Target,
-        options: &PlayOptions,
-        stop: &Arc<AtomicBool>,
-    ) -> Result<Self> {
-        Self::open_at(track, target, options, stop, 0.0)
-    }
-
     pub fn open_at(
-        track: &TrackRef,
+        tracks: &[TrackRef],
+        index: usize,
+        repeat: Repeat,
         target: &mut Target,
         options: &PlayOptions,
         stop: &Arc<AtomicBool>,
         seconds: f64,
     ) -> Result<Self> {
-        let format = reader::open(track)?.format();
+        let format = reader::open(&tracks[index])?.format();
+        if let Some(dsd) = format.dsd() {
+            anyhow::ensure!(
+                dsd.rate.hz() > 0 && dsd.rate.hz() % 16 == 0,
+                "unsupported DSD clock {}",
+                dsd.rate
+            );
+        }
+        let sequence = Sequence::new(tracks, index, repeat);
+        if target.stale && target.dac.is_none() {
+            target.restore_core_audio()?;
+        }
         let carried_as_dop = match format.dsd() {
             // PCM is carried by locking the device to the file's own sample rate, which every
             // DAC that plays the rate at all can do.
@@ -563,12 +595,16 @@ impl Playback {
             // Core Audio cannot see a DAC this process is holding for native DSD, so a claim
             // carried over from an earlier track ends here.
             target.restore_core_audio()?;
-            let session = Session::open_retrying(track, target, options, stop, seconds)?;
+            let session = Session::open_retrying(&sequence, target, options, stop, seconds)?;
             return Ok(Self::CoreAudio(Box::new(session)));
         }
         // The native path takes both audio interfaces away from usbaudiod for the whole
         // track, which is heavier than hog mode and cannot be shared. Say so rather than
         // quietly doing the opposite of what was asked.
+        anyhow::ensure!(
+            format.dsd().is_some_and(|f| f.rate.hz() % 32 == 0),
+            "unsupported native DSD clock for {format}"
+        );
         if !options.exclusive {
             bail!(
                 "{} cannot carry {format} over DoP, and the native DSD path always claims the \
@@ -582,15 +618,59 @@ impl Playback {
         // Even a claim that fails may have re-enumerated the DAC, so Core Audio has to look
         // it up again before anything goes back over DoP.
         target.stale = true;
-        let session = NativeSession::open(track, target, options.buffer_ms, stop, seconds)?;
+        let session = NativeSession::open(&sequence, target, options.buffer_ms, stop, seconds)?;
         Ok(Self::Native(Box::new(session)))
     }
 
-    pub fn track(&self) -> TrackInfo {
+    fn sequence(&self) -> &Sequence {
         match self {
-            Self::CoreAudio(session) => session.track.clone(),
-            Self::Native(session) => session.track(),
+            Self::CoreAudio(s) => &s.sequence,
+            Self::Native(s) => &s.sequence,
         }
+    }
+
+    fn samples_per_frame(&self) -> u64 {
+        match self {
+            Self::Native(_) => 32,
+            Self::CoreAudio(s) if s.track.format.dsd().is_some() => 16,
+            _ => 1,
+        }
+    }
+
+    fn segment(&self, frames: u64) -> Segment {
+        self.sequence()
+            .locate(frames.saturating_mul(self.samples_per_frame()))
+    }
+
+    pub fn joins(&self) -> u64 {
+        self.sequence().joins()
+    }
+
+    pub fn index(&self) -> usize {
+        self.segment(self.raw_progress().frames_played).index
+    }
+
+    pub fn track(&self) -> TrackInfo {
+        self.segment(self.raw_progress().frames_played).info
+    }
+
+    pub fn edit(
+        &self,
+        tracks: &[TrackRef],
+        previous: &[Option<usize>],
+        repeat: Repeat,
+    ) -> Result<()> {
+        // The worker selected the occurrence at command dispatch. The output clock may
+        // have ticked since then, so keep that same occurrence while remapping its index.
+        let segment = self.sequence().current();
+        let width = self.samples_per_frame();
+        let samples = (self.raw_progress().frames_played * width).saturating_sub(segment.start);
+        let elapsed = (samples as f64 / (f64::from(self.device().pcm_rate) * width as f64))
+            .min(segment.info.duration);
+        if self.sequence().edit(tracks, previous, repeat) {
+            self.seek_current(SeekPosition::Absolute(elapsed))?;
+        }
+        Ok(())
     }
 
     pub fn device(&self) -> DeviceInfo {
@@ -601,6 +681,21 @@ impl Playback {
     }
 
     pub fn progress(&self) -> Progress {
+        self.snapshot().1
+    }
+
+    pub fn snapshot(&self) -> (Segment, Progress) {
+        let mut progress = self.raw_progress();
+        let width = self.samples_per_frame();
+        let segment = self.segment(progress.frames_played);
+        let samples = (progress.frames_played * width).saturating_sub(segment.start);
+        progress.frames_played = samples / width;
+        progress.elapsed = (samples as f64 / (self.device().pcm_rate as f64 * width as f64))
+            .min(segment.info.duration);
+        (segment, progress)
+    }
+
+    fn raw_progress(&self) -> Progress {
         match self {
             Self::CoreAudio(session) => session.progress(),
             Self::Native(session) => session.progress(),
@@ -615,31 +710,33 @@ impl Playback {
     }
 
     /// Readers park at EOF to support seeking. A reader exiting mid-session is a failure.
-    pub fn reader_exited(&self) -> bool {
-        match self {
+    pub fn reader_failed_and_drained(&self) -> bool {
+        let exited = match self {
             Self::CoreAudio(session) => session
                 .feeder
                 .as_ref()
                 .is_some_and(thread::JoinHandle::is_finished),
             Self::Native(session) => session.reader_exited(),
-        }
+        };
+        exited && (self.is_paused() || self.raw_progress().queued_frames == 0)
     }
 
-    /// True when playback stopped on its own, short of the end of the file. Only the native
-    /// path can: a Core Audio IOProc runs until it is told to stop.
-    pub fn has_stalled(&self) -> bool {
+    pub fn failure(&self) -> Option<String> {
         match self {
-            Self::CoreAudio(_) => false,
-            Self::Native(session) => session.has_stalled(),
-        }
-    }
-
-    /// True once the reader has queued the whole recording, after which silence is the tail
-    /// rather than a dropout.
-    pub fn fully_queued(&self) -> bool {
-        match self {
-            Self::CoreAudio(session) => session.feed.finished.load(Ordering::Relaxed),
-            Self::Native(session) => session.fully_queued(),
+            Self::Native(s) => s.failure(),
+            Self::CoreAudio(s) => {
+                let ticks = s.output.state.callbacks.load(Ordering::Relaxed);
+                let (previous, since) = s.heartbeat.get();
+                if ticks != previous {
+                    s.heartbeat.set((ticks, Instant::now()));
+                } else if since.elapsed() >= Duration::from_secs(2) {
+                    return Some(format!(
+                        "{}: Core Audio callbacks stopped; check the DAC connection and press Play to retry",
+                        s.device.name
+                    ));
+                }
+                None
+            }
         }
     }
 
@@ -659,6 +756,18 @@ impl Playback {
 
     /// Move to a position within the recording.
     pub fn seek(&self, position: SeekPosition) -> Result<()> {
+        let (segment, progress) = self.snapshot();
+        let elapsed = progress.elapsed;
+        let seconds = match position {
+            SeekPosition::Relative(delta) => elapsed + delta,
+            SeekPosition::Absolute(seconds) => seconds,
+        };
+        self.seek_current(SeekPosition::Absolute(
+            seconds.clamp(0.0, segment.info.duration),
+        ))
+    }
+
+    fn seek_current(&self, position: SeekPosition) -> Result<()> {
         match self {
             Self::CoreAudio(session) => session.seek(position),
             Self::Native(session) => session.seek(position),
@@ -680,12 +789,15 @@ impl Playback {
 
 /// Play one recording, printing progress until it ends or `stop` is set.
 pub fn play(
-    track: &TrackRef,
+    playlist: &[TrackRef],
+    index: usize,
     target: &mut Target,
     options: &PlayOptions,
     stop: &Arc<AtomicBool>,
-) -> Result<()> {
-    let session = Playback::open(track, target, options, stop)?;
+) -> Result<usize> {
+    let session = Playback::open_at(playlist, index, Repeat::Off, target, options, stop, 0.0)?;
+    let mut current = index;
+    let track = &playlist[index];
     let info = session.track();
     let device = session.device();
     warn_about_volume(&device);
@@ -710,42 +822,51 @@ pub fn play(
         }
     );
 
-    let duration = info.duration;
-    let mut dropouts = 0;
     let mut shown = u64::MAX;
-    let mut stalled = false;
+    let mut failure = None;
     while !stop.load(Ordering::Relaxed) {
         let progress = session.progress();
+        let index = session.index();
+        if current != index {
+            let track = session.track();
+            println!(
+                "\n{}  {}  {}",
+                playlist[index].label(),
+                track.format,
+                track.container
+            );
+            current = index;
+        }
+        if session.reader_failed_and_drained() {
+            break;
+        }
+
+        if let Some(reason) = session.failure() {
+            failure = Some(reason);
+            break;
+        }
         if session.is_complete() {
             break;
         }
-        if session.has_stalled() {
-            stalled = true;
-            break;
-        }
-        if !session.fully_queued() {
-            // Silence sent once the file is fully queued is the tail, not a dropout.
-            dropouts = progress.underrun_frames;
-        }
         if progress.elapsed as u64 != shown {
             shown = progress.elapsed as u64;
-            print_progress(progress.elapsed, duration);
+            print_progress(progress.elapsed, session.track().duration);
         }
         thread::sleep(POLL);
     }
 
     let frame_rate = device.pcm_rate;
-    let elapsed = session.progress().elapsed;
+    let (last, progress) = session.snapshot();
+    let dropouts = progress.underrun_frames;
+    let elapsed = progress.elapsed;
+    let duration = last.info.duration;
+    current = last.index;
     session.finish(target)?;
-    print_progress(if stalled { elapsed } else { duration }, duration);
+    print_progress(elapsed, duration);
     println!();
 
-    if stalled {
-        bail!(
-            "{}: stopped accepting transfers at {}; the track did not play out",
-            device.name,
-            clock(elapsed)
-        );
+    if let Some(reason) = failure {
+        bail!("{reason}");
     }
 
     if dropouts > 0 {
@@ -754,7 +875,7 @@ pub fn play(
             dropouts as f64 * 1000.0 / f64::from(frame_rate)
         );
     }
-    Ok(())
+    Ok(current + 1)
 }
 
 fn print_progress(elapsed: f64, duration: f64) {
@@ -852,7 +973,7 @@ fn queue(
         if stop.load(Ordering::Relaxed) || feed.seeking.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let free = producer.slots();
+        let free = producer.slots() / channels * channels;
         if free == 0 {
             thread::sleep(Duration::from_millis(2));
             continue;
@@ -870,6 +991,44 @@ fn queue(
 #[cfg(test)]
 mod tests {
     use crate::player::{SeekPosition, seek_to};
+
+    #[test]
+    fn failed_open_is_stopped_and_visible_through_the_actual_worker_barrier() {
+        use super::*;
+        use crate::engine::{Engine, State};
+        // This ID never reaches HAL. Opening the missing file fails before negotiation,
+        // and a stale target skips the idle volume lookup.
+        let target = Target {
+            device: Device(0),
+            uid: "absent".into(),
+            name: "absent".into(),
+            query: None,
+            dop_rates: vec![],
+            unprobed_rates: vec![],
+            probed_rates: vec![],
+            dac: None,
+            stale: true,
+        };
+        let dir = crate::test_dir::tempdir().unwrap();
+        let track = TrackRef::file(dir.path().join("missing.dsf"));
+        let engine = Engine::spawn(
+            target,
+            PlayOptions {
+                exclusive: true,
+                buffer_ms: 10,
+                buffer_frames: None,
+            },
+        );
+        engine.set_repeat(Repeat::Queue);
+        engine.load(vec![track], 0);
+        let failed = engine.synchronized_status().unwrap();
+        assert_eq!(failed.state, State::Stopped);
+        assert!(failed.error.unwrap().contains("missing.dsf"));
+        assert!(failed.device.is_none() && failed.track.is_none());
+        engine.stop();
+        assert_eq!(engine.synchronized_status().unwrap().state, State::Stopped);
+        drop(engine); // orderly worker join even after acquisition was abandoned
+    }
 
     /// One second of DSD64 carried as DoP is 176 400 frames.
     const DOP_SECOND: f64 = 176_400.0;

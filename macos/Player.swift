@@ -127,6 +127,18 @@ final class Player: ObservableObject {
         }
     }
 
+    func copyDiagnostics() async {
+        do {
+            let fields = try await backend.request(["DIAGNOSTICS"])
+            guard fields.starts(with: ["DIAGNOSTICS", "1"]), fields.count.isMultiple(of: 2) else { throw invalidReply }
+            let report = stride(from: 2, to: fields.count, by: 2).map {
+                "\(fields[$0]) = \(fields[$0 + 1])"
+            }.joined(separator: "\n")
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(report, forType: .string)
+        } catch { self.error = error.localizedDescription }
+    }
+
     func refreshDevices() { perform { try await self.updateDevices() } }
 
     func revealInFinder(_ recording: Recording) {
@@ -518,7 +530,7 @@ final class Player: ObservableObject {
                               format: fields[5], device: fields[6], carrier: fields[7], rate: rate,
                               sampleEncoding: fields[10], warning: fields[11])
         if transport.active { markPosition() }
-        else if wasActive { bookmark = nil }
+        else if wasActive && fields[9].isEmpty { bookmark = nil }
         if !fields[9].isEmpty { error = fields[9] }
     }
 }
