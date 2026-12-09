@@ -9,7 +9,7 @@ The source checkout is on `macos-gui`, based on `1701fd0`. At the start of this 
 | Artwork | Embedded DSF and DSDIFF ID3 and FLAC PICTURE artwork. Scoped sidecar lookup for audio files, cue sheets, SACD images, and multi-disc album folders. Thumbnails are generated on demand with ImageIO. |
 | Classical metadata | Album artist, composer, conductor, orchestra or ensemble, soloist, work, movement and movement number, disc number, track number, date, and genre where supplied. Existing playlists can reread metadata in place. |
 | Albums | Adjacent playlist tracks are grouped by folder and album. Imports sort affected albums by disc and track number. The album menu also sorts the selected section. Playlist rows show disc, track, file type, and source sample rate. The track context menu reveals the media file in Finder. |
-| Queue | Separate playback queue view with play, reorder, remove, and clear actions. Tracks and albums can play next or append during playback. Repeat supports off, track, and queue. |
+| Queue | Double-clicking a playlist track replaces the queue and plays from that track through the end of its album section. The queue view supports play, reorder, remove, and clear. Tracks and albums can play next or append during playback. Repeat supports off, track, and queue. |
 | State | The playlist selection, queue, repeat mode, output UID, track, and position persist. Playback resumes only on an explicit action. For old playlists, missing new metadata and playback fields are valid. |
 | Appearance | The app and its native panels use dark mode. The UI emphasizes usable controls and track information. |
 

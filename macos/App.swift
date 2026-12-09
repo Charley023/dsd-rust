@@ -183,10 +183,10 @@ struct PlayerWindow: View {
                 ForEach(Array(player.albums.enumerated()), id: \.element.id) { index, album in
                     Section {
                         ForEach(album.tracks) { row in
-                            TrackRow(track: row, playing: player.showingQueue && player.playingRecording?.id == row.id,
+                            TrackRow(track: row, playing: player.playingRecording?.id == row.id,
                                      backend: player.backend)
                                 .tag(row.id)
-                                .onTapGesture(count: 2) { player.play(row.id) }
+                                .onTapGesture(count: 2) { player.playAlbum(album, startingAt: row.id) }
                                 .contextMenu {
                                     Button("Play track") { player.play(row.id) }.disabled(!player.hasOutput)
                                     Button("Play next") { player.addToQueue([row], next: true) }

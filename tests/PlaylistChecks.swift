@@ -143,7 +143,13 @@ struct PlaylistChecks {
         var saved = SavedPlaylists()
         let item = Recording(path: "/music/track.dsf", trackNumber: "", title: "Movement",
                              artist: "Quartet", album: "Complete works")
-        saved.lists[0].tracks = [item]
+        let next = Recording(path: "/music/next.dsf", trackNumber: "", title: "Next movement",
+                             artist: "Quartet", album: "Complete works")
+        let finale = Recording(path: "/music/finale.dsf", trackNumber: "", title: "Finale",
+                               artist: "Quartet", album: "Complete works")
+        let encore = Recording(path: "/music/encore.dsf", trackNumber: "", title: "Encore",
+                               artist: "Quartet", album: "Another album")
+        saved.lists[0].tracks = [item, next, finale, encore]
         try saved.save(to: store)
         precondition(tryRead(store).current.tracks[0].metadata == nil)
 
@@ -182,6 +188,22 @@ struct PlaylistChecks {
         precondition(played.contains("PLAY\tTest Output\t0\t27.25\n"))
         await model.shutdown()
         precondition(tryRead(store).playback?.bookmark?.elapsed == 28.5)
+
+        let restarted = Player(backend: Backend(executable: spy), storeURL: store)
+        await restarted.start()
+        let originalAlbum = restarted.albums[0]
+        restarted.playAlbum(originalAlbum, startingAt: next.id)
+        for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+        precondition(restarted.error.isEmpty && restarted.playingRecording?.id == next.id)
+        precondition(restarted.queued.map(\.id) == [next.id, finale.id])
+        precondition(restarted.recordings.map(\.id) == [item.id, next.id, finale.id, encore.id])
+        let commands = try String(contentsOf: log, encoding: .utf8)
+        precondition(commands.hasSuffix("QUEUE\t/music/next.dsf\t\t\t/music/finale.dsf\t\t\nREPEAT\ttrack\nPLAY\tTest Output\t0\t0.0\n"))
+        restarted.playAlbum(originalAlbum, startingAt: finale.id)
+        for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+        precondition(restarted.error.isEmpty && restarted.playingRecording?.id == finale.id)
+        precondition(restarted.queued.map(\.id) == [finale.id])
+        await restarted.shutdown()
     }
 
     private static func tryRead(_ url: URL) -> SavedPlaylists { try! SavedPlaylists.read(from: url) }

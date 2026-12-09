@@ -367,10 +367,13 @@ final class Player: ObservableObject {
         }
     }
 
-    func playAlbum(_ album: AlbumGroup) {
-        guard hasOutput else { return }
+    func playAlbum(_ album: AlbumGroup, startingAt trackID: UUID? = nil) {
+        guard hasOutput, let start = trackID ?? album.tracks.first?.id,
+              let index = album.tracks.firstIndex(where: { $0.id == start }) else { return }
+        let tracks = Array(album.tracks[index...])
         perform {
-            try await self.setQueue(album.tracks, list: nil)
+            if let trackID { self.selection = trackID }
+            try await self.setQueue(tracks, list: nil)
             try await self.playIndex(0)
         }
     }
