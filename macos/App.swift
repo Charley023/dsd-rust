@@ -190,6 +190,8 @@ struct PlayerWindow: View {
                                     Button("Play track") { player.play(row.id) }.disabled(!player.hasOutput)
                                     Button("Play next") { player.addToQueue([row], next: true) }
                                     Button("Add to queue") { player.addToQueue([row], next: false) }
+                                    Divider()
+                                    Button("Reveal in Finder") { player.revealInFinder(row) }
                                 }
                         }
                     } header: {

@@ -10,6 +10,7 @@ The native SwiftUI app bundles a single long-lived Rust helper. SwiftUI manages 
 | --- | --- |
 | `DEVICES` | Enumerate Core Audio devices by UID and name without selecting a playback target. |
 | `IMPORT_DETAIL` / `DETAILS` | Resolve a deliberate import or reread metadata for exact track references. Return path, cue/disc-track number, title, artist, album, and the classical fields. |
+| `SOURCE` | Resolve the playlist entry to its media file for Finder, following the FILE reference of a cue track. |
 | `ARTWORK` | Read the selected recording's embedded cover on demand and return hex-encoded bytes and the path of the underlying audio file for a cue entry. |
 | `QUEUE` | Replace the ordered queue. Each entry contains its path, optional source track number, and optional index of a surviving occurrence in the previous queue. |
 | `NEXT` | Insert entries after the worker's actual current track. Return the insertion index and transport status. |
@@ -31,7 +32,7 @@ Swift requests artwork for the visible recording. ID3 PIC/APIC and FLAC PICTURE 
 
 ## Playlists, queue, and persistence
 
-Each playlist occurrence has a UUID separate from the underlying file path and source track number. A repeat import or queue insertion can contain another occurrence of the same recording. SACD and cue entries group by source file. For audio files, a matching album title and album artist can group recordings across folders. Without an album artist, a folder with one consistent track artist can supply that credit. Untagged albums and compilations without a shared credit use their source folder. Recognizable disc subfolders of one tagged album share a source folder for grouping. A new import orders each group by available disc, track, and movement numbers with stable fallback order. Playlist sections follow adjacent tracks so manual ordering stays meaningful.
+Each playlist occurrence has a UUID separate from the underlying file path and source track number. A repeat import or queue insertion can contain another occurrence of the same recording. SACD and cue entries group by source file. Audio files group by the combination of album folder, album title, and tagged album artist. Recognizable disc subfolders of one tagged album share the enclosing album folder. A new import orders each group by available disc, track, and movement numbers with stable fallback order. Playlist sections follow adjacent tracks so manual ordering stays meaningful.
 
 Playing a playlist track uses that playlist as the initial queue. Editing that playlist updates the linked queue in place. Explicit queue edits or album-only playback produce an independent queue. The worker resolves edits against the occurrence that is actually playing. Removing that occurrence ends playback and releases the DAC.
 

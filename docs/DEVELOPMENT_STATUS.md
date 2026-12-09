@@ -8,7 +8,7 @@ The source checkout is on `macos-gui`, based on `1701fd0`. At the start of this 
 | --- | --- |
 | Artwork | Embedded DSF and DSDIFF ID3 and FLAC PICTURE artwork. Scoped sidecar lookup for audio files, cue sheets, SACD images, and multi-disc album folders. Thumbnails are generated on demand with ImageIO. |
 | Classical metadata | Album artist, composer, conductor, orchestra or ensemble, soloist, work, movement and movement number, disc number, track number, date, and genre where supplied. Existing playlists can reread metadata in place. |
-| Albums | Adjacent playlist tracks are grouped by album, with import ordering from available disc and track tags. Album actions play a section, insert it next, append it to the queue, copy it to a playlist, move it, or remove it. |
+| Albums | Adjacent playlist tracks are grouped by folder and album, with import ordering from available disc and track tags. Album actions play a section, insert it next, append it to the queue, copy it to a playlist, move it, or remove it. The track context menu reveals the underlying media file in Finder. |
 | Queue | Separate playback queue view with play, reorder, remove, and clear actions. Tracks and albums can play next or append during playback. Repeat supports off, track, and queue. |
 | State | The playlist selection, queue, repeat mode, output UID, track, and position persist. Playback resumes only on an explicit action. For old playlists, missing new metadata and playback fields are valid. |
 | Appearance | The app and its native panels use dark mode. The UI emphasizes usable controls and track information. |
@@ -21,14 +21,15 @@ The playback worker owns queue advancement and the DAC. Swift owns playlist pers
 - The detailed import protocol listed 227 tracks from 21 real SACD images. Bin Hu's DSD256 DSF supplied the Bach composer tag and a 366,770-byte embedded cover. The app showed the cover and the refreshed classical metadata in dark mode.
 - The app ran Bin Hu's *Prelude* on the Cayin RU7 as stereo DSD256, using native USB at 352,800 Hz. After pause and Quit, relaunch restored the output UID, queue, and the 0:04 bookmark while stopped. The explicit Resume button returned to DSD256 around 0:04. Stop returned the transport to idle. Play Next inserted a duplicate track immediately after the playing occurrence while the native playback clock continued.
 - The no-hardware startup check observed only `HELLO` and `DEVICES` before user input, and checked the explicit resume offset and the final checkpoint written on Quit. The repeat advancement policy is covered by a Rust test.
+- The playlist checks cover separate folders with matching album tags and Finder source resolution for audio files, cue tracks, and SACD images. In the rebuilt app, the saved *Ciaccona* entries appeared in two folder-based sections, and **Reveal in Finder** selected the original DSD256 *Adagio* file.
 - The validated CLI at `target/release/dsd-rust` has SHA-256 `f990a4c6583962355a2c55a8a42005ad1aef78f44bfd2e7e598a5fb275da0d4d`, identical to the pre-session hash.
 
 ## Limits and handoff
 
-- Matching album title and artist now group adjacent tracks across folders, including the two saved *Ciaccona* tracks by Bin Hu. Different editions with identical album and artist tags can share a section. Interleaving tracks manually creates separate sections in playlist order. New imports sort using the available track numbers. An explicit metadata refresh keeps existing order.
+- Albums from separate source folders appear separately. Recognizable disc subfolders can share the enclosing album folder. Interleaving tracks manually creates separate sections in playlist order. New imports sort using the available track numbers. An explicit metadata refresh keeps existing order.
 - Artwork depends on supported embedded picture fields and image files in the recording's immediate album folders. SACD cover art uses local images. Oversized or invalid artwork falls back to a local cover or a placeholder.
 - The resume position follows each source's seek granularity. An unexpected application exit can lose up to roughly five seconds of progress. Stop and natural completion clear the bookmark.
 - Manual hardware sign-off remains for audible quality and the RU7 panel during resume, DAC availability from another app after relaunch and release, repeat at real track boundaries, and current-build DoP and FLAC playback. Follow [TESTING.md](TESTING.md).
 - Session 2 covers gapless playback and reliability. Session 3 covers interface refinement and macOS integration. Session 4 covers independent review and final validation.
 
-Git metadata in the primary checkout is read-only in this session. The local checkpoint lives on `macos-gui` in `target/session1-checkpoint`. The original checkout retains the working changes.
+The primary checkout includes the initial Session 1 checkpoint. Its Git metadata is read-only to Codex, so follow-up checkpoints are recorded locally on `macos-gui` in `target/session1-checkpoint`.

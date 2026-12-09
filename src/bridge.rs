@@ -204,9 +204,20 @@ impl Bridge {
                 }
                 Ok(reply)
             }
+            ["SOURCE", path, number] => {
+                let track = parse_track(path, number)?;
+                let source = reader::media_path(&track)?;
+                Ok(vec![
+                    "SOURCE".into(),
+                    source
+                        .to_str()
+                        .context("file path is not UTF-8")?
+                        .to_owned(),
+                ])
+            }
             ["ARTWORK", path, number] => {
                 let track = parse_track(path, number)?;
-                let source = reader::artwork_source(&track).unwrap_or(track.path);
+                let source = reader::media_path(&track).unwrap_or(track.path);
                 let mut encoded = String::new();
                 if let Ok(Some(bytes)) = reader::embedded_artwork(&source) {
                     encoded.reserve(bytes.len() * 2);
@@ -397,7 +408,15 @@ pub fn run() -> Result<()> {
             // A failed request must never strand an active device claim.
             if !matches!(
                 line.split('\t').next(),
-                Some("IMPORT" | "IMPORT_DETAIL" | "DETAILS" | "ARTWORK" | "QUEUE" | "NEXT")
+                Some(
+                    "IMPORT"
+                        | "IMPORT_DETAIL"
+                        | "DETAILS"
+                        | "SOURCE"
+                        | "ARTWORK"
+                        | "QUEUE"
+                        | "NEXT"
+                )
             ) {
                 bridge.engine = None;
             }

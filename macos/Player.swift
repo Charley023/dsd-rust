@@ -129,6 +129,18 @@ final class Player: ObservableObject {
 
     func refreshDevices() { perform { try await self.updateDevices() } }
 
+    func revealInFinder(_ recording: Recording) {
+        perform {
+            let reply = try await self.backend.request(["SOURCE", recording.path, recording.trackNumber])
+            guard reply.count == 2, reply[0] == "SOURCE" else { throw self.invalidReply }
+            let url = URL(fileURLWithPath: reply[1])
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                throw BridgeError.message("File unavailable: \(url.lastPathComponent)")
+            }
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        }
+    }
+
     func chooseMusic(folder: Bool) {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = folder

@@ -349,8 +349,8 @@ pub fn cue_tracks<'a>(
     refs
 }
 
-/// For a cue entry, pictures belong to the audio file its track names.
-pub(crate) fn artwork_source(track: &TrackRef) -> Result<PathBuf> {
+/// Resolve a track to its media file, following the FILE reference of a cue entry.
+pub(crate) fn media_path(track: &TrackRef) -> Result<PathBuf> {
     if let Some(number) = track.number
         && cue::is_cue(&track.path)
     {

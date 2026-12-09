@@ -44,6 +44,14 @@ struct PlaylistChecks {
         try await finish(model)
         precondition(model.recordings.map(\.trackNumber) == ["1", "2", ""])
         precondition(model.albums.map { $0.tracks.count } == [2, 1])
+        let cueSource = try await model.backend.request(["SOURCE", model.recordings[0].path, "1"])
+        precondition(cueSource.count == 2 && cueSource[0] == "SOURCE")
+        precondition(URL(fileURLWithPath: cueSource[1]).resolvingSymlinksInPath() == side.resolvingSymlinksInPath())
+        let fileSource = try await model.backend.request(["SOURCE", model.recordings[2].path, ""])
+        precondition(fileSource.count == 2 && fileSource[0] == "SOURCE")
+        precondition(URL(fileURLWithPath: fileSource[1]).resolvingSymlinksInPath() == single.resolvingSymlinksInPath())
+        let discSource = try await model.backend.request(["SOURCE", "/library/Ciaccona.iso", "2"])
+        precondition(discSource == ["SOURCE", "/library/Ciaccona.iso"])
         let disc = model.albums[0]
         model.moveAlbum(disc.id, by: 1)
         try await finish(model)
@@ -189,9 +197,9 @@ struct PlaylistChecks {
         let otherEdition = Recording(path: "/library/Another Ciaccona/Prelude.dsf", trackNumber: "",
                                      title: "Prelude", artist: "Different Performer", album: "Ciaccona")
         let sections = AlbumGroup.group([prelude, adagio, otherEdition])
-        precondition(sections.map { $0.tracks.map(\.id) } == [[prelude.id, adagio.id], [otherEdition.id]])
+        precondition(sections.map { $0.tracks.map(\.id) } == [[prelude.id], [adagio.id], [otherEdition.id]])
         precondition(AlbumGroup.orderImport([prelude, otherEdition, adagio]).map(\.id)
-                     == [prelude.id, adagio.id, otherEdition.id])
+                     == [prelude.id, otherEdition.id, adagio.id])
 
         let firstArtist = Recording(path: "/library/Compilation/01.dsf", trackNumber: "",
                                     title: "First", artist: "Artist A", album: "Compilation")
