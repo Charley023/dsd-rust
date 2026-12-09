@@ -14,12 +14,61 @@ const STREAMINFO_LEN: usize = 34;
 const SEEK_POINT_LEN: usize = 18;
 /// A seek point the encoder reserved but never filled in.
 const SEEK_POINT_PLACEHOLDER: u64 = u64::MAX;
-/// A metadata block larger than this is carrying artwork this player has no use for.
+/// Bound the size of text and seek metadata loaded during playback.
 const MAX_BLOCK_BYTES: u32 = 4 << 20;
 
 const BLOCK_STREAMINFO: u8 = 0;
 const BLOCK_SEEKTABLE: u8 = 3;
 const BLOCK_VORBIS_COMMENT: u8 = 4;
+
+/// Read only FLAC picture blocks, preferring the front cover.
+pub(super) fn artwork(file: &mut File) -> Result<Option<Vec<u8>>> {
+    file.seek(SeekFrom::Start(4))?;
+    let mut picture = None;
+    loop {
+        let mut header = [0; 4];
+        file.read_exact(&mut header)?;
+        let length = u32::from_be_bytes([0, header[1], header[2], header[3]]);
+        if header[0] & 0x7f == 6 && length as usize <= super::tags::MAX_TAG_BYTES {
+            let mut body = vec![0; length as usize];
+            file.read_exact(&mut body)?;
+            if let Some((kind, bytes)) = picture_block(&body) {
+                if kind == 3 {
+                    return Ok(Some(bytes.to_vec()));
+                }
+                if picture.is_none() && kind != 1 && kind != 2 {
+                    picture = Some(bytes.to_vec());
+                }
+            }
+        } else {
+            file.seek(SeekFrom::Current(i64::from(length)))?;
+        }
+        if header[0] & 0x80 != 0 {
+            return Ok(picture);
+        }
+    }
+}
+
+fn picture_block(body: &[u8]) -> Option<(u32, &[u8])> {
+    fn field(body: &[u8]) -> Option<(u32, &[u8])> {
+        let (size, rest) = body.split_at_checked(4)?;
+        Some((u32::from_be_bytes(size.try_into().ok()?), rest))
+    }
+    let (kind, body) = field(body)?;
+    let (mime_len, body) = field(body)?;
+    let (mime, body) = body.split_at_checked(mime_len as usize)?;
+    if mime == b"-->" {
+        return None;
+    }
+    let (description_len, body) = field(body)?;
+    let (_, body) = body.split_at_checked(description_len as usize)?;
+    let (image_len, body) = field(body.get(16..)?)?;
+    Some((
+        kind,
+        body.get(..image_len as usize)
+            .filter(|image| !image.is_empty())?,
+    ))
+}
 
 /// Where a seek table says a sample number sits in the file.
 #[derive(Debug, Clone, Copy)]
@@ -333,19 +382,7 @@ fn parse_vorbis_comment(body: &[u8]) -> TrackTags {
         let Some((name, value)) = text.split_once('=') else {
             continue;
         };
-        if value.is_empty() {
-            continue;
-        }
-        match name.to_ascii_uppercase().as_str() {
-            "TITLE" => tags.title = Some(value.to_owned()),
-            "ARTIST" => tags.artist = Some(value.to_owned()),
-            "ALBUM" => tags.album = Some(value.to_owned()),
-            // A "4/12" style number counts the tracks after the slash, which is not a number.
-            "TRACKNUMBER" => {
-                tags.track = value.split('/').next().and_then(|n| n.parse().ok());
-            }
-            _ => {}
-        }
+        tags.set_named(name, value);
     }
     tags
 }
@@ -368,6 +405,23 @@ fn take_field(body: &[u8]) -> Option<(&[u8], &[u8])> {
 pub(crate) mod tests {
     use crate::reader::flac::{parse_streaminfo, parse_vorbis_comment};
     use crate::reader::tags::TrackTags;
+
+    #[test]
+    fn picture_block_rejects_truncated_payloads_and_linked_images() {
+        fn picture(mime: &[u8]) -> Vec<u8> {
+            let mut body = 3_u32.to_be_bytes().to_vec();
+            body.extend((mime.len() as u32).to_be_bytes());
+            body.extend(mime);
+            body.extend([0; 20]); // description length and dimensions
+            body.extend(3_u32.to_be_bytes());
+            body.extend([1, 2, 3]);
+            body
+        }
+        let body = picture(b"image/png");
+        assert_eq!(super::picture_block(&body), Some((3, [1, 2, 3].as_slice())));
+        assert!(super::picture_block(&body[..body.len() - 1]).is_none());
+        assert!(super::picture_block(&picture(b"-->")).is_none());
+    }
 
     /// A STREAMINFO body describing one stream, with no MD5.
     pub(crate) fn streaminfo(rate: u32, bits: u32, channels: u16, frames: u64) -> Vec<u8> {

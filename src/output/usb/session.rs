@@ -183,15 +183,25 @@ impl NativeSession {
         target: &mut Target,
         buffer_ms: u32,
         stop: &Arc<AtomicBool>,
+        seconds: f64,
     ) -> Result<Self> {
         let opened = reader::open(track)?;
         let duration = opened.duration_secs();
-        let Some(source) = opened.into_dsd() else {
+        let Some(mut source) = opened.into_dsd() else {
             bail!("{track} holds PCM, which has no native DSD path");
         };
         let format = source.format();
         let channels = format.channels as usize;
         let dsd_rate = format.rate.hz();
+
+        let initial_frame = if seconds > 0.0 {
+            let slot = native::BYTES_PER_SUBSLOT as u64;
+            let last_byte = source.total_bytes_per_channel().saturating_sub(1);
+            let requested = seek_to(0.0, seconds, f64::from(dsd_rate) / 8.0, last_byte);
+            source.seek(requested / slot * slot)? / slot
+        } else {
+            0
+        };
 
         let claim = match target.dac.take() {
             Some(held) => Claim::Held(held),
@@ -225,13 +235,17 @@ impl NativeSession {
         };
 
         let feed = Arc::new(FeedState::default());
+        feed.frames_written.store(initial_frame, Ordering::Relaxed);
         let source = Arc::new(Mutex::new(source));
         // Anything below that returns early drops this, which stops and joins the reader.
         let feeder = Feeder::spawn(Arc::clone(&source), producer, Arc::clone(&feed));
 
         // Prefill before taking the device, so the first transfers carry music.
         let prefill = (capacity / frame_bytes / 2) as u64;
-        while feed.frames_written.load(Ordering::Relaxed) < prefill.min(info.total_frames())
+        while feed.frames_written.load(Ordering::Relaxed)
+            < initial_frame
+                .saturating_add(prefill)
+                .min(info.total_frames())
             && !feed.finished.load(Ordering::Relaxed)
             && !stop.load(Ordering::Relaxed)
         {
@@ -246,6 +260,7 @@ impl NativeSession {
 
         let held = claim.hold()?;
         let state = Arc::new(PlaybackState::default());
+        state.frames_played.store(initial_frame, Ordering::Relaxed);
         let stream = NativeStream::start(held, consumer, channels, dsd_rate, Arc::clone(&state))
             .with_context(|| format!("{name} cannot play {} natively", format.rate))?;
 
@@ -375,6 +390,13 @@ impl NativeSession {
     /// nothing, and hold the DAC for as long as it did so.
     pub fn has_stalled(&self) -> bool {
         !self.stream.is_running() && !self.is_complete()
+    }
+
+    pub fn reader_exited(&self) -> bool {
+        self.feeder
+            .handle
+            .as_ref()
+            .is_some_and(JoinHandle::is_finished)
     }
 
     pub fn fully_queued(&self) -> bool {

@@ -5,9 +5,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Gauge, List, ListItem, ListState, Paragraph};
 
 use crate::audio::AudioFormat;
+use crate::engine::{State, Status};
 use crate::player::{DeviceInfo, Progress, TrackInfo, clock};
 use crate::tui::browser::Browser;
-use crate::tui::engine::{State, Status};
 
 const ACCENT: Color = Color::Cyan;
 const KEYS: &str = " ↑↓ move   enter open   space play/pause   ,. seek 5s   -/+ volume   s stop   n/p track   r refresh   q quit";
@@ -110,7 +110,7 @@ fn draw_playing(frame: &mut Frame, area: Rect, status: &Status) {
                     status.state.label(),
                     clock(elapsed),
                     clock(duration),
-                    match status.playlist.len() {
+                    match status.playlist_len {
                         0 => String::new(),
                         total => format!("   track {} of {total}", status.index + 1),
                     }
@@ -275,12 +275,12 @@ mod tests {
 
     use crate::audio::AudioFormat;
     use crate::dsd::{DsdFormat, DsdRate};
+    use crate::engine::{State, Status};
     use crate::output::hal::Volume;
     use crate::player::{DeviceInfo, Progress, TrackInfo};
     use crate::reader::TrackRef;
     use crate::reader::tags::TrackTags;
     use crate::tui::browser::Browser;
-    use crate::tui::engine::{State, Status};
     use crate::tui::view::draw;
 
     fn playing_status(dir: &std::path::Path) -> Status {
@@ -315,7 +315,7 @@ mod tests {
                 queued_frames: 44_100,
                 queue_frames: 88_200,
             },
-            playlist: vec![TrackRef::file(dir.join("track.dsf"))],
+            playlist_len: 1,
             index: 0,
             error: None,
             volume: Some(Volume {
@@ -343,7 +343,7 @@ mod tests {
 
     #[test]
     fn a_playing_track_shows_its_transport_and_debug_counters() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = crate::test_dir::tempdir().expect("temp dir");
         std::fs::write(dir.path().join("track.dsf"), b"").expect("file");
         let browser = Browser::open(dir.path().to_path_buf());
 
@@ -363,7 +363,7 @@ mod tests {
 
     #[test]
     fn a_device_with_a_volume_control_shows_where_it_sits() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = crate::test_dir::tempdir().expect("temp dir");
         std::fs::write(dir.path().join("track.dsf"), b"").expect("file");
         let browser = Browser::open(dir.path().to_path_buf());
 
@@ -375,7 +375,7 @@ mod tests {
 
     #[test]
     fn a_device_with_no_volume_control_shows_no_volume_row() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = crate::test_dir::tempdir().expect("temp dir");
         let mut status = playing_status(dir.path());
         status.volume = None;
         let browser = Browser::open(dir.path().to_path_buf());
@@ -387,7 +387,7 @@ mod tests {
 
     #[test]
     fn a_natively_streamed_track_names_its_carrier_and_container_width() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = crate::test_dir::tempdir().expect("temp dir");
         let mut status = playing_status(dir.path());
         let device = status.device.as_mut().expect("device");
         device.carrier = "native DSD";
@@ -406,13 +406,14 @@ mod tests {
 
     #[test]
     fn a_tagged_track_is_named_by_its_tags_rather_than_its_filename() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = crate::test_dir::tempdir().expect("temp dir");
         let mut status = playing_status(dir.path());
         status.track.as_mut().expect("track").tags = TrackTags {
             title: Some("So What".to_owned()),
             artist: Some("Miles Davis".to_owned()),
             album: Some("Kind of Blue".to_owned()),
             track: Some(1),
+            ..TrackTags::default()
         };
         let browser = Browser::open(dir.path().to_path_buf());
 
@@ -424,7 +425,7 @@ mod tests {
 
     #[test]
     fn an_untagged_track_keeps_its_filename_on_the_name_line() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = crate::test_dir::tempdir().expect("temp dir");
         let browser = Browser::open(dir.path().to_path_buf());
 
         let screen = render(&browser, &playing_status(dir.path()));
@@ -434,7 +435,7 @@ mod tests {
 
     #[test]
     fn an_idle_screen_says_so_and_keeps_the_key_hints() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = crate::test_dir::tempdir().expect("temp dir");
         let browser = Browser::open(dir.path().to_path_buf());
 
         let screen = render(&browser, &Status::default());
@@ -446,7 +447,7 @@ mod tests {
 
     #[test]
     fn a_failed_load_replaces_the_key_hints_with_the_error() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = crate::test_dir::tempdir().expect("temp dir");
         let browser = Browser::open(dir.path().to_path_buf());
         let status = Status {
             error: Some("device is busy".to_owned()),

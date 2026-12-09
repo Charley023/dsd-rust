@@ -1,0 +1,498 @@
+//! Private v1 desktop protocol. One UTF-8 line per request/reply, in FIFO order.
+//! Tabs separate fields. Escape %, TAB, CR and LF as %25, %09, %0D and %0A.
+//! Logs go to stderr. EOF and QUIT both join the worker before the helper exits.
+use std::collections::HashSet;
+use std::fmt::Write as _;
+use std::io::{self, BufRead, Write};
+use std::path::Path;
+
+use anyhow::{Context, Result, bail, ensure};
+
+use crate::engine::{Engine, Repeat, State, Status};
+use crate::output::hal::Device;
+use crate::player::{PlayOptions, Target};
+use crate::reader::{self, TrackRef};
+
+fn encode(field: &str) -> String {
+    field
+        .replace('%', "%25")
+        .replace('\t', "%09")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A")
+}
+
+fn decode(field: &str) -> Result<String> {
+    let mut parts = field.split('%');
+    let mut result = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let (ch, rest) = [("25", '%'), ("09", '\t'), ("0D", '\r'), ("0A", '\n')]
+            .iter()
+            .find_map(|(code, ch)| part.strip_prefix(code).map(|rest| (*ch, rest)))
+            .context("invalid protocol escape")?;
+        result.push(ch);
+        result.push_str(rest);
+    }
+    Ok(result)
+}
+
+fn supported(path: &Path) -> bool {
+    path.extension()
+        .and_then(|x| x.to_str())
+        .is_some_and(|ext| {
+            ["dsf", "dff", "flac", "iso", "cue"]
+                .iter()
+                .any(|x| ext.eq_ignore_ascii_case(x))
+        })
+}
+
+fn import(paths: &[&str]) -> Result<Vec<TrackRef>> {
+    let mut tracks = Vec::new();
+    let mut seen = HashSet::new();
+    for path in paths {
+        let path = Path::new(path)
+            .canonicalize()
+            .with_context(|| format!("opening {path}"))?;
+        let mut files = Vec::new();
+        if path.is_dir() {
+            for entry in path.read_dir()? {
+                let file = entry?.path();
+                if file.is_file()
+                    && supported(&file)
+                    && !file
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .starts_with('.')
+                {
+                    files.push(file);
+                }
+            }
+            files.sort();
+        } else {
+            ensure!(
+                supported(&path),
+                "unsupported audio file: {}",
+                path.display()
+            );
+            files.push(path);
+        }
+        for file in files {
+            for track in
+                reader::tracks_of(&file).with_context(|| format!("reading {}", file.display()))?
+            {
+                if seen.insert((track.path.clone(), track.number)) {
+                    tracks.push(track);
+                }
+            }
+        }
+    }
+    ensure!(
+        !tracks.is_empty(),
+        "No supported tracks in this selection. Choose the folder containing the recordings."
+    );
+    Ok(tracks)
+}
+
+fn append_details(
+    reply: &mut Vec<String>,
+    track: &TrackRef,
+    tags: crate::reader::tags::TrackTags,
+    importing: bool,
+    detailed: bool,
+) -> Result<()> {
+    if importing {
+        reply.extend([
+            track
+                .path
+                .to_str()
+                .context("file path is not UTF-8")?
+                .to_owned(),
+            track.number.map(|n| n.to_string()).unwrap_or_default(),
+        ]);
+    }
+    reply.extend([
+        tags.title.unwrap_or_else(|| track.label()),
+        tags.artist.unwrap_or_default(),
+        tags.album.unwrap_or_default(),
+    ]);
+    if detailed {
+        reply.extend(
+            [
+                tags.album_artist,
+                tags.composer,
+                tags.conductor,
+                tags.orchestra,
+                tags.soloist,
+                tags.work,
+                tags.movement,
+                tags.movement_number,
+                tags.disc,
+                tags.track.map(|n| n.to_string()),
+                tags.date,
+                tags.genre,
+            ]
+            .map(Option::unwrap_or_default),
+        );
+    }
+    Ok(())
+}
+
+fn parse_track(path: &str, number: &str) -> Result<TrackRef> {
+    Ok(TrackRef {
+        path: path.into(),
+        number: if number.is_empty() {
+            None
+        } else {
+            Some(number.parse()?)
+        },
+    })
+}
+
+#[derive(Default)]
+struct Bridge {
+    tracks: Vec<TrackRef>,
+    engine: Option<Engine>,
+    uid: String,
+    repeat: Repeat,
+}
+
+impl Bridge {
+    fn request(&mut self, fields: &[&str]) -> Result<Vec<String>> {
+        match fields {
+            ["HELLO", "1"] => Ok(vec!["READY".into(), "1".into()]),
+            ["DEVICES"] => {
+                let mut reply = vec!["DEVICES".into()];
+                for device in Device::all()? {
+                    if let (Ok(uid), Ok(name)) = (device.uid(), device.name())
+                        && !uid.is_empty()
+                    {
+                        reply.extend([uid, name]);
+                    }
+                }
+                Ok(reply)
+            }
+            [action @ ("OPEN" | "IMPORT" | "IMPORT_DETAIL"), paths @ ..] if !paths.is_empty() => {
+                let importing = *action != "OPEN";
+                let detailed = *action == "IMPORT_DETAIL";
+                let tracks = import(paths)?;
+                let mut reply = vec![
+                    match *action {
+                        "IMPORT_DETAIL" => "DETAIL",
+                        "IMPORT" => "ENTRIES",
+                        _ => "TRACKS",
+                    }
+                    .into(),
+                ];
+                for track in &tracks {
+                    let tags =
+                        reader::tags_of(track).unwrap_or(crate::reader::tags::TrackTags::EMPTY);
+                    append_details(&mut reply, track, tags, importing, detailed)?;
+                }
+                if !importing {
+                    self.engine = None;
+                    self.tracks = tracks;
+                }
+                Ok(reply)
+            }
+            ["DETAILS", entries @ ..] if entries.len() % 2 == 0 => {
+                let mut reply = vec!["DETAIL".into()];
+                for entry in entries.chunks_exact(2) {
+                    let track = parse_track(entry[0], entry[1])?;
+                    let tags =
+                        reader::tags_of(&track).with_context(|| format!("reading {track}"))?;
+                    append_details(&mut reply, &track, tags, true, true)?;
+                }
+                Ok(reply)
+            }
+            ["ARTWORK", path, number] => {
+                let track = parse_track(path, number)?;
+                let source = reader::artwork_source(&track).unwrap_or(track.path);
+                let mut encoded = String::new();
+                if let Ok(Some(bytes)) = reader::embedded_artwork(&source) {
+                    encoded.reserve(bytes.len() * 2);
+                    for byte in bytes {
+                        write!(&mut encoded, "{byte:02x}").expect("writing to String");
+                    }
+                }
+                Ok(vec![
+                    "ARTWORK".into(),
+                    source.to_string_lossy().into_owned(),
+                    encoded,
+                ])
+            }
+            ["QUEUE", entries @ ..] => {
+                ensure!(entries.len() % 3 == 0, "invalid queue entries");
+                let mut tracks = Vec::new();
+                let mut previous = Vec::new();
+                let mut used = HashSet::new();
+                for entry in entries.chunks_exact(3) {
+                    let track = parse_track(entry[0], entry[1])?;
+                    let old = if entry[2].is_empty() {
+                        None
+                    } else {
+                        Some(entry[2].parse::<usize>()?)
+                    };
+                    if let Some(i) = old {
+                        ensure!(
+                            self.tracks.get(i) == Some(&track) && used.insert(i),
+                            "invalid previous queue index"
+                        );
+                    }
+                    tracks.push(track);
+                    previous.push(old);
+                }
+                if let Some(engine) = &self.engine {
+                    engine.edit_queue(tracks.clone(), previous);
+                }
+                self.tracks = tracks;
+                self.snapshot()
+            }
+            ["NEXT", entries @ ..] if !entries.is_empty() && entries.len() % 2 == 0 => {
+                let tracks = entries
+                    .chunks_exact(2)
+                    .map(|entry| parse_track(entry[0], entry[1]))
+                    .collect::<Result<Vec<_>>>()?;
+                let engine = self
+                    .engine
+                    .as_ref()
+                    .context("no playback queue is running")?;
+                let index = engine.insert_next(tracks.clone())?;
+                self.tracks.splice(index..index, tracks);
+                let mut reply = vec!["INSERTED".into(), index.to_string()];
+                reply.extend(self.snapshot()?);
+                Ok(reply)
+            }
+            ["REPEAT", mode] => {
+                self.repeat = match *mode {
+                    "off" => Repeat::Off,
+                    "track" => Repeat::Track,
+                    "queue" => Repeat::Queue,
+                    _ => bail!("invalid repeat mode"),
+                };
+                if let Some(engine) = &self.engine {
+                    engine.set_repeat(self.repeat);
+                }
+                self.snapshot()
+            }
+            ["PLAY", uid, index, offset @ ..] if offset.len() <= 1 => {
+                let seconds = offset
+                    .first()
+                    .map_or(Ok(0.0), |value| value.parse::<f64>())?;
+                ensure!(
+                    seconds.is_finite() && seconds >= 0.0,
+                    "invalid start position"
+                );
+                let index: usize = index.parse()?;
+                ensure!(index < self.tracks.len(), "track index out of range");
+                if self.engine.is_none() || self.uid != *uid {
+                    self.engine = None;
+                    ensure!(!uid.is_empty(), "Select an output device first");
+                    let target = Target::resolve(Some(uid))?;
+                    ensure!(
+                        target.device.uid()?.as_str() == *uid,
+                        "Selected output is unavailable"
+                    );
+                    self.engine = Some(Engine::spawn(
+                        target,
+                        PlayOptions {
+                            exclusive: true,
+                            buffer_ms: 500,
+                            buffer_frames: None,
+                        },
+                    ));
+                    self.uid = uid.to_string();
+                }
+                let engine = self.engine.as_ref().unwrap();
+                engine.set_repeat(self.repeat);
+                engine.load_at(self.tracks.clone(), index, seconds);
+                self.snapshot()
+            }
+            ["PAUSE"] => {
+                let engine = self.engine.as_ref().context("nothing playing")?;
+                engine.pause_toggle();
+                self.snapshot()
+            }
+            ["SEEK", seconds] => {
+                let seconds: i32 = seconds.parse()?;
+                self.engine
+                    .as_ref()
+                    .context("nothing playing")?
+                    .seek(f64::from(seconds));
+                self.snapshot()
+            }
+            ["STOP"] => {
+                if let Some(engine) = &self.engine {
+                    engine.stop();
+                }
+                self.snapshot()
+            }
+            ["STATUS"] => self.snapshot(),
+            _ => bail!("unknown request or invalid arguments"),
+        }
+    }
+
+    fn snapshot(&self) -> Result<Vec<String>> {
+        let status = match &self.engine {
+            Some(engine) => engine.synchronized_status()?,
+            None => Status::default(),
+        };
+        let active = status.state != State::Stopped;
+        let track = status.track.filter(|_| active);
+        let device = status.device.filter(|_| active);
+        Ok(vec![
+            "STATUS".into(),
+            status.state.label().into(),
+            status.index.to_string(),
+            status.progress.elapsed.to_string(),
+            track.as_ref().map_or(0.0, |t| t.duration).to_string(),
+            track.map(|t| t.format.to_string()).unwrap_or_default(),
+            device.as_ref().map(|d| d.name.clone()).unwrap_or_default(),
+            device
+                .as_ref()
+                .map(|d| d.carrier.to_owned())
+                .unwrap_or_default(),
+            device.as_ref().map_or(0, |d| d.pcm_rate).to_string(),
+            status.error.unwrap_or_default(),
+            device
+                .as_ref()
+                .map(|d| d.transport.to_owned())
+                .unwrap_or_default(),
+            device
+                .and_then(|d| d.volume)
+                .filter(|v| *v < 1.0)
+                .map(|v| {
+                    format!(
+                        "Device volume is {:.0}%. Software volume may alter the stream.",
+                        v * 100.0
+                    )
+                })
+                .unwrap_or_default(),
+        ])
+    }
+}
+
+pub fn run() -> Result<()> {
+    let mut bridge = Bridge::default();
+    let mut output = io::stdout().lock();
+    let mut negotiated = false;
+    for line in io::stdin().lock().lines() {
+        let line = line?;
+        if line == "QUIT" {
+            drop(bridge);
+            writeln!(output, "BYE")?;
+            return Ok(());
+        }
+        let response = (|| {
+            let fields = line.split('\t').map(decode).collect::<Result<Vec<_>>>()?;
+            let fields: Vec<_> = fields.iter().map(String::as_str).collect();
+            ensure!(
+                negotiated || fields == ["HELLO", "1"],
+                "expected HELLO protocol version 1"
+            );
+            let response = bridge.request(&fields)?;
+            negotiated = true;
+            Ok::<_, anyhow::Error>(response)
+        })()
+        .unwrap_or_else(|err| {
+            // A failed request must never strand an active device claim.
+            if !matches!(
+                line.split('\t').next(),
+                Some("IMPORT" | "IMPORT_DETAIL" | "DETAILS" | "ARTWORK" | "QUEUE" | "NEXT")
+            ) {
+                bridge.engine = None;
+            }
+            vec!["ERROR".into(), format!("{err:#}")]
+        });
+        writeln!(
+            output,
+            "{}",
+            response
+                .iter()
+                .map(|x| encode(x))
+                .collect::<Vec<_>>()
+                .join("\t")
+        )?;
+        output.flush()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn arbitrary_text_round_trips_without_splitting_frames() {
+        let text = "楽章\t100%0A\r\n";
+        let encoded = encode(text);
+        assert!(!encoded.contains(['\t', '\r', '\n']));
+        assert_eq!(decode(&encoded).unwrap(), text);
+        assert!(decode("%E").is_err());
+    }
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+
+    #[test]
+    fn folder_and_explicit_cue_list_each_track_once() {
+        let dir = crate::test_dir::tempdir().unwrap();
+        let path = dir.path();
+        std::fs::write(path.join("side.dsf"), []).unwrap();
+        let cue = path.join("side.cue");
+        std::fs::write(&cue, "FILE \"side.dsf\" WAVE\n TRACK 01 AUDIO\n INDEX 01 00:00:00\n TRACK 02 AUDIO\n INDEX 01 01:00:00\n").unwrap();
+        std::fs::write(path.join("notes.txt"), []).unwrap();
+        let tracks = import(&[path.to_str().unwrap(), cue.to_str().unwrap()]).unwrap();
+        assert_eq!(
+            tracks.iter().map(|t| t.number).collect::<Vec<_>>(),
+            [Some(1), Some(2)]
+        );
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    #[test]
+    fn queue_edits_identify_each_occurrence_and_reject_stale_indices_atomically() {
+        let mut bridge = Bridge::default();
+        bridge
+            .request(&[
+                "QUEUE",
+                "/side.iso",
+                "1",
+                "",
+                "/side.iso",
+                "2",
+                "",
+                "/side.iso",
+                "1",
+                "",
+            ])
+            .unwrap();
+        bridge
+            .request(&["QUEUE", "/side.iso", "1", "2", "/side.iso", "2", "1"])
+            .unwrap();
+        let before = bridge.tracks.clone();
+        assert!(
+            bridge
+                .request(&["QUEUE", "/side.iso", "1", "0", "/wrong.dsf", "", "1"])
+                .is_err()
+        );
+        assert!(
+            bridge
+                .request(&["QUEUE", "/side.iso", "1", "0", "/side.iso", "1", "0"])
+                .is_err()
+        );
+        assert_eq!(bridge.tracks, before);
+        assert!(
+            bridge
+                .request(&["IMPORT", "/missing/dsd-player-test-file"])
+                .is_err()
+        );
+        assert_eq!(bridge.tracks, before);
+        bridge.request(&["QUEUE"]).unwrap();
+        assert!(bridge.tracks.is_empty());
+    }
+}

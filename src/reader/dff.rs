@@ -3,7 +3,7 @@ use std::io::{Read, Seek, SeekFrom};
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::dsd::{BitOrder, DsdFormat, DsdRate};
-use crate::reader::tags::{TrackTags, parse_diin};
+use crate::reader::tags::{TrackTags, parse_diin, read_id3_artwork, read_id3v2};
 use crate::reader::{DsdSource, read_available};
 
 const CHUNK_BYTES: usize = 4096;
@@ -53,6 +53,25 @@ fn read_exact_vec<R: Read>(inner: &mut R, len: usize) -> Result<Vec<u8>> {
     Ok(body)
 }
 
+pub(super) fn artwork(file: &mut std::fs::File) -> Result<Option<Vec<u8>>> {
+    file.seek(SeekFrom::Start(16))?;
+    while let Some(chunk) = read_chunk_header(file)? {
+        let start = file.stream_position()?;
+        if &chunk.id == b"ID3 " {
+            return read_id3_artwork(file, start);
+        }
+        file.seek(SeekFrom::Start(chunk_end(start, chunk.size)?))?;
+    }
+    Ok(None)
+}
+
+fn chunk_end(start: u64, size: u64) -> Result<u64> {
+    start
+        .checked_add(size)
+        .and_then(|end| end.checked_add(size % 2))
+        .context("DSDIFF chunk extends past addressable file")
+}
+
 impl<R: Read + Seek + Send + 'static> DffReader<R> {
     pub fn new(mut inner: R) -> Result<Self> {
         let mut form = [0_u8; 16];
@@ -73,6 +92,7 @@ impl<R: Read + Seek + Send + 'static> DffReader<R> {
         let channels = walk
             .channels
             .context("no CHNL chunk giving the channel count")?;
+        walk.id3.fill_missing(walk.tags);
         inner.seek(SeekFrom::Start(data_start))?;
         Ok(Self {
             inner,
@@ -84,7 +104,7 @@ impl<R: Read + Seek + Send + 'static> DffReader<R> {
             data_start,
             emitted: 0,
             scratch: vec![0; CHUNK_BYTES * channels as usize],
-            tags: walk.tags,
+            tags: walk.id3,
         })
     }
 }
@@ -97,6 +117,7 @@ struct Walk {
     /// Where the sound data body starts, and how many bytes it declares.
     sound: Option<(u64, u64)>,
     tags: TrackTags,
+    id3: TrackTags,
 }
 
 impl Walk {
@@ -119,10 +140,15 @@ impl Walk {
                     let body = self.read_body(inner, chunk.size)?;
                     parse_diin(&body, &mut self.tags);
                 }
+                b"ID3 " => {
+                    let start = inner.stream_position()?;
+                    self.id3 = read_id3v2(inner, start).unwrap_or_default();
+                    inner.seek(SeekFrom::Start(chunk_end(start, chunk.size)?))?;
+                }
                 b"DSD " => {
                     let start = inner.stream_position()?;
                     self.sound = Some((start, chunk.size));
-                    inner.seek(SeekFrom::Start(start + chunk.size + chunk.size % 2))?;
+                    inner.seek(SeekFrom::Start(chunk_end(start, chunk.size)?))?;
                 }
                 b"DST " => bail!("DST compressed DSDIFF is not supported"),
                 _ => skip(inner, chunk.size)?,

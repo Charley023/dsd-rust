@@ -215,9 +215,9 @@ impl Pending {
         let mut tags = self.tags;
         tags.track = Some(self.number);
         tags.album = album.album.clone();
-        if tags.artist.is_none() {
-            tags.artist = album.artist.clone();
-        }
+        let mut fallback = album.clone();
+        fallback.album_artist = fallback.album_artist.or_else(|| fallback.artist.clone());
+        tags.fill_missing(fallback);
         Some(CueTrack {
             number: self.number,
             file: self.file,
@@ -253,6 +253,17 @@ fn parse(text: &str, dir: &Path) -> Result<Vec<CueTrack>> {
             "PERFORMER" => assign(&mut pending, &mut album, arguments, |tags, text| {
                 tags.artist = Some(text);
             }),
+            "SONGWRITER" => assign(&mut pending, &mut album, arguments, |tags, text| {
+                tags.composer = Some(text);
+            }),
+            "REM" => {
+                if let [key, value, ..] = arguments {
+                    let tags = pending
+                        .last_mut()
+                        .map_or(&mut album, |track| &mut track.tags);
+                    tags.set_named(key, value);
+                }
+            }
             "INDEX" => set_index(&mut pending, arguments)?,
             _ => {}
         }
@@ -506,7 +517,7 @@ FILE "album.dff" WAVE
 
     #[test]
     fn a_sheet_is_found_from_the_audio_file_it_names() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = crate::test_dir::tempdir().expect("temp dir");
         fs::write(dir.path().join("album.dff"), b"audio").expect("audio");
         fs::write(dir.path().join("album.cue"), SHEET).expect("sheet");
 
@@ -520,7 +531,7 @@ FILE "album.dff" WAVE
 
     #[test]
     fn a_sheet_naming_a_container_that_was_converted_finds_the_file_beside_it() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = crate::test_dir::tempdir().expect("temp dir");
         fs::write(dir.path().join("album.dsf"), b"audio").expect("audio");
         fs::write(
             dir.path().join("album.cue"),
@@ -538,7 +549,7 @@ FILE "album.dff" WAVE
 
     #[test]
     fn a_file_with_no_sheet_beside_it_finds_none() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = crate::test_dir::tempdir().expect("temp dir");
         fs::write(dir.path().join("album.dff"), b"audio").expect("audio");
 
         assert!(sheet_for(&dir.path().join("album.dff")).is_none());

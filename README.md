@@ -8,6 +8,40 @@ wants, so nothing resamples, mixes, or attenuates on the way.
 It reads DSF, DSDIFF, FLAC, and SACD disc images, and splits a file that holds a whole
 side into tracks where a cue sheet sits beside it.
 
+## macOS desktop player
+
+Build the local SwiftUI app from this checkout with `./macos/build.sh`. Open
+`target/gui-build/DSD Player.app` in Finder. The app bundles its own Rust helper.
+All GUI build products go under `target/gui-build`, separate from the CLI in `target/release`.
+
+Use the menu beside the playlist name to create, rename, or delete a playlist. Drag files
+from Finder into the window, or choose **Add files…**. Each import appends to the selected
+playlist. Cue sheets and SACD images expand into individual tracks. **Add folder…** imports
+supported recordings directly inside the folder you choose, in filename order.
+
+Select a track and use the up, down, and minus buttons beneath the list to reorder or remove
+it. Edits are saved automatically. Playlists refer to the original files by path. Browsing
+or editing another playlist keeps the current one playing. Double-click a track to play it.
+Editing the playing playlist updates its queue in place. Removing the playing track stops playback.
+
+Choose the DAC under **Output**, select a track, and press **Play**. Space pauses or
+resumes the current track. The arrows select tracks while stopped and skip tracks
+during playback. The five-second buttons seek within the current recording.
+
+**Source** describes the recording. **Transport** shows the active session's carrier,
+frame rate, and sample encoding. For example, stereo native DSD256 on a Cayin RU7
+can show a source rate of 11.2896 MHz and a USB frame rate of 352800 Hz. Stop releases
+the output. Quitting closes the helper's input and waits for its playback worker to finish.
+
+The playlist groups albums and exposes whole-album actions in each section. Select a
+track to see available classical metadata and embedded or local cover art. Use **Queue**
+to play, reorder, or remove upcoming entries, and **Repeat** to loop a track or the
+queue. At launch the app restores its session silently. **Resume at …** starts playback
+at the saved position when you choose it.
+
+See [the architecture](docs/ARCHITECTURE.md) for the Swift–Rust boundary and
+[the testing guide](docs/TESTING.md) for automated and RU7 checks.
+
 ## Usage
 
 ```

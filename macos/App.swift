@@ -1,0 +1,345 @@
+import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
+
+@MainActor
+final class Delegate: NSObject, NSApplicationDelegate {
+    let player = Player()
+    private var quitting = false
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        signal(SIGPIPE, SIG_IGN)
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if !quitting {
+            quitting = true
+            Task {
+                await player.shutdown()
+                sender.reply(toApplicationShouldTerminate: true)
+            }
+        }
+        return .terminateLater
+    }
+}
+
+@main
+struct DSDPlayerApp: App {
+    @NSApplicationDelegateAdaptor(Delegate.self) private var delegate
+    var body: some Scene {
+        Window("DSD Player", id: "player") {
+            PlayerWindow(player: delegate.player)
+        }
+        .defaultSize(width: 940, height: 580)
+    }
+}
+
+private final class PlaylistEditor: ObservableObject {
+    @Published var naming = false
+    @Published var creating = false
+    @Published var playlistName = ""
+    @Published var confirmingDelete = false
+    @Published var dropTarget = false
+    @Published var showingQueue = false
+}
+
+struct PlayerWindow: View {
+    @ObservedObject var player: Player
+    private var active: Bool { player.transport.active }
+    @StateObject private var editor = PlaylistEditor()
+    private var selectedIndex: Int? { player.recordings.firstIndex { $0.id == player.selection } }
+    private var recording: Recording? {
+        player.playingRecording ?? selectedIndex.map { player.recordings[$0] }
+    }
+    private var canPlay: Bool { active || (player.selection != nil && player.hasOutput) }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Button { player.chooseMusic(folder: false) } label: { Label("Add files…", systemImage: "music.note") }
+                    .keyboardShortcut("o")
+                Button { player.chooseMusic(folder: true) } label: { Label("Add folder…", systemImage: "folder") }
+                    .keyboardShortcut("o", modifiers: [.command, .shift])
+                Spacer()
+                Picker("Output", selection: Binding(get: { player.selectedDevice }, set: player.selectDevice)) {
+                    Text("Choose a device").tag("")
+                    if !player.selectedDevice.isEmpty && !player.hasOutput {
+                        Text("Saved output unavailable").tag(player.selectedDevice)
+                    }
+                    ForEach(player.devices) { Text($0.name).tag($0.id) }
+                }
+                .frame(maxWidth: 345)
+                .disabled(active)
+                Button { player.refreshDevices() } label: { Image(systemName: "arrow.clockwise") }
+                    .accessibilityLabel("Refresh outputs").help("Refresh outputs").disabled(active)
+            }.padding(16)
+            Divider()
+            HStack(spacing: 0) {
+                playlistPane
+                Divider()
+                detailsPane
+            }
+            if !player.error.isEmpty {
+                Divider()
+                HStack { Image(systemName: "exclamationmark.circle"); Text(player.error).textSelection(.enabled); Spacer() }
+                    .foregroundStyle(.red).padding(12)
+            }
+            Divider()
+            VStack(spacing: 10) {
+                HStack {
+                    Text(time(player.transport.elapsed))
+                    ProgressView(value: min(1, max(0, player.transport.elapsed / max(player.transport.duration, 0.001))))
+                    Text(time(player.transport.duration))
+                }.monospacedDigit().font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    Text(player.busy ? "Working…" : player.transport.state.capitalized).foregroundStyle(.secondary)
+                    if let bookmark = player.bookmark, !active {
+                        Button("Resume at " + time(bookmark.elapsed)) { player.resumeSaved() }
+                            .disabled(!player.canResume)
+                    }
+                    Spacer()
+                    Menu {
+                        ForEach(RepeatMode.allCases, id: \.self) { mode in
+                            Button {
+                                player.setRepeat(mode)
+                            } label: {
+                                if mode == player.repeatMode { Label(mode.label, systemImage: "checkmark") }
+                                else { Text(mode.label) }
+                            }
+                        }
+                    } label: { Label("Repeat: " + player.repeatMode.label, systemImage: "repeat") }
+                    .fixedSize()
+                    Button { editor.showingQueue = true } label: { Label("Queue", systemImage: "list.bullet") }
+                    control("Back 5 seconds", "gobackward.5", disabled: !active) { player.command(["SEEK", "-5"]) }
+                    control("Forward 5 seconds", "goforward.5", disabled: !active) { player.command(["SEEK", "5"]) }
+                    control("Previous track", "backward.end.fill", disabled: !player.canSkip(-1)) { player.skip(-1) }
+                    control(playLabel, playLabel == "Pause" ? "pause.fill" : "play.fill", disabled: !canPlay) {
+                        if active { player.command(["PAUSE"]) }
+                        else if let index = player.selection { player.play(index) }
+                    }.keyboardShortcut(.space, modifiers: [])
+                    control("Stop", "stop.fill", disabled: !active) { player.command(["STOP"]) }
+                    control("Next track", "forward.end.fill", disabled: !player.canSkip(1)) { player.skip(1) }
+                }
+            }.padding(16)
+        }
+        .frame(minWidth: 650, minHeight: 380)
+        .disabled(!player.ready || player.busy)
+        .onDrop(of: [UTType.fileURL.identifier], isTargeted: $editor.dropTarget, perform: player.acceptDrop)
+        .overlay {
+            if editor.dropTarget { Rectangle().strokeBorder(Color.accentColor, lineWidth: 3).allowsHitTesting(false) }
+        }
+        .sheet(isPresented: $editor.naming) {
+            VStack(alignment: .leading, spacing: 14) {
+                Text(editor.creating ? "New playlist" : "Rename playlist").font(.headline)
+                TextField("Playlist name", text: $editor.playlistName)
+                HStack {
+                    Spacer()
+                    Button("Cancel") { editor.naming = false }.keyboardShortcut(.cancelAction)
+                    Button("Save") { player.namePlaylist(editor.playlistName, create: editor.creating); editor.naming = false }
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(editor.playlistName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }.padding(20).frame(width: 320)
+        }
+        .sheet(isPresented: $editor.showingQueue) {
+            QueueView(player: player) { editor.showingQueue = false }
+        }
+        .alert("Delete “" + player.saved.current.name + "”?", isPresented: $editor.confirmingDelete) {
+            Button("Cancel", role: .cancel) {}
+            Button("Delete playlist", role: .destructive) { player.deletePlaylist() }
+        } message: { Text("Only the playlist is removed. Your audio files stay on disk.") }
+        .task {
+            await player.start()
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                await player.poll()
+            }
+        }
+    }
+
+    private var playlistPane: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Picker("Playlist", selection: Binding(get: { player.saved.selected }, set: player.selectPlaylist)) {
+                    ForEach(player.saved.lists) { Text($0.name).tag($0.id) }
+                }
+                .labelsHidden().accessibilityLabel("Playlist")
+                Menu {
+                    Button("New playlist…") { editName(create: true) }
+                    Button("Rename playlist…") { editName(create: false) }
+                    Button("Refresh playlist metadata") { player.refreshPlaylistMetadata() }
+                        .disabled(player.recordings.isEmpty)
+                    Button("Delete playlist…", role: .destructive) { editor.confirmingDelete = true }
+                } label: { Image(systemName: "ellipsis.circle") }
+                .menuStyle(.borderlessButton).fixedSize().accessibilityLabel("Manage playlists")
+            }.padding([.horizontal, .top])
+            if player.recordings.isEmpty {
+                Text("Drop files here to add tracks.").foregroundStyle(.secondary).padding(.horizontal)
+            }
+            List(selection: Binding(get: { player.selection }, set: player.selectTrack)) {
+                ForEach(Array(player.albums.enumerated()), id: \.element.id) { index, album in
+                    Section {
+                        ForEach(album.tracks) { row in
+                            TrackRow(track: row, playing: player.showingQueue && player.playingRecording?.id == row.id)
+                                .tag(row.id)
+                                .onTapGesture(count: 2) { player.play(row.id) }
+                                .contextMenu {
+                                    Button("Play track") { player.play(row.id) }.disabled(!player.hasOutput)
+                                    Button("Play next") { player.addToQueue([row], next: true) }
+                                    Button("Add to queue") { player.addToQueue([row], next: false) }
+                                }
+                        }
+                    } header: {
+                        HStack {
+                            Text(album.title).font(.headline).textCase(nil)
+                            Spacer(minLength: 5)
+                            Menu {
+                                Button("Play album") { player.playAlbum(album) }.disabled(!player.hasOutput)
+                                Button("Play album next") { player.addToQueue(album.tracks, next: true) }
+                                Button("Add album to queue") { player.addToQueue(album.tracks, next: false) }
+                                Menu("Copy album to playlist") {
+                                    ForEach(player.saved.lists) { list in
+                                        Button(list.name) { player.copyAlbum(album, to: list.id) }
+                                    }
+                                }
+                                Divider()
+                                Button("Move album up") { player.moveAlbum(album.id, by: -1) }.disabled(index == 0)
+                                Button("Move album down") { player.moveAlbum(album.id, by: 1) }
+                                    .disabled(index + 1 == player.albums.count)
+                                Button("Remove album from playlist", role: .destructive) { player.removeAlbum(album) }
+                            } label: { Image(systemName: "ellipsis.circle") }
+                            .accessibilityLabel("Album actions")
+                            .menuStyle(.borderlessButton).fixedSize()
+                        }
+                    }
+                }
+            }
+            HStack {
+                control("Move track up", "arrow.up", disabled: (selectedIndex ?? 0) == 0) { player.moveSelection(-1) }
+                control("Move track down", "arrow.down",
+                        disabled: selectedIndex.map { $0 + 1 >= player.recordings.count } ?? true) { player.moveSelection(1) }
+                control("Remove track", "minus", disabled: selectedIndex == nil) { player.removeSelection() }
+            }.padding([.horizontal, .bottom], 8)
+        }.frame(minWidth: 250, maxWidth: 345)
+    }
+
+    private var detailsPane: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                if let recording {
+                    ArtworkView(recording: recording, backend: player.backend).id(recording.id)
+                }
+                Text(recording?.title ?? "Open a recording")
+                    .font(.system(size: 25, weight: .semibold)).textSelection(.enabled)
+                if let recording {
+                    Text([recording.artist, recording.album].filter { !$0.isEmpty }.joined(separator: " · "))
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Choose audio files, a SACD image, or an album folder.").foregroundStyle(.secondary)
+                }
+                if active {
+                    Divider().padding(.vertical, 4)
+                    LabeledContent("Source", value: player.transport.format)
+                    LabeledContent("Transport", value: "\(player.transport.carrier) · \(player.transport.rate) Hz · \(player.transport.sampleEncoding)")
+                    LabeledContent("Device", value: player.transport.device)
+                    if !player.transport.warning.isEmpty { Text(player.transport.warning).foregroundStyle(.orange) }
+                }
+                if let details = recording?.metadata?.details, !details.isEmpty {
+                    Divider().padding(.vertical, 4)
+                    ForEach(details, id: \.0) { field, value in
+                        LabeledContent(field) { Text(value).textSelection(.enabled) }
+                    }
+                }
+            }.padding(22).frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var playLabel: String {
+        if active {
+            return player.transport.state == "paused" ? "Resume" : "Pause"
+        }
+        return "Play"
+    }
+
+    private func editName(create: Bool) {
+        editor.creating = create
+        editor.playlistName = create ? "" : player.saved.current.name
+        editor.naming = true
+    }
+
+    private func control(_ label: String, _ symbol: String, disabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) { Image(systemName: symbol).frame(width: 23, height: 18) }
+            .disabled(disabled).help(label).accessibilityLabel(label)
+    }
+
+    private func time(_ seconds: Double) -> String {
+        let n = Int(seconds.isFinite ? min(max(0, seconds), 1_000_000_000) : 0)
+        return String(format: "%d:%02d", n / 60, n % 60)
+    }
+}
+
+
+private struct TrackRow: View {
+    let track: Recording
+    let playing: Bool
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 6) {
+            if playing {
+                Image(systemName: "speaker.wave.2").accessibilityLabel("Now playing")
+            } else if let number = track.trackLabel {
+                Text(number).monospacedDigit().foregroundStyle(.secondary)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(track.title)
+                let credit = [track.metadata?.composer.nonempty, track.artist.nonempty].compactMap { $0 }
+                if !credit.isEmpty {
+                    Text(credit.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }.padding(.vertical, 3)
+    }
+}
+
+private final class QueueSelection: ObservableObject {
+    @Published var track: UUID?
+}
+
+private struct QueueView: View {
+    @ObservedObject var player: Player
+    let close: () -> Void
+    @StateObject private var selection = QueueSelection()
+
+    private var index: Int? { player.queued.firstIndex { $0.id == selection.track } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Playback queue").font(.headline)
+            if player.queued.isEmpty {
+                Text("Add tracks or albums from a playlist.").foregroundStyle(.secondary)
+            }
+            List(player.queued, selection: $selection.track) { track in
+                TrackRow(track: track, playing: player.playingRecording?.id == track.id)
+                    .tag(track.id)
+                    .onTapGesture(count: 2) { player.playQueued(track.id) }
+            }
+            HStack {
+                Button("Play") {
+                    if let track = selection.track ?? player.queued.first?.id { player.playQueued(track) }
+                }.disabled(player.queued.isEmpty || !player.hasOutput)
+                Button("Up") { if let track = selection.track { player.moveQueued(track, by: -1) } }
+                    .disabled((index ?? 0) == 0)
+                Button("Down") { if let track = selection.track { player.moveQueued(track, by: 1) } }
+                    .disabled(index.map { $0 + 1 >= player.queued.count } ?? true)
+                Button("Remove") { if let track = selection.track { player.removeQueued(track) } }
+                    .disabled(index == nil)
+                Button("Clear queue") { player.clearQueue() }.disabled(player.queued.isEmpty)
+                Spacer()
+                Button("Done", action: close).keyboardShortcut(.cancelAction)
+            }.disabled(player.busy)
+        }.padding(20).frame(width: 535, height: 370)
+    }
+}

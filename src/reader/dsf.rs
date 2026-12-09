@@ -41,6 +41,16 @@ fn u64_at(bytes: &[u8], offset: usize) -> u64 {
     )
 }
 
+pub(super) fn artwork(file: &mut std::fs::File) -> Result<Option<Vec<u8>>> {
+    let mut header = [0; DSD_CHUNK_LEN];
+    file.read_exact(&mut header)?;
+    let offset = u64_at(&header, 20);
+    if offset == 0 {
+        return Ok(None);
+    }
+    super::tags::read_id3_artwork(file, offset)
+}
+
 impl<R: Read + Seek + Send + 'static> DsfReader<R> {
     pub fn new(mut inner: R) -> Result<Self> {
         let mut header = [0_u8; DSD_CHUNK_LEN];

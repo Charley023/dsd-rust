@@ -1,0 +1,185 @@
+// Run with tests/check-playlists.sh after building the app.
+import AppKit
+import Foundation
+import ImageIO
+
+@main
+struct PlaylistChecks {
+    @MainActor static func main() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = folder.appendingPathComponent("saved/playlists.json")
+        let helper = URL(fileURLWithPath: CommandLine.arguments[1])
+        func player() -> Player { Player(backend: Backend(executable: helper), storeURL: store) }
+
+        func finish(_ model: Player) async throws {
+            for _ in 0..<1000 {
+                if !model.busy {
+                    if !model.error.isEmpty { throw BridgeError.message(model.error) }
+                    return
+                }
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            throw BridgeError.message("Timed out waiting for the playlist edit.")
+        }
+
+        let model = player()
+        await model.start()
+        let side = folder.appendingPathComponent("100% side.dsf")
+        try Data().write(to: side)
+        let cue = folder.appendingPathComponent("楽章.cue")
+        try """
+        FILE "100% side.dsf" WAVE
+          TRACK 01 AUDIO
+            INDEX 01 00:00:00
+          TRACK 02 AUDIO
+            INDEX 01 01:00:00
+        """.write(to: cue, atomically: true, encoding: .utf8)
+        let first = model.saved.selected
+        let single = folder.appendingPathComponent("Encore.dsf")
+        try Data().write(to: single)
+        let providers = [cue, single].map { NSItemProvider(object: $0 as NSURL) }
+        precondition(model.acceptDrop(providers))
+        try await finish(model)
+        precondition(model.recordings.map(\.trackNumber) == ["1", "2", ""])
+        precondition(model.albums.map { $0.tracks.count } == [2, 1])
+        let disc = model.albums[0]
+        model.moveAlbum(disc.id, by: 1)
+        try await finish(model)
+        precondition(model.recordings.map(\.trackNumber) == ["", "1", "2"])
+        model.moveAlbum(disc.id, by: -1)
+        try await finish(model)
+        let original = model.recordings.map(\.id)
+        model.selection = original[1]
+        model.moveSelection(-1)
+        try await finish(model)
+        model.removeSelection()
+        try await finish(model)
+        precondition(model.recordings.map(\.id) == [original[0], original[2]])
+        model.namePlaylist("Second", create: true)
+        try await finish(model)
+        let second = model.saved.selected
+        model.add(paths: [single.path])
+        try await finish(model)
+        model.add(paths: [single.path])
+        try await finish(model)
+        precondition(Set(model.recordings.map(\.id)).count == 2)
+        model.namePlaylist("Encore", create: false)
+        try await finish(model)
+        model.selectPlaylist(first)
+        try await finish(model)
+        await model.backend.shutdown()
+
+        let restored = player()
+        await restored.start()
+        precondition(restored.ready && restored.saved.selected == first)
+        precondition(restored.recordings.map(\.id) == [original[0], original[2]])
+        restored.selectPlaylist(second)
+        try await finish(restored)
+        precondition(restored.saved.current.name == "Encore" && restored.recordings.count == 2)
+        restored.deletePlaylist()
+        try await finish(restored)
+        precondition(restored.saved.lists.count == 1 && restored.saved.selected == first)
+        precondition(FileManager.default.fileExists(atPath: single.path))
+        restored.addToQueue(restored.recordings, next: false)
+        try await finish(restored)
+        let oldQueue = restored.queued.map(\.id)
+        restored.addToQueue([restored.recordings[0]], next: true)
+        try await finish(restored)
+        let inserted = restored.queued[0].id
+        precondition(!oldQueue.contains(inserted))
+        restored.moveQueued(inserted, by: 1)
+        try await finish(restored)
+        precondition(restored.queued.map(\.id) == [oldQueue[0], inserted, oldQueue[1]])
+        restored.setRepeat(.queue)
+        try await finish(restored)
+        await restored.shutdown()
+
+        let cold = player()
+        await cold.start()
+        precondition(cold.repeatMode == .queue && !cold.transport.active)
+        precondition(cold.queued.map(\.id) == [oldQueue[0], inserted, oldQueue[1]])
+        cold.removeQueued(inserted)
+        try await finish(cold)
+        precondition(cold.queued.map(\.id) == oldQueue)
+        cold.clearQueue()
+        try await finish(cold)
+        precondition(cold.queued.isEmpty && cold.recordings.count == 2)
+        await cold.shutdown()
+
+        try await checkColdResume(in: folder)
+        try checkArtworkAndAlbumOrder(in: folder)
+        print("Playlist, artwork, and playback-state checks passed")
+    }
+
+    @MainActor private static func checkColdResume(in folder: URL) async throws {
+        let store = folder.appendingPathComponent("legacy.json")
+        var saved = SavedPlaylists()
+        let item = Recording(path: "/music/track.dsf", trackNumber: "", title: "Movement",
+                             artist: "Quartet", album: "Complete works")
+        saved.lists[0].tracks = [item]
+        try saved.save(to: store)
+        precondition(tryRead(store).current.tracks[0].metadata == nil)
+
+        saved.playback = PlaybackMemory(output: "Test Output", repeatMode: .track, selection: item.id,
+                                        queue: [item], linkedPlaylist: saved.selected,
+                                        bookmark: Bookmark(track: item.id, elapsed: 27.25))
+        try saved.save(to: store)
+        let spy = folder.appendingPathComponent("bridge-spy")
+        let log = folder.appendingPathComponent("commands")
+        try #"""
+        #!/bin/sh
+        log="$(dirname "$0")/commands"
+        while IFS= read -r line; do
+            printf '%s\n' "$line" >> "$log"
+            case "$line" in
+                HELLO*) printf 'READY\t1\n' ;;
+                DEVICES*) printf 'DEVICES\tTest Output\tTest Output\n' ;;
+                QUEUE*|REPEAT*) printf 'STATUS\tstopped\t0\t0\t0\t\t\t\t0\t\t\t\n' ;;
+                PLAY*) printf 'STATUS\tplaying\t0\t27.25\t120\tDSD256\tTest Output\tnative DSD\t352800\t\tinteger\t\n' ;;
+                STATUS*) printf 'STATUS\tplaying\t0\t28.5\t120\tDSD256\tTest Output\tnative DSD\t352800\t\tinteger\t\n' ;;
+                STOP*) printf 'STATUS\tstopped\t0\t0\t0\t\t\t\t0\t\t\t\n' ;;
+            esac
+        done
+        """#.write(to: spy, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: spy.path)
+        let model = Player(backend: Backend(executable: spy), storeURL: store)
+        await model.start()
+        let startup = try String(contentsOf: log, encoding: .utf8)
+        precondition(startup == "HELLO\t1\nDEVICES\n")
+        precondition(model.selectedDevice == "Test Output" && model.repeatMode == .track)
+        precondition(model.bookmark?.elapsed == 27.25 && model.canResume && !model.transport.active)
+        model.resumeSaved()
+        for _ in 0..<100 where model.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+        precondition(model.transport.state == "playing" && model.transport.elapsed == 27.25)
+        let played = try String(contentsOf: log, encoding: .utf8)
+        precondition(played.contains("PLAY\tTest Output\t0\t27.25\n"))
+        await model.shutdown()
+        precondition(tryRead(store).playback?.bookmark?.elapsed == 28.5)
+    }
+
+    private static func tryRead(_ url: URL) -> SavedPlaylists { try! SavedPlaylists.read(from: url) }
+
+    private static func checkArtworkAndAlbumOrder(in folder: URL) throws {
+        let artURL = folder.appendingPathComponent("Cover.png")
+        let context = CGContext(data: nil, width: 12, height: 8, bitsPerComponent: 8, bytesPerRow: 0,
+                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+        let image = context.makeImage()!
+        let output = CGImageDestinationCreateWithURL(artURL as CFURL, "public.png" as CFString, 1, nil)!
+        CGImageDestinationAddImage(output, image, nil)
+        precondition(CGImageDestinationFinalize(output))
+        let cover = AlbumArtwork.localCover(for: [folder.appendingPathComponent("side.dsf")])
+        precondition(cover?.width == 12 && cover?.height == 8)
+
+        func track(_ disc: Int, _ number: Int) -> Recording {
+            let fields = ["Ensemble", "Bach", "", "", "", "Suite", "", "", String(disc), String(number), "", ""]
+            return Recording(path: folder.appendingPathComponent("Disc \(disc)/\(number).dsf").path,
+                             trackNumber: "", title: "\(disc)/\(number)", artist: "Ensemble", album: "Suites",
+                             metadata: ClassicalMetadata(fields[...]))
+        }
+        let ordered = AlbumGroup.orderImport([track(2, 1), track(1, 11), track(1, 2)])
+        precondition(AlbumGroup.group(ordered).count == 1)
+        precondition(ordered.map(\.title) == ["1/2", "1/11", "2/1"])
+    }
+}

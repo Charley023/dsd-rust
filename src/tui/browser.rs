@@ -245,8 +245,8 @@ mod tests {
                          TRACK 01 AUDIO\n  TITLE \"So What\"\n  INDEX 01 00:00:00\n\
                          TRACK 02 AUDIO\n  TITLE \"Blue in Green\"\n  INDEX 01 00:00:01\n";
 
-    fn side() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().expect("temp dir");
+    fn side() -> crate::test_dir::TempDir {
+        let dir = crate::test_dir::tempdir().expect("temp dir");
         fs::write(dir.path().join("side.dsf"), dsf_file_with_tag("Side One")).expect("audio");
         fs::write(dir.path().join("side.cue"), SHEET).expect("sheet");
         dir
@@ -300,8 +300,8 @@ mod tests {
         assert_eq!(browser.dir, dir.path());
     }
 
-    fn fixture() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().expect("temp dir");
+    fn fixture() -> crate::test_dir::TempDir {
+        let dir = crate::test_dir::tempdir().expect("temp dir");
         fs::create_dir(dir.path().join("album")).expect("subdir");
         for name in [
             "b.dsf",
@@ -331,7 +331,7 @@ mod tests {
 
     #[test]
     fn a_disc_image_lists_as_something_to_open_rather_than_to_play() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = crate::test_dir::tempdir().expect("temp dir");
         fs::write(dir.path().join("disc.iso"), b"not really a disc").expect("image");
 
         let entries = list_dir(dir.path()).expect("reads");
@@ -377,7 +377,7 @@ mod tests {
 
     #[test]
     fn a_tagged_file_lists_under_its_title_and_an_untagged_one_under_its_name() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = crate::test_dir::tempdir().expect("temp dir");
         fs::write(dir.path().join("01.dsf"), dsf_file_with_tag("So What")).expect("tagged");
         fs::write(dir.path().join("02.dsf"), b"not a dsd file at all").expect("untagged");
 

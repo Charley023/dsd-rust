@@ -308,7 +308,9 @@ fn open_cue_track(sheet: &Sheet, number: u32) -> Result<Source> {
             track.file.display()
         )
     })?;
-    source.narrowed(track)
+    let mut cue = track.clone();
+    cue.tags.fill_missing(source.tags().clone());
+    source.narrowed(&cue)
 }
 
 /// Every recording a path holds, in playing order: one for a file, and one per track for a
@@ -345,6 +347,34 @@ pub fn cue_tracks<'a>(
         refs.push(TrackRef::of_disc(sheet.path.clone(), track.number));
     }
     refs
+}
+
+/// For a cue entry, pictures belong to the audio file its track names.
+pub(crate) fn artwork_source(track: &TrackRef) -> Result<PathBuf> {
+    if let Some(number) = track.number
+        && cue::is_cue(&track.path)
+    {
+        let sheet = Sheet::read(&track.path)?;
+        return Ok(sheet
+            .track(number)
+            .context("cue track missing")?
+            .file
+            .clone());
+    }
+    Ok(track.path.clone())
+}
+
+pub(crate) fn embedded_artwork(path: &Path) -> Result<Option<Vec<u8>>> {
+    let mut file = File::open(path)?;
+    let mut magic = [0; 4];
+    file.read_exact(&mut magic)?;
+    file.rewind()?;
+    match &magic {
+        b"DSD " => dsf::artwork(&mut file),
+        b"FRM8" => dff::artwork(&mut file),
+        b"fLaC" => flac::artwork(&mut file),
+        _ => Ok(None),
+    }
 }
 
 /// Read only what a recording says it is, for a listing with no reason to keep the audio open.
@@ -384,8 +414,8 @@ mod tests {
                          TRACK 03 AUDIO\n  TITLE \"Three\"\n  INDEX 01 00:00:02\n";
 
     /// A DSF holding three cue frames of audio, with a sheet beside it splitting it in three.
-    fn side() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().expect("temp dir");
+    fn side() -> crate::test_dir::TempDir {
+        let dir = crate::test_dir::tempdir().expect("temp dir");
         let blocks = (CUE_FRAME_BYTES as usize * 3).div_ceil(BLOCK);
         let samples = (blocks * BLOCK * 8) as u64;
         fs::write(dir.path().join("side.dsf"), dsf_file(8, samples, blocks)).expect("audio");
@@ -455,7 +485,7 @@ mod tests {
 
     #[test]
     fn a_file_takes_only_its_own_share_of_a_sheet_that_names_several() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = crate::test_dir::tempdir().expect("temp dir");
         for name in ["one.dsf", "two.dsf"] {
             fs::write(dir.path().join(name), dsf_file(8, 96, 2)).expect("audio");
         }
@@ -483,7 +513,7 @@ mod tests {
 
     #[test]
     fn a_file_with_no_sheet_beside_it_stays_one_recording() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = crate::test_dir::tempdir().expect("temp dir");
         let path = dir.path().join("track.dsf");
         fs::write(&path, dsf_file(8, 96, 2)).expect("audio");
 

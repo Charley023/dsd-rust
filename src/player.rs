@@ -283,8 +283,9 @@ impl Session {
         target: &Target,
         options: &PlayOptions,
         stop: &Arc<AtomicBool>,
+        seconds: f64,
     ) -> Result<Self> {
-        let source = reader::open(track)?;
+        let mut source = reader::open(track)?;
         let format = source.format();
         let channels = format.channels() as usize;
         let pcm_rate = format.carrier_rate();
@@ -294,6 +295,18 @@ impl Session {
             format,
             duration: source.duration_secs(),
             total_frames: source.total_frames(),
+        };
+
+        let initial_frame = if seconds > 0.0 {
+            let requested = seek_to(
+                0.0,
+                seconds,
+                f64::from(pcm_rate),
+                info.total_frames.saturating_sub(1),
+            );
+            source.seek(requested)?
+        } else {
+            0
         };
 
         let device = target.device;
@@ -337,6 +350,11 @@ impl Session {
         };
 
         let feed = Arc::new(FeedState::default());
+        feed.frames_written.store(initial_frame, Ordering::Relaxed);
+        output
+            .state
+            .frames_played
+            .store(initial_frame, Ordering::Relaxed);
         let source = Arc::new(Mutex::new(source));
         let feeder = spawn_feeder(
             Arc::clone(&source),
@@ -346,7 +364,8 @@ impl Session {
         );
 
         let prefill = (capacity / channels / 2) as u64;
-        while feed.frames_written.load(Ordering::Relaxed) < prefill.min(info.total_frames)
+        while feed.frames_written.load(Ordering::Relaxed)
+            < initial_frame.saturating_add(prefill).min(info.total_frames)
             && !feed.finished.load(Ordering::Relaxed)
             && !stop.load(Ordering::Relaxed)
         {
@@ -372,10 +391,11 @@ impl Session {
         target: &Target,
         options: &PlayOptions,
         stop: &Arc<AtomicBool>,
+        seconds: f64,
     ) -> Result<Self> {
         let mut last = None;
         for attempt in 1..=SETUP_ATTEMPTS {
-            let error = match Self::open(track, target, options, stop) {
+            let error = match Self::open(track, target, options, stop, seconds) {
                 Ok(session) => return Ok(session),
                 Err(error) => error,
             };
@@ -508,6 +528,16 @@ impl Playback {
         options: &PlayOptions,
         stop: &Arc<AtomicBool>,
     ) -> Result<Self> {
+        Self::open_at(track, target, options, stop, 0.0)
+    }
+
+    pub fn open_at(
+        track: &TrackRef,
+        target: &mut Target,
+        options: &PlayOptions,
+        stop: &Arc<AtomicBool>,
+        seconds: f64,
+    ) -> Result<Self> {
         let format = reader::open(track)?.format();
         let carried_as_dop = match format.dsd() {
             // PCM is carried by locking the device to the file's own sample rate, which every
@@ -519,7 +549,7 @@ impl Playback {
             // Core Audio cannot see a DAC this process is holding for native DSD, so a claim
             // carried over from an earlier track ends here.
             target.restore_core_audio()?;
-            let session = Session::open_retrying(track, target, options, stop)?;
+            let session = Session::open_retrying(track, target, options, stop, seconds)?;
             return Ok(Self::CoreAudio(Box::new(session)));
         }
         // The native path takes both audio interfaces away from usbaudiod for the whole
@@ -538,7 +568,7 @@ impl Playback {
         // Even a claim that fails may have re-enumerated the DAC, so Core Audio has to look
         // it up again before anything goes back over DoP.
         target.stale = true;
-        let session = NativeSession::open(track, target, options.buffer_ms, stop)?;
+        let session = NativeSession::open(track, target, options.buffer_ms, stop, seconds)?;
         Ok(Self::Native(Box::new(session)))
     }
 
@@ -567,6 +597,17 @@ impl Playback {
         match self {
             Self::CoreAudio(session) => session.is_complete(),
             Self::Native(session) => session.is_complete(),
+        }
+    }
+
+    /// Readers park at EOF to support seeking. A reader exiting mid-session is a failure.
+    pub fn reader_exited(&self) -> bool {
+        match self {
+            Self::CoreAudio(session) => session
+                .feeder
+                .as_ref()
+                .is_some_and(thread::JoinHandle::is_finished),
+            Self::Native(session) => session.reader_exited(),
         }
     }
 

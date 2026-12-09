@@ -5,8 +5,8 @@ use anyhow::Result;
 use crate::reader::read_available;
 
 const ID3_HEADER_LEN: usize = 10;
-/// A tag larger than this is carrying artwork this player has no use for, so stop reading.
-const MAX_TAG_BYTES: usize = 4 << 20;
+/// Bound the amount of tag data read, including embedded pictures.
+pub(super) const MAX_TAG_BYTES: usize = 8 << 20;
 
 /// What a container says the recording is, as far as this player displays it.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -15,9 +15,86 @@ pub struct TrackTags {
     pub artist: Option<String>,
     pub album: Option<String>,
     pub track: Option<u32>,
+    pub album_artist: Option<String>,
+    pub composer: Option<String>,
+    pub conductor: Option<String>,
+    pub orchestra: Option<String>,
+    pub soloist: Option<String>,
+    pub work: Option<String>,
+    pub movement: Option<String>,
+    pub movement_number: Option<String>,
+    pub disc: Option<String>,
+    pub date: Option<String>,
+    pub genre: Option<String>,
 }
 
 impl TrackTags {
+    pub const EMPTY: Self = Self {
+        title: None,
+        artist: None,
+        album: None,
+        track: None,
+        album_artist: None,
+        composer: None,
+        conductor: None,
+        orchestra: None,
+        soloist: None,
+        work: None,
+        movement: None,
+        movement_number: None,
+        disc: None,
+        date: None,
+        genre: None,
+    };
+
+    pub(super) fn fill_missing(&mut self, fallback: Self) {
+        self.title = self.title.take().or(fallback.title);
+        self.artist = self.artist.take().or(fallback.artist);
+        self.album = self.album.take().or(fallback.album);
+        self.album_artist = self.album_artist.take().or(fallback.album_artist);
+        self.composer = self.composer.take().or(fallback.composer);
+        self.conductor = self.conductor.take().or(fallback.conductor);
+        self.orchestra = self.orchestra.take().or(fallback.orchestra);
+        self.soloist = self.soloist.take().or(fallback.soloist);
+        self.work = self.work.take().or(fallback.work);
+        self.movement = self.movement.take().or(fallback.movement);
+        self.movement_number = self.movement_number.take().or(fallback.movement_number);
+        self.disc = self.disc.take().or(fallback.disc);
+        self.date = self.date.take().or(fallback.date);
+        self.genre = self.genre.take().or(fallback.genre);
+        self.track = self.track.or(fallback.track);
+    }
+
+    pub(super) fn set_named(&mut self, key: &str, value: &str) {
+        let value = value.trim();
+        if value.is_empty() {
+            return;
+        }
+        let key = key.to_ascii_uppercase().replace([' ', '_', '-'], "");
+        let field = match key.as_str() {
+            "TITLE" => &mut self.title,
+            "ARTIST" | "PERFORMER" => &mut self.artist,
+            "ALBUM" => &mut self.album,
+            "ALBUMARTIST" => &mut self.album_artist,
+            "COMPOSER" => &mut self.composer,
+            "CONDUCTOR" => &mut self.conductor,
+            "ORCHESTRA" | "ENSEMBLE" => &mut self.orchestra,
+            "SOLOIST" => &mut self.soloist,
+            "WORK" | "WORKTITLE" => &mut self.work,
+            "MOVEMENT" | "MOVEMENTNAME" => &mut self.movement,
+            "MOVEMENTNUMBER" | "MOVEMENTINDEX" => &mut self.movement_number,
+            "DISC" | "DISCNUMBER" => &mut self.disc,
+            "DATE" | "YEAR" => &mut self.date,
+            "GENRE" => &mut self.genre,
+            "TRACKNUMBER" => {
+                self.track = value.split('/').next().and_then(|n| n.trim().parse().ok());
+                return;
+            }
+            _ => return,
+        };
+        *field = Some(value.to_owned());
+    }
+
     /// One line naming the recording, or whichever half of it the file carries.
     pub fn headline(&self) -> Option<String> {
         match (&self.artist, &self.title) {
@@ -41,16 +118,31 @@ impl TrackTags {
 /// Read the ID3v2 tag at `offset`. A malformed tag is not worth refusing a playable file
 /// over, so anything unparseable comes back as no tags rather than an error.
 pub fn read_id3v2<R: Read + Seek>(inner: &mut R, offset: u64) -> Result<TrackTags> {
+    Ok(read_id3(inner, offset, false)?.0)
+}
+
+pub(super) fn read_id3_artwork<R: Read + Seek>(
+    inner: &mut R,
+    offset: u64,
+) -> Result<Option<Vec<u8>>> {
+    Ok(read_id3(inner, offset, true)?.1)
+}
+
+fn read_id3<R: Read + Seek>(
+    inner: &mut R,
+    offset: u64,
+    artwork: bool,
+) -> Result<(TrackTags, Option<Vec<u8>>)> {
     inner.seek(SeekFrom::Start(offset))?;
     let mut header = [0_u8; ID3_HEADER_LEN];
     if read_available(inner, &mut header)? != ID3_HEADER_LEN || &header[0..3] != b"ID3" {
-        return Ok(TrackTags::default());
+        return Ok((TrackTags::default(), None));
     }
     let declared = syncsafe(&header[6..10]) as usize;
     let mut body = vec![0_u8; declared.min(MAX_TAG_BYTES)];
     let filled = read_available(inner, &mut body)?;
     body.truncate(filled);
-    Ok(parse_id3v2(header[3], header[5], body))
+    Ok(parse_id3v2(header[3], header[5], body, artwork))
 }
 
 /// Read the artist and title out of a DSDIFF edited-master information chunk.
@@ -95,23 +187,24 @@ fn ascii_text(bytes: &[u8]) -> Option<String> {
     }
 }
 
-/// The four text frames this player shows. Everything else in a tag is skipped.
-enum Field {
-    Title,
-    Artist,
-    Album,
-    Track,
-}
-
-/// ID3v2.2 named its frames in three characters; 2.3 and 2.4 use four.
-fn field_of(id: &[u8]) -> Option<Field> {
-    match id {
-        b"TIT2" | b"TT2" => Some(Field::Title),
-        b"TPE1" | b"TP1" => Some(Field::Artist),
-        b"TALB" | b"TAL" => Some(Field::Album),
-        b"TRCK" | b"TRK" => Some(Field::Track),
-        _ => None,
-    }
+/// ID3v2.2 uses three-character frame identifiers.
+fn field_of(id: &[u8]) -> Option<&'static str> {
+    Some(match id {
+        b"TIT2" | b"TT2" => "TITLE",
+        b"TPE1" | b"TP1" => "ARTIST",
+        b"TALB" | b"TAL" => "ALBUM",
+        b"TRCK" | b"TRK" => "TRACKNUMBER",
+        b"TPE2" | b"TP2" => "ALBUMARTIST",
+        b"TCOM" | b"TCM" => "COMPOSER",
+        b"TPE3" | b"TP3" => "CONDUCTOR",
+        b"TIT1" | b"TT1" | b"GRP1" => "WORK",
+        b"MVNM" => "MOVEMENTNAME",
+        b"MVIN" => "MOVEMENTNUMBER",
+        b"TPOS" | b"TPA" => "DISCNUMBER",
+        b"TDRC" | b"TYER" | b"TYE" => "DATE",
+        b"TCON" | b"TCO" => "GENRE",
+        _ => return None,
+    })
 }
 
 fn syncsafe(bytes: &[u8]) -> u32 {
@@ -122,14 +215,19 @@ fn syncsafe(bytes: &[u8]) -> u32 {
     value
 }
 
-fn parse_id3v2(version: u8, flags: u8, body: Vec<u8>) -> TrackTags {
+fn parse_id3v2(
+    version: u8,
+    flags: u8,
+    body: Vec<u8>,
+    artwork: bool,
+) -> (TrackTags, Option<Vec<u8>>) {
     let mut tags = TrackTags::default();
-    if !(2..=4).contains(&version) {
-        return tags;
+    if !(2..=4).contains(&version) || (version == 2 && flags & 0x40 != 0) {
+        return (tags, None);
     }
     // Unsynchronisation hides 0xFF 0x00 pairs in the tag so a decoder never mistakes one for
     // an MPEG frame sync. Undo it before the frame headers are read, or every size is wrong.
-    let body = if flags & 0x80 == 0 {
+    let body = if version == 4 || flags & 0x80 == 0 {
         body
     } else {
         desynchronise(&body)
@@ -140,10 +238,10 @@ fn parse_id3v2(version: u8, flags: u8, body: Vec<u8>) -> TrackTags {
         extended_header_len(version, &body)
     };
     let Some(frames) = body.get(start..) else {
-        return tags;
+        return (tags, None);
     };
-    collect_frames(version, frames, &mut tags);
-    tags
+    let picture = collect_frames(version, flags, frames, &mut tags, artwork);
+    (tags, picture)
 }
 
 fn desynchronise(body: &[u8]) -> Vec<u8> {
@@ -170,30 +268,94 @@ fn extended_header_len(version: u8, body: &[u8]) -> usize {
     }
 }
 
-fn collect_frames(version: u8, body: &[u8], tags: &mut TrackTags) {
+fn collect_frames(
+    version: u8,
+    tag_flags: u8,
+    body: &[u8],
+    tags: &mut TrackTags,
+    artwork: bool,
+) -> Option<Vec<u8>> {
     let id_len = if version == 2 { 3 } else { 4 };
     let header_len = if version == 2 { 6 } else { 10 };
     let mut offset = 0;
+    let mut picture = None;
     while offset + header_len <= body.len() {
         let id = &body[offset..offset + id_len];
-        // Tags are padded with zeros to leave room for later edits, so a zero id is the end.
         if id[0] == 0 {
-            return;
+            break;
         }
         let size = frame_size(version, &body[offset + id_len..offset + id_len * 2]);
         let start = offset + header_len;
         let Some(end) = start.checked_add(size).filter(|end| *end <= body.len()) else {
-            return;
+            break;
         };
-        if let Some(field) = field_of(id) {
-            // The second of the two flag bytes is the one that describes the frame's data.
-            let flags = if version == 2 { 0 } else { body[start - 1] };
-            if let Some(frame) = frame_body(version, flags, &body[start..end]) {
-                assign(field, frame, tags);
+        offset = end;
+        let is_picture = matches!(id, b"APIC" | b"PIC");
+        if is_picture && !artwork {
+            continue;
+        }
+        let flags = if version == 2 { 0 } else { body[start - 1] };
+        let Some(raw) = frame_body(version, flags, &body[start..end]) else {
+            continue;
+        };
+        let decoded;
+        let frame = if version == 4 && (flags & 2 != 0 || tag_flags & 0x80 != 0) {
+            decoded = desynchronise(raw);
+            decoded.as_slice()
+        } else {
+            raw
+        };
+        if is_picture {
+            if let Some((kind, bytes)) = id3_picture(version, frame) {
+                if kind == 3 {
+                    return Some(bytes.to_vec());
+                }
+                if picture.is_none() && kind != 1 && kind != 2 {
+                    picture = Some(bytes.to_vec());
+                }
+            }
+        } else if !artwork {
+            if let Some(field) = field_of(id) {
+                if let Some(text) = decode_text(frame) {
+                    tags.set_named(field, &text);
+                }
+            } else if matches!(id, b"TXXX" | b"TXX")
+                && let Some((&encoding, text)) = frame.split_first()
+                && let Some((name, value)) = split_encoded(encoding, text)
+                && let (Some(name), Some(value)) = (
+                    decode_encoded(encoding, name),
+                    decode_encoded(encoding, value),
+                )
+            {
+                tags.set_named(&name, &value);
             }
         }
-        offset = end;
     }
+    picture
+}
+
+fn split_encoded(encoding: u8, text: &[u8]) -> Option<(&[u8], &[u8])> {
+    let width = if matches!(encoding, 1 | 2) { 2 } else { 1 };
+    let end = text
+        .chunks_exact(width)
+        .position(|unit| unit.iter().all(|byte| *byte == 0))?
+        * width;
+    Some((&text[..end], &text[end + width..]))
+}
+
+fn id3_picture(version: u8, frame: &[u8]) -> Option<(u8, &[u8])> {
+    let (&encoding, rest) = frame.split_first()?;
+    let (mime, rest) = if version == 2 {
+        rest.split_at_checked(3)?
+    } else {
+        split_encoded(0, rest)?
+    };
+    if mime == b"-->" {
+        return None;
+    }
+    let (&kind, description) = rest.split_first()?;
+    let (_, bytes) = split_encoded(encoding, description)?;
+    (!bytes.is_empty()).then_some((kind, bytes))
 }
 
 fn frame_size(version: u8, bytes: &[u8]) -> usize {
@@ -207,34 +369,21 @@ fn frame_size(version: u8, bytes: &[u8]) -> usize {
 /// 2.4 lets a frame be compressed, encrypted, or prefixed with its decoded length. The first
 /// two are not worth carrying a decompressor for; the third is four bytes to step over.
 fn frame_body(version: u8, flags: u8, body: &[u8]) -> Option<&[u8]> {
-    if version < 4 {
-        return Some(body);
-    }
-    if flags & 0x0C != 0 {
-        return None;
-    }
-    if flags & 0x01 == 0 {
-        Some(body)
-    } else {
-        body.get(4..)
-    }
-}
-
-fn assign(field: Field, frame: &[u8], tags: &mut TrackTags) {
-    let Some(text) = decode_text(frame) else {
-        return;
-    };
-    match field {
-        Field::Title => tags.title = Some(text),
-        Field::Artist => tags.artist = Some(text),
-        Field::Album => tags.album = Some(text),
-        // A track frame reads "5" or "5/12", and only the first half is a number.
-        Field::Track => tags.track = text.split('/').next().and_then(|n| n.parse().ok()),
+    match version {
+        3 if flags & 0xC0 != 0 => None,
+        3 => body.get(usize::from(flags & 0x20 != 0)..),
+        4 if flags & 0x0C != 0 => None,
+        4 => body.get((usize::from(flags & 0x40 != 0) + 4 * usize::from(flags & 1 != 0))..),
+        _ => Some(body),
     }
 }
 
 fn decode_text(frame: &[u8]) -> Option<String> {
-    let (encoding, bytes) = frame.split_first()?;
+    let (&encoding, bytes) = frame.split_first()?;
+    decode_encoded(encoding, bytes)
+}
+
+fn decode_encoded(encoding: u8, bytes: &[u8]) -> Option<String> {
     let text = match encoding {
         0 => bytes.iter().map(|byte| char::from(*byte)).collect(),
         1 => utf16_with_bom(bytes),
@@ -295,6 +444,30 @@ mod tests {
 
     fn read(bytes: Vec<u8>) -> TrackTags {
         read_id3v2(&mut Cursor::new(bytes), 0).expect("reads")
+    }
+
+    #[test]
+    fn classical_id3_fields_and_front_cover_are_read_independently() {
+        let mut frames = frame(b"TCOM", "J. S. Bach");
+        frames.extend(frame(b"GRP1", "Partita No. 2"));
+        frames.extend(frame(b"MVIN", "5/5"));
+        frames.extend(frame(b"TXXX", "ORCHESTRA\0Chamber Ensemble"));
+        frames.extend(frame(b"TPOS", "2/3"));
+        frames.extend(frame(b"APIC", "image/png\0\x04\0back"));
+        frames.extend(frame(b"APIC", "image/png\0\x03\0front"));
+        let contents = tag(3, 0, frames);
+        let tags = read(contents.clone());
+        assert_eq!(tags.composer.as_deref(), Some("J. S. Bach"));
+        assert_eq!(tags.work.as_deref(), Some("Partita No. 2"));
+        assert_eq!(tags.movement_number.as_deref(), Some("5/5"));
+        assert_eq!(tags.orchestra.as_deref(), Some("Chamber Ensemble"));
+        assert_eq!(tags.disc.as_deref(), Some("2/3"));
+        assert_eq!(
+            super::read_id3_artwork(&mut Cursor::new(contents), 0)
+                .unwrap()
+                .as_deref(),
+            Some(b"front".as_slice())
+        );
     }
 
     #[test]

@@ -1,5 +1,5 @@
 mod browser;
-mod engine;
+
 mod view;
 
 use std::io;
@@ -13,11 +13,11 @@ use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 
+use crate::engine::Engine;
 use crate::output::stream::release_claimed_device;
 use crate::output::usb::device::release_claimed_dac;
 use crate::player::{PlayOptions, Target};
 use crate::tui::browser::Browser;
-use crate::tui::engine::Engine;
 
 /// How long a redraw waits for a key before refreshing the counters anyway.
 const TICK: Duration = Duration::from_millis(100);

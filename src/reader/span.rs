@@ -250,12 +250,7 @@ mod tests {
         }
 
         fn tags(&self) -> &TrackTags {
-            const EMPTY: &TrackTags = &TrackTags {
-                title: None,
-                artist: None,
-                album: None,
-                track: None,
-            };
+            const EMPTY: &TrackTags = &TrackTags::EMPTY;
             EMPTY
         }
 
@@ -367,12 +362,7 @@ mod tests {
         }
 
         fn tags(&self) -> &TrackTags {
-            const EMPTY: &TrackTags = &TrackTags {
-                title: None,
-                artist: None,
-                album: None,
-                track: None,
-            };
+            const EMPTY: &TrackTags = &TrackTags::EMPTY;
             EMPTY
         }
 

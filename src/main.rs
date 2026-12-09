@@ -1,10 +1,14 @@
 mod audio;
+mod bridge;
 mod dop;
 mod dsd;
+mod engine;
 mod native;
 mod output;
 mod player;
 mod reader;
+#[cfg(test)]
+mod test_dir;
 mod tui;
 
 use crate::audio::AudioFormat;
@@ -31,6 +35,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Serve the desktop player over the versioned stdio protocol
+    GuiBridge,
     /// Play DSF, DSDIFF, FLAC, or SACD image files in order
     Play {
         #[arg(required = true)]
@@ -79,15 +85,20 @@ enum Command {
 }
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
+    let command = Cli::parse().command;
+    let logger = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
         )
-        .with_target(false)
-        .init();
+        .with_target(false);
+    if matches!(command, Command::GuiBridge) {
+        logger.with_writer(std::io::stderr).init();
+    } else {
+        logger.init();
+    }
 
-    match Cli::parse().command {
+    match command {
         Command::Play {
             files,
             device,
@@ -120,6 +131,7 @@ fn main() -> Result<()> {
                 options,
             )
         }
+        Command::GuiBridge => bridge::run(),
         Command::Devices { formats } => show_devices(formats),
         Command::Info { files } => show_info(&files),
     }

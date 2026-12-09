@@ -1,0 +1,7 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+build="$PWD/target/gui-build"
+swiftc -swift-version 5 -parse-as-library -module-cache-path "$build/swift-cache" \
+  macos/{Backend,Playlists,Player,Artwork}.swift tests/PlaylistChecks.swift -o "$build/check-playlists"
+"$build/check-playlists" "$build/DSD Player.app/Contents/Helpers/dsd-rust"
