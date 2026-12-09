@@ -183,7 +183,8 @@ struct PlayerWindow: View {
                 ForEach(Array(player.albums.enumerated()), id: \.element.id) { index, album in
                     Section {
                         ForEach(album.tracks) { row in
-                            TrackRow(track: row, playing: player.showingQueue && player.playingRecording?.id == row.id)
+                            TrackRow(track: row, playing: player.showingQueue && player.playingRecording?.id == row.id,
+                                     backend: player.backend)
                                 .tag(row.id)
                                 .onTapGesture(count: 2) { player.play(row.id) }
                                 .contextMenu {
@@ -208,6 +209,8 @@ struct PlayerWindow: View {
                                     }
                                 }
                                 Divider()
+                                Button("Sort by Disc and Track") { player.sortAlbum(album.id) }
+                                    .disabled(album.tracks.count < 2)
                                 Button("Move album up") { player.moveAlbum(album.id, by: -1) }.disabled(index == 0)
                                 Button("Move album down") { player.moveAlbum(album.id, by: 1) }
                                     .disabled(index + 1 == player.albums.count)
@@ -284,16 +287,27 @@ struct PlayerWindow: View {
 }
 
 
+private final class TrackRowMedia: ObservableObject {
+    @Published var info: MediaInfo?
+}
+
 private struct TrackRow: View {
     let track: Recording
     let playing: Bool
+    let backend: Backend
+    @StateObject private var loaded = TrackRowMedia()
+
+    private var details: String {
+        let media = track.media ?? loaded.info
+        return ["Disc \(track.discIndex)", track.trackIndex.map { "Track \($0)" },
+                media?.fileType ?? track.fallbackFileType, media?.bitrateLabel]
+            .compactMap { $0 }.joined(separator: " · ")
+    }
 
     var body: some View {
         HStack(alignment: .top, spacing: 6) {
             if playing {
                 Image(systemName: "speaker.wave.2").accessibilityLabel("Now playing")
-            } else if let number = track.trackLabel {
-                Text(number).monospacedDigit().foregroundStyle(.secondary)
             }
             VStack(alignment: .leading, spacing: 3) {
                 Text(track.title)
@@ -301,8 +315,15 @@ private struct TrackRow: View {
                 if !credit.isEmpty {
                     Text(credit.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
                 }
+                Text(details).font(.caption).foregroundStyle(.secondary)
+                    .monospacedDigit().help("Source audio bitrate before compression or transport")
             }
         }.padding(.vertical, 3)
+            .task(id: track.id) {
+                guard track.media == nil, !Task.isCancelled else { return }
+                let info = await MediaInfo.read(track, through: backend)
+                if !Task.isCancelled { loaded.info = info }
+            }
     }
 }
 
@@ -324,7 +345,7 @@ private struct QueueView: View {
                 Text("Add tracks or albums from a playlist.").foregroundStyle(.secondary)
             }
             List(player.queued, selection: $selection.track) { track in
-                TrackRow(track: track, playing: player.playingRecording?.id == track.id)
+                TrackRow(track: track, playing: player.playingRecording?.id == track.id, backend: player.backend)
                     .tag(track.id)
                     .onTapGesture(count: 2) { player.playQueued(track.id) }
             }

@@ -8,6 +8,7 @@ struct Recording: Identifiable, Codable {
     let artist: String
     let album: String
     var metadata: ClassicalMetadata?
+    var media: MediaInfo?
     var sourceURL: URL { URL(fileURLWithPath: path) }
 
     func copyForQueue() -> Self {
@@ -16,12 +17,16 @@ struct Recording: Identifiable, Codable {
         return copy
     }
 
-    var trackLabel: String? {
-        let track = metadata?.track.nonempty ?? trackNumber.nonempty
-        guard let track else { return nil }
-        if let disc = metadata?.disc.split(separator: "/").first { return "\(disc).\(track)" }
-        return track
+    private func number(_ tag: String?) -> Int? {
+        guard let first = tag?.split(separator: "/").first,
+              let value = Int(first.trimmingCharacters(in: .whitespaces)), value > 0 else { return nil }
+        return value
     }
+
+    var discIndex: Int { number(metadata?.disc) ?? folderDisc ?? 1 }
+    var trackIndex: Int? { number(metadata?.track) ?? number(trackNumber) }
+
+    var fallbackFileType: String? { sourceURL.pathExtension.uppercased().nonempty }
 
     fileprivate var albumKey: AlbumKey {
         let ext = sourceURL.pathExtension.lowercased()
@@ -43,11 +48,8 @@ struct Recording: Identifiable, Codable {
         return Int(String(name.reversed().prefix { $0.isASCII && $0.isNumber }.reversed()))
     }
 
-    fileprivate var albumOrder: (Int, Int, Int) {
-        func number(_ tag: String?) -> Int? { tag?.split(separator: "/").first.flatMap { Int($0) } }
-        return (number(metadata?.disc) ?? folderDisc ?? 1,
-                number(metadata?.track) ?? Int(trackNumber) ?? Int.max,
-                number(metadata?.movementNumber) ?? Int.max)
+    fileprivate var albumOrder: (Int, Int) {
+        (discIndex, trackIndex ?? Int.max)
     }
 
     fileprivate var albumTitle: String {
@@ -56,6 +58,29 @@ struct Recording: Identifiable, Codable {
             return sourceURL.deletingPathExtension().lastPathComponent
         }
         return sourceURL.deletingLastPathComponent().lastPathComponent
+    }
+}
+
+struct MediaInfo: Codable {
+    let fileType: String
+    let bitsPerSecond: UInt64
+
+    init?(fileType: String, bitrate: String) {
+        guard !fileType.isEmpty, let bitsPerSecond = UInt64(bitrate), bitsPerSecond > 0 else { return nil }
+        self.fileType = fileType
+        self.bitsPerSecond = bitsPerSecond
+    }
+
+    var bitrateLabel: String {
+        let scale = bitsPerSecond >= 1_000_000 ? 1_000_000.0 : 1_000.0
+        let rate = (Double(bitsPerSecond) / scale).formatted(.number.precision(.fractionLength(0...2)))
+        return rate + (bitsPerSecond >= 1_000_000 ? " Mb/s" : " kb/s")
+    }
+
+    static func read(_ track: Recording, through backend: Backend) async -> Self? {
+        guard let reply = try? await backend.request(["MEDIA_INFO", track.path, track.trackNumber]),
+              reply.count == 3, reply[0] == "MEDIA_INFO" else { return nil }
+        return Self(fileType: reply[1], bitrate: reply[2])
     }
 }
 
@@ -116,24 +141,33 @@ struct AlbumGroup: Identifiable {
     var title: String { tracks[0].albumTitle }
     var ids: Set<UUID> { Set(tracks.map(\.id)) }
 
-    static func orderImport(_ tracks: [Recording]) -> [Recording] {
+    var sortedTracks: [Recording] {
+        tracks.enumerated().sorted {
+            let left = $0.element.albumOrder
+            let right = $1.element.albumOrder
+            return left == right ? $0.offset < $1.offset : left < right
+        }.map(\.element)
+    }
+
+    static func importing(_ additions: [Recording], into existing: [Recording]) -> [Recording] {
+        var albums = group(existing)
         var positions: [AlbumKey: Int] = [:]
-        var albums: [[Recording]] = []
-        for track in tracks {
+        for (index, album) in albums.enumerated() {
+            positions[album.tracks[0].albumKey] = index
+        }
+        var edited: Set<Int> = []
+        for track in additions {
             if let i = positions[track.albumKey] {
-                albums[i].append(track)
+                albums[i].tracks.append(track)
+                edited.insert(i)
             } else {
-                positions[track.albumKey] = albums.count
-                albums.append([track])
+                let i = albums.count
+                positions[track.albumKey] = i
+                albums.append(Self(tracks: [track]))
+                edited.insert(i)
             }
         }
-        return albums.flatMap { album in
-            album.enumerated().sorted {
-                let left = $0.element.albumOrder
-                let right = $1.element.albumOrder
-                return left == right ? $0.offset < $1.offset : left < right
-            }.map(\.element)
-        }
+        return albums.enumerated().flatMap { edited.contains($0.offset) ? $0.element.sortedTracks : $0.element.tracks }
     }
 
     static func group(_ tracks: [Recording]) -> [Self] {

@@ -62,6 +62,10 @@ struct PlaylistChecks {
         model.selection = original[1]
         model.moveSelection(-1)
         try await finish(model)
+        precondition(model.recordings.map(\.trackNumber) == ["2", "1", ""])
+        model.sortAlbum(model.albums[0].id)
+        try await finish(model)
+        precondition(model.recordings.map(\.id) == original)
         model.removeSelection()
         try await finish(model)
         precondition(model.recordings.map(\.id) == [original[0], original[2]])
@@ -181,14 +185,16 @@ struct PlaylistChecks {
         precondition(cover?.width == 12 && cover?.height == 8)
 
         func track(_ disc: Int, _ number: Int) -> Recording {
-            let fields = ["Ensemble", "Bach", "", "", "", "Suite", "", "", String(disc), String(number), "", ""]
+            let fields = ["Ensemble", "Bach", "", "", "", "Suite", "", "", "\(disc)/2", "\(number)/12", "", ""]
             return Recording(path: folder.appendingPathComponent("Disc \(disc)/\(number).dsf").path,
                              trackNumber: "", title: "\(disc)/\(number)", artist: "Ensemble", album: "Suites",
                              metadata: ClassicalMetadata(fields[...]))
         }
-        let ordered = AlbumGroup.orderImport([track(2, 1), track(1, 11), track(1, 2)])
+        let ordered = AlbumGroup.importing([track(2, 1), track(1, 11), track(1, 2)], into: [])
         precondition(AlbumGroup.group(ordered).count == 1)
         precondition(ordered.map(\.title) == ["1/2", "1/11", "2/1"])
+        precondition(ordered.map(\.discIndex) == [1, 1, 2])
+        precondition(ordered.compactMap(\.trackIndex) == [2, 11, 1])
 
         let prelude = Recording(path: "/test-library/test2.dsf", trackNumber: "",
                                 title: "Prelude", artist: "Bin Hu", album: "Ciaccona")
@@ -198,8 +204,10 @@ struct PlaylistChecks {
                                      title: "Prelude", artist: "Different Performer", album: "Ciaccona")
         let sections = AlbumGroup.group([prelude, adagio, otherEdition])
         precondition(sections.map { $0.tracks.map(\.id) } == [[prelude.id], [adagio.id], [otherEdition.id]])
-        precondition(AlbumGroup.orderImport([prelude, otherEdition, adagio]).map(\.id)
+        precondition(AlbumGroup.importing([prelude, otherEdition, adagio], into: []).map(\.id)
                      == [prelude.id, otherEdition.id, adagio.id])
+        let imported = AlbumGroup.importing([track(1, 1)], into: [track(2, 1), track(1, 2), adagio, otherEdition])
+        precondition(imported.map(\.title) == ["1/1", "1/2", "2/1", adagio.title, otherEdition.title])
 
         let firstArtist = Recording(path: "/library/Compilation/01.dsf", trackNumber: "",
                                     title: "First", artist: "Artist A", album: "Compilation")

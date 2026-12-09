@@ -192,17 +192,18 @@ final class Player: ObservableObject {
 
     private func append(_ paths: [String]) async throws {
         let fields = try await backend.request(["IMPORT_DETAIL"] + paths)
-        let additions = try AlbumGroup.orderImport(decodeRecordings(fields))
-        try await replaceTracks(recordings + additions)
+        let additions = try decodeRecordings(fields)
+        try await replaceTracks(AlbumGroup.importing(additions, into: recordings))
     }
 
     private func decodeRecordings(_ fields: [String]) throws -> [Recording] {
-        let width = 17
-        guard fields.first == "DETAIL", (fields.count - 1).isMultiple(of: width) else { throw invalidReply }
+        let width = 19
+        guard fields.first == "MEDIA_DETAIL", (fields.count - 1).isMultiple(of: width) else { throw invalidReply }
         return stride(from: 1, to: fields.count, by: width).map {
             Recording(path: fields[$0], trackNumber: fields[$0 + 1], title: fields[$0 + 2],
                       artist: fields[$0 + 3], album: fields[$0 + 4],
-                      metadata: ClassicalMetadata(fields[($0 + 5)..<($0 + width)]))
+                      metadata: ClassicalMetadata(fields[($0 + 5)..<($0 + 17)]),
+                      media: MediaInfo(fileType: fields[$0 + 17], bitrate: fields[$0 + 18]))
         }
     }
 
@@ -307,6 +308,15 @@ final class Player: ObservableObject {
     func removeAlbum(_ album: AlbumGroup) {
         let ids = album.ids
         perform { try await self.replaceTracks(self.recordings.filter { !ids.contains($0.id) }) }
+    }
+
+    func sortAlbum(_ id: UUID) {
+        perform {
+            var groups = self.albums
+            guard let index = groups.firstIndex(where: { $0.id == id }) else { return }
+            groups[index].tracks = groups[index].sortedTracks
+            try await self.replaceTracks(groups.flatMap(\.tracks))
+        }
     }
 
     func moveAlbum(_ id: UUID, by direction: Int) {

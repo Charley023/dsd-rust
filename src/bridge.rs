@@ -96,10 +96,13 @@ fn import(paths: &[&str]) -> Result<Vec<TrackRef>> {
 fn append_details(
     reply: &mut Vec<String>,
     track: &TrackRef,
-    tags: crate::reader::tags::TrackTags,
+    source: Option<&reader::Source>,
     importing: bool,
     detailed: bool,
 ) -> Result<()> {
+    let tags = source
+        .map(|source| source.tags().clone())
+        .unwrap_or(crate::reader::tags::TrackTags::EMPTY);
     if importing {
         reply.extend([
             track
@@ -133,8 +136,20 @@ fn append_details(
             ]
             .map(Option::unwrap_or_default),
         );
+        reply.extend(source.map(media_fields).unwrap_or_default());
     }
     Ok(())
+}
+
+fn media_fields(source: &reader::Source) -> [String; 2] {
+    use crate::audio::AudioFormat;
+    let format = source.format();
+    let bits_per_channel = match format {
+        AudioFormat::Dsd(dsd) => u64::from(dsd.rate.hz()),
+        AudioFormat::Pcm(pcm) => u64::from(pcm.rate) * u64::from(pcm.bits),
+    };
+    let bitrate = bits_per_channel * u64::from(format.channels());
+    [source.container().into(), bitrate.to_string()]
 }
 
 fn parse_track(path: &str, number: &str) -> Result<TrackRef> {
@@ -177,16 +192,15 @@ impl Bridge {
                 let tracks = import(paths)?;
                 let mut reply = vec![
                     match *action {
-                        "IMPORT_DETAIL" => "DETAIL",
+                        "IMPORT_DETAIL" => "MEDIA_DETAIL",
                         "IMPORT" => "ENTRIES",
                         _ => "TRACKS",
                     }
                     .into(),
                 ];
                 for track in &tracks {
-                    let tags =
-                        reader::tags_of(track).unwrap_or(crate::reader::tags::TrackTags::EMPTY);
-                    append_details(&mut reply, track, tags, importing, detailed)?;
+                    let source = reader::open(track).ok();
+                    append_details(&mut reply, track, source.as_ref(), importing, detailed)?;
                 }
                 if !importing {
                     self.engine = None;
@@ -195,13 +209,20 @@ impl Bridge {
                 Ok(reply)
             }
             ["DETAILS", entries @ ..] if entries.len() % 2 == 0 => {
-                let mut reply = vec!["DETAIL".into()];
+                let mut reply = vec!["MEDIA_DETAIL".into()];
                 for entry in entries.chunks_exact(2) {
                     let track = parse_track(entry[0], entry[1])?;
-                    let tags =
-                        reader::tags_of(&track).with_context(|| format!("reading {track}"))?;
-                    append_details(&mut reply, &track, tags, true, true)?;
+                    let source =
+                        reader::open(&track).with_context(|| format!("reading {track}"))?;
+                    append_details(&mut reply, &track, Some(&source), true, true)?;
                 }
+                Ok(reply)
+            }
+            ["MEDIA_INFO", path, number] => {
+                let track = parse_track(path, number)?;
+                let source = reader::open(&track).with_context(|| format!("reading {track}"))?;
+                let mut reply = vec!["MEDIA_INFO".into()];
+                reply.extend(media_fields(&source));
                 Ok(reply)
             }
             ["SOURCE", path, number] => {
@@ -412,6 +433,7 @@ pub fn run() -> Result<()> {
                     "IMPORT"
                         | "IMPORT_DETAIL"
                         | "DETAILS"
+                        | "MEDIA_INFO"
                         | "SOURCE"
                         | "ARTWORK"
                         | "QUEUE"
@@ -439,6 +461,31 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playlist_media_reports_source_bits_instead_of_carrier_bits() {
+        let folder = crate::test_dir::tempdir().unwrap();
+        let dsf = folder.path().join("stereo.dsf");
+        std::fs::write(&dsf, reader::dsf::tests::dsf_file(8, 64, 1)).unwrap();
+        let flac = folder.path().join("stereo.flac");
+        let mut header = b"fLaC\x80\x00\x00\x22".to_vec();
+        header.extend(reader::flac::tests::streaminfo(96_000, 24, 2, 96_000));
+        std::fs::write(&flac, header).unwrap();
+
+        let mut bridge = Bridge::default();
+        for (file, kind, bitrate) in [(dsf, "DSF", "5644800"), (flac, "FLAC", "4608000")] {
+            let path = file.to_str().unwrap();
+            let reply = bridge.request(&["IMPORT_DETAIL", path]).unwrap();
+            assert_eq!(reply[0], "MEDIA_DETAIL");
+            assert_eq!(reply.len(), 20);
+            assert_eq!(&reply[18..], &[kind, bitrate]);
+            assert_eq!(
+                bridge.request(&["MEDIA_INFO", path, ""]).unwrap(),
+                ["MEDIA_INFO", kind, bitrate]
+            );
+        }
+    }
+
     #[test]
     fn arbitrary_text_round_trips_without_splitting_frames() {
         let text = "楽章\t100%0A\r\n";
