@@ -241,7 +241,7 @@ struct PlaylistChecks {
         precondition(reconnected.hasSuffix("STATUS\nDEVICES\n") && !restarted.transport.active)
         restarted.resumeSaved()
         for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
-        precondition(restarted.transport.active)
+        precondition(restarted.transport.active && restarted.canStop)
         let handbackFailed = folder.appendingPathComponent("handback-failed")
         try Data().write(to: handbackFailed)
         restarted.command(["STOP"])
@@ -255,6 +255,7 @@ struct PlaylistChecks {
         restarted.command(["STOP"])
         for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
         precondition(!restarted.transport.active && restarted.bookmark == nil)
+        precondition(!restarted.canStop)
         let pending = folder.appendingPathComponent("pending")
         try Data().write(to: pending)
         for quit in [false, true] {
@@ -265,7 +266,7 @@ struct PlaylistChecks {
                 if commands.dropFirst(before.count).contains("START_STATUS") { break }
                 try await Task.sleep(nanoseconds: 10_000_000)
             }
-            precondition(restarted.starting)
+            precondition(restarted.starting && restarted.canStop && restarted.transportLabel == "Starting…")
             if quit {
                 try Data().write(to: handbackFailed)
                 let failure = await restarted.shutdown()

@@ -98,13 +98,13 @@ struct PlayerWindow: View {
                 .disabled(active)
                 Button { player.refreshDevices() } label: { Image(systemName: "arrow.clockwise") }
                     .accessibilityLabel("Refresh outputs").help("Refresh outputs").disabled(active)
-            }.padding(16)
+            }.padding(16).disabled(player.busy)
             Divider()
             HStack(spacing: 0) {
                 playlistPane
                 Divider()
                 detailsPane
-            }
+            }.disabled(player.busy)
             if !player.error.isEmpty {
                 Divider()
                 HStack { Image(systemName: "exclamationmark.circle"); Text(player.error).textSelection(.enabled); Spacer() }
@@ -114,45 +114,41 @@ struct PlayerWindow: View {
             VStack(spacing: 10) {
                 playbackScrubber
                 HStack {
-                    Text(player.busy ? "Working…" : player.transport.state.capitalized).foregroundStyle(.secondary)
-                    if let bookmark = player.bookmark, !active {
-                        Button("Resume at " + playbackTime(bookmark.elapsed)) { player.resumeSaved() }
-                            .disabled(!player.canResume)
-                    }
-                    Spacer()
-                    Menu {
-                        ForEach(RepeatMode.allCases, id: \.self) { mode in
-                            Button {
-                                player.setRepeat(mode)
-                            } label: {
-                                if mode == player.repeatMode { Label(mode.label, systemImage: "checkmark") }
-                                else { Text(mode.label) }
-                            }
+                    Group {
+                        Text(player.transportLabel).foregroundStyle(.secondary)
+                        if let bookmark = player.bookmark, !active {
+                            Button("Resume at " + playbackTime(bookmark.elapsed)) { player.resumeSaved() }
+                                .disabled(!player.canResume)
                         }
-                    } label: { Label("Repeat: " + player.repeatMode.label, systemImage: "repeat") }
-                    .fixedSize()
-                    Button { editor.showingQueue = true } label: { Label("Queue", systemImage: "list.bullet") }
-                    control("Back 5 seconds", "gobackward.5", disabled: !active) { player.command(["SEEK", "-5"]) }
-                    control("Forward 5 seconds", "goforward.5", disabled: !active) { player.command(["SEEK", "5"]) }
-                    control("Previous track", "backward.end.fill", disabled: !player.canSkip(-1)) { player.skip(-1) }
-                    control(playLabel, playLabel == "Pause" ? "pause.fill" : "play.fill", disabled: !canPlay) {
-                        if active { player.command(["PAUSE"]) }
-                        else if let index = player.selection { player.play(index) }
-                    }.keyboardShortcut(.space, modifiers: [])
-                    control("Stop", "stop.fill", disabled: !active) { player.command(["STOP"]) }
-                    control("Next track", "forward.end.fill", disabled: !player.canSkip(1)) { player.skip(1) }
+                        Spacer()
+                        Menu {
+                            ForEach(RepeatMode.allCases, id: \.self) { mode in
+                                Button {
+                                    player.setRepeat(mode)
+                                } label: {
+                                    if mode == player.repeatMode { Label(mode.label, systemImage: "checkmark") }
+                                    else { Text(mode.label) }
+                                }
+                            }
+                        } label: { Label("Repeat: " + player.repeatMode.label, systemImage: "repeat") }
+                        .fixedSize()
+                        Button { editor.showingQueue = true } label: { Label("Queue", systemImage: "list.bullet") }
+                        control("Back 5 seconds", "gobackward.5", disabled: !active) { player.command(["SEEK", "-5"]) }
+                        control("Forward 5 seconds", "goforward.5", disabled: !active) { player.command(["SEEK", "5"]) }
+                        control("Previous track", "backward.end.fill", disabled: !player.canSkip(-1)) { player.skip(-1) }
+                        control(playLabel, playLabel == "Pause" ? "pause.fill" : "play.fill", disabled: !canPlay) {
+                            if active { player.command(["PAUSE"]) }
+                            else if let index = player.selection { player.play(index) }
+                        }.keyboardShortcut(.space, modifiers: [])
+                    }.disabled(player.busy)
+                    control("Stop", "stop.fill", disabled: !player.canStop) { player.command(["STOP"]) }
+                        .keyboardShortcut(player.starting ? .cancelAction : nil)
+                    control("Next track", "forward.end.fill", disabled: player.busy || !player.canSkip(1)) { player.skip(1) }
                 }
             }.padding(16)
         }
         .frame(minWidth: 650, minHeight: 380)
-        .disabled(!player.ready || player.busy)
-        .overlay(alignment: .bottomTrailing) {
-            if player.starting && player.ready {
-                Button("Stop playback start") { player.command(["STOP"]) }
-                    .keyboardShortcut(.cancelAction)
-                    .padding()
-            }
-        }
+        .disabled(!player.ready)
         .onDrop(of: [UTType.fileURL.identifier], isTargeted: $editor.dropTarget, perform: player.acceptDrop)
         .overlay {
             if editor.dropTarget { Rectangle().strokeBorder(Color.accentColor, lineWidth: 3).allowsHitTesting(false) }
@@ -491,19 +487,21 @@ private struct QueueView: View {
                     .onTapGesture(count: 2) { player.playQueued(track.id) }
             }
             HStack {
-                Button("Play") {
-                    if let track = selection.track ?? player.queued.first?.id { player.playQueued(track) }
-                }.disabled(player.queued.isEmpty || !player.hasOutput)
-                Button("Up") { if let track = selection.track { player.moveQueued(track, by: -1) } }
-                    .disabled((index ?? 0) == 0)
-                Button("Down") { if let track = selection.track { player.moveQueued(track, by: 1) } }
-                    .disabled(index.map { $0 + 1 >= player.queued.count } ?? true)
-                Button("Remove") { if let track = selection.track { player.removeQueued(track) } }
-                    .disabled(index == nil)
-                Button("Clear queue") { player.clearQueue() }.disabled(player.queued.isEmpty)
+                Group {
+                    Button("Play") {
+                        if let track = selection.track ?? player.queued.first?.id { player.playQueued(track) }
+                    }.disabled(player.queued.isEmpty || !player.hasOutput)
+                    Button("Up") { if let track = selection.track { player.moveQueued(track, by: -1) } }
+                        .disabled((index ?? 0) == 0)
+                    Button("Down") { if let track = selection.track { player.moveQueued(track, by: 1) } }
+                        .disabled(index.map { $0 + 1 >= player.queued.count } ?? true)
+                    Button("Remove") { if let track = selection.track { player.removeQueued(track) } }
+                        .disabled(index == nil)
+                    Button("Clear queue") { player.clearQueue() }.disabled(player.queued.isEmpty)
+                }.disabled(player.busy)
                 Spacer()
                 Button("Done", action: close).keyboardShortcut(.cancelAction)
-            }.disabled(player.busy)
+            }
         }.padding(20).frame(width: 535, height: 370)
     }
 }

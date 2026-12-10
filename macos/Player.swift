@@ -48,6 +48,11 @@ final class Player: ObservableObject {
     private var lastSave = Date.distantPast
     private var revision = 0
     var hasOutput: Bool { devices.contains { $0.id == selectedDevice } }
+    var canStop: Bool { ready && (starting || (transport.active && !busy)) }
+    var transportLabel: String {
+        if starting { return "Starting…" }
+        return busy ? "Working…" : transport.state.capitalized
+    }
     var canResume: Bool { !transport.active && hasOutput && bookmark != nil }
     var albums: [AlbumGroup] { AlbumGroup.group(recordings) }
 
