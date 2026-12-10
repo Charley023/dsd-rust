@@ -614,6 +614,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn flac_seek_into_a_short_final_block_joins_the_next_track_at_the_right_sample() {
+        // Fixed blocks of 64 and 32 stereo frames, with a seek point at frame 64.
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stereo-ramp-seek.flac");
+        let track = TrackRef::file(path);
+        let run = Sequence::new(&[track.clone(), track], 0, Repeat::Off);
+        let mut src = run.source(1).unwrap();
+        assert_eq!(src.seek(75).unwrap(), 75);
+        let mut actual = Vec::new();
+        while src.read(&mut actual).unwrap() > 0 {}
+        let expected: Vec<_> = (75..96)
+            .chain(0..96)
+            .flat_map(|n| [(n * 13 - 400) << 8, (500 - n * 7) << 8])
+            .collect();
+        assert_eq!(actual, expected);
+        assert_eq!(run.locate(95).index, 0);
+        assert_eq!(run.locate(96).index, 1);
+    }
+
+    #[test]
     fn a_seek_inside_a_dsf_block_starts_at_the_requested_carrier_frame() {
         let dir = crate::test_dir::tempdir().unwrap();
         let (track, expected) = fixture(dir.path(), "seek.dsf", 1024, 2_822_400, 8);
@@ -627,6 +647,59 @@ pub(crate) mod tests {
             .flat_map(|w| (0..16).rev().map(move |i| ((w[0] >> i) & 1) as u8))
             .collect();
         assert_eq!(bits, expected[0][48..]);
+    }
+
+    #[test]
+    fn seek_in_a_cue_movement_preserves_both_channels_through_the_next_join() {
+        for (rate, width) in [(2_822_400, 16), (11_289_600, 32)] {
+            let dir = crate::test_dir::tempdir().unwrap();
+            let cue_tick = rate as usize / 75;
+            let bits = cue_tick * 2 + 99;
+            let (_, expected) = fixture(dir.path(), "side.dsf", bits, rate, 17);
+            let cue = dir.path().join("side.cue");
+            fs::write(
+                &cue,
+                concat!(
+                    "FILE \"side.dsf\" WAVE\n",
+                    "  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n",
+                    "  TRACK 02 AUDIO\n    INDEX 01 00:00:01\n",
+                    "  TRACK 03 AUDIO\n    INDEX 01 00:00:02\n",
+                ),
+            )
+            .unwrap();
+            let tracks = reader::tracks_of(&cue).unwrap();
+            assert_eq!(tracks.len(), 3);
+            let run = Sequence::new(&tracks, 0, Repeat::Off);
+            let mut src = run.source(width).unwrap().into_dsd().unwrap();
+            let mut planes = vec![vec![0; src.chunk_bytes()].into_boxed_slice(); 2];
+            while src.read(&mut planes).unwrap() > 0 {}
+            assert_eq!(run.locate(cue_tick as u64).index, 1);
+
+            let offset = width * 3 / 8;
+            assert_eq!(src.seek(offset).unwrap(), offset);
+            let mut tail = [Vec::new(), Vec::new()];
+            loop {
+                let n = src.read(&mut planes).unwrap();
+                if n == 0 {
+                    break;
+                }
+                for (bytes, plane) in tail.iter_mut().zip(&planes) {
+                    bytes.extend_from_slice(&plane[..n]);
+                }
+            }
+            let start = cue_tick + offset as usize * 8;
+            for (bytes, original) in tail.iter().zip(expected) {
+                assert_eq!(bytes.len(), (bits - start).div_ceil(8));
+                let actual: Vec<_> = bytes
+                    .iter()
+                    .flat_map(|b| (0..8).rev().map(move |bit| (b >> bit) & 1))
+                    .take(bits - start)
+                    .collect();
+                assert_eq!(actual, original[start..]);
+            }
+            assert_eq!(run.locate(cue_tick as u64 - 1).index, 1);
+            assert_eq!(run.locate(cue_tick as u64).index, 2);
+        }
     }
 
     #[test]

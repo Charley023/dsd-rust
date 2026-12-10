@@ -755,8 +755,13 @@ impl Playback {
     }
 
     /// Move to a position within the recording.
-    pub fn seek(&self, position: SeekPosition) -> Result<()> {
+    pub fn seek(&self, position: SeekPosition, expected_index: Option<usize>) -> Result<()> {
         let (segment, progress) = self.snapshot();
+        // A callback can cross a track boundary since the worker dispatched the
+        // command. Validate the occurrence against the snapshot used for this seek.
+        if expected_index.is_some_and(|index| index != segment.index) {
+            return Ok(());
+        }
         let elapsed = progress.elapsed;
         let seconds = match position {
             SeekPosition::Relative(delta) => elapsed + delta,
@@ -939,11 +944,14 @@ fn feed_loop(
     carried: &mut Vec<i32>,
 ) -> Result<()> {
     while !stop.load(Ordering::Relaxed) {
+        let mut source = source.lock().unwrap_or_else(PoisonError::into_inner);
+        // Check under the same lock as reposition, so the first read at the new
+        // position cannot be discarded by queue() while the seek is still pending.
         if feed.seeking.load(Ordering::Relaxed) {
+            drop(source);
             thread::sleep(PARK);
             continue;
         }
-        let mut source = source.lock().unwrap_or_else(PoisonError::into_inner);
         carried.clear();
         let count = source.read(carried)?;
         if count == 0 {

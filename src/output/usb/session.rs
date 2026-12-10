@@ -471,11 +471,13 @@ fn feed_loop(
 ) -> Result<()> {
     let frame_bytes = native::frame_bytes(planes.len());
     while !stop.load(Ordering::Relaxed) {
+        let mut source = source.lock().unwrap_or_else(PoisonError::into_inner);
+        // Recheck the seek flag after acquiring the repositioned source.
         if feed.seeking.load(Ordering::Relaxed) {
+            drop(source);
             thread::sleep(PARK);
             continue;
         }
-        let mut source = source.lock().unwrap_or_else(PoisonError::into_inner);
         let count = source.read(planes)?;
         if count == 0 {
             // The end of the file, not the end of the thread: a seek back into the track

@@ -337,11 +337,7 @@ impl Worker {
             Command::Seek {
                 position,
                 expected_index,
-            } => {
-                if expected_index.is_none_or(|index| index == self.index) {
-                    self.seek(position);
-                }
-            }
+            } => self.seek(position, expected_index),
             Command::Volume(decibels) => self.set_volume(decibels),
             Command::Barrier(done) => {
                 self.publish();
@@ -352,11 +348,11 @@ impl Worker {
     }
 
     /// Move within the current track. Nothing playing has no position to move.
-    fn seek(&mut self, position: SeekPosition) {
+    fn seek(&mut self, position: SeekPosition, expected_index: Option<usize>) {
         let Some(session) = &self.session else {
             return;
         };
-        if let Err(error) = session.seek(position) {
+        if let Err(error) = session.seek(position, expected_index) {
             self.stop_playback();
             self.set_error(Some(format!("{error:#}")));
         }
