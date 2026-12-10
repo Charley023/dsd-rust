@@ -77,11 +77,8 @@ impl Feeder {
 
     /// Stop reading and wait, returning what the reader ended with.
     fn join(&mut self) -> Result<()> {
-        self.stop.store(true, Ordering::Relaxed);
         match self.handle.take() {
-            Some(handle) => handle
-                .join()
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("native reader panicked"))),
+            Some(handle) => crate::player::stop_reader(&self.stop, handle),
             None => Ok(()),
         }
     }
@@ -175,12 +172,12 @@ impl Claim {
     }
 
     /// The interfaces to stream on, taking them from `usbaudiod` if they are not held yet.
-    fn hold(self) -> Result<Held> {
+    fn hold(self, stop: &AtomicBool) -> Result<Held> {
         match self {
             Self::Held(held) => Ok(held),
             Self::Free(dac) => {
                 let name = dac.name.clone();
-                dac.acquire()
+                dac.acquire(stop)
                     .with_context(|| format!("{name} cannot be claimed for native DSD"))
             }
         }
@@ -201,37 +198,28 @@ impl NativeSession {
         stop: &Arc<AtomicBool>,
         seconds: f64,
     ) -> Result<Self> {
-        let opened = sequence.source(32)?;
-        let Some(mut source) = opened.into_dsd() else {
-            bail!("source holds PCM, which has no native DSD path");
-        };
+        let plan = sequence.clone();
+        let (source, initial_frame) = crate::player::prepare_reader(stop, move || {
+            let opened = plan.source(32)?;
+            let Some(mut source) = opened.into_dsd() else {
+                bail!("source holds PCM, which has no native DSD path");
+            };
+            let dsd_rate = source.format().rate.hz();
+
+            let initial_frame = if seconds > 0.0 {
+                let slot = native::BYTES_PER_SUBSLOT as u64;
+                let last_byte = source.total_bytes_per_channel().saturating_sub(1);
+                let requested = seek_to(0.0, seconds, f64::from(dsd_rate) / 8.0, last_byte);
+                source.seek(requested / slot * slot)? / slot
+            } else {
+                0
+            };
+
+            Ok((source, initial_frame))
+        })?;
         let format = source.format();
         let channels = format.channels as usize;
         let dsd_rate = format.rate.hz();
-
-        let initial_frame = if seconds > 0.0 {
-            let slot = native::BYTES_PER_SUBSLOT as u64;
-            let last_byte = source.total_bytes_per_channel().saturating_sub(1);
-            let requested = seek_to(0.0, seconds, f64::from(dsd_rate) / 8.0, last_byte);
-            source.seek(requested / slot * slot)? / slot
-        } else {
-            0
-        };
-
-        let claim = match target.dac.take() {
-            Some(held) => Claim::Held(held),
-            None => Claim::Free(find_dac(target.query.as_deref(), &target.name)?),
-        };
-        // A file the DAC cannot carry puts the claim straight back, so the next track still
-        // finds it held rather than paying for a fresh race.
-        if let Err(error) = claim.native().accepts(format) {
-            let name = claim.name().to_owned();
-            if let Claim::Held(held) = claim {
-                target.dac = Some(held);
-            }
-            return Err(error.context(name));
-        }
-        let name = claim.name().to_owned();
 
         let frame_bytes = native::frame_bytes(channels);
         let capacity =
@@ -240,7 +228,7 @@ impl NativeSession {
         let (producer, consumer) = RingBuffer::<u8>::new(capacity);
 
         let info = NativeInfo {
-            name: name.clone(),
+            name: target.name.clone(),
             format,
             frame_rate: format.rate.native_frame_rate(),
             bytes_per_channel: source.total_bytes_per_channel(),
@@ -258,19 +246,11 @@ impl NativeSession {
 
         // Prefill before taking the device, so the first transfers carry music.
         let prefill = (capacity / frame_bytes / 2) as u64;
-        while feed.frames_written.load(Ordering::Relaxed) < initial_frame.saturating_add(prefill)
-            && !feed.finished.load(Ordering::Relaxed)
-            && !feeder.handle.as_ref().is_some_and(JoinHandle::is_finished)
-            && !stop.load(Ordering::Relaxed)
-        {
-            thread::sleep(Duration::from_millis(5));
-        }
-        // Claiming the DAC re-enumerates it and then races usbaudiod for its interfaces,
-        // which is not worth starting for a track that has already been cancelled. A claim
-        // already in hand is dropped here, which is what a cancelled playlist wants anyway.
-        if stop.load(Ordering::Relaxed) {
-            bail!("{name}: interrupted before the DAC was claimed");
-        }
+        crate::player::wait_prefill(stop, || {
+            feed.frames_written.load(Ordering::Relaxed) >= initial_frame.saturating_add(prefill)
+                || feed.finished.load(Ordering::Relaxed)
+                || feeder.handle.as_ref().is_some_and(JoinHandle::is_finished)
+        })?;
 
         let mut feeder = feeder;
         if feeder.handle.as_ref().is_some_and(JoinHandle::is_finished)
@@ -279,10 +259,32 @@ impl NativeSession {
             feeder.join()?;
             bail!("reader stopped before native acquisition");
         }
-        let held = claim.hold()?;
+        let claim = match target.dac.take() {
+            Some(held) => Claim::Held(held),
+            None => Claim::Free(find_dac(target.query.as_deref(), &target.name)?),
+        };
+        // A file the DAC cannot carry puts the claim straight back, so the next track still
+        // finds it held rather than paying for a fresh race.
+        if let Err(error) = claim.native().accepts(format) {
+            let name = claim.name().to_owned();
+            if let Claim::Held(held) = claim {
+                target.dac = Some(held);
+            }
+            return Err(error.context(name));
+        }
+        let name = claim.name().to_owned();
+
+        target.dac = Some(claim.hold(stop)?);
+        crate::player::check_cancelled(stop)?;
         state.frames_played.store(initial_frame, Ordering::Relaxed);
-        let stream = NativeStream::start(held, consumer, channels, dsd_rate, Arc::clone(&state))
-            .with_context(|| format!("{name} cannot play {} natively", format.rate))?;
+        let stream = NativeStream::start(
+            &mut target.dac,
+            consumer,
+            channels,
+            dsd_rate,
+            Arc::clone(&state),
+        )
+        .with_context(|| format!("{name} cannot play {} natively", format.rate))?;
 
         Ok(Self {
             sequence: sequence.clone(),

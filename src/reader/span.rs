@@ -157,22 +157,30 @@ pub struct SpanPcm {
     window: Window,
     tags: TrackTags,
     channels: usize,
-    /// The block the wrapped source decoded, before the part outside the track is dropped.
     block: Vec<i32>,
+    cursor: usize,
+    needs_seek: bool,
+    cue: Option<(super::cue::Sheet, std::path::PathBuf)>,
 }
 
 impl SpanPcm {
-    pub fn new(inner: Box<dyn PcmSource>, start: u64, end: u64, tags: TrackTags) -> Result<Self> {
+    pub fn new(inner: Box<dyn PcmSource>, start: u64, end: u64, tags: TrackTags) -> Self {
         let channels = inner.format().channels as usize;
-        let mut span = Self {
+        Self {
             inner,
             window: Window::new(start, end),
             tags,
             channels,
             block: Vec::new(),
-        };
-        span.seek(0)?;
-        Ok(span)
+            cursor: 0,
+            needs_seek: start != 0,
+            cue: None,
+        }
+    }
+
+    pub fn with_sheet(mut self, sheet: super::cue::Sheet, file: std::path::PathBuf) -> Self {
+        self.cue = Some((sheet, file));
+        self
     }
 }
 
@@ -197,21 +205,54 @@ impl PcmSource for SpanPcm {
         self.inner.chunk_frames()
     }
 
+    fn continue_cue(&mut self, next: &super::TrackRef) -> bool {
+        let Some((sheet, file)) = &self.cue else {
+            return false;
+        };
+        let Some(track) = next.number.and_then(|n| sheet.track(n)) else {
+            return false;
+        };
+        let rate = self.inner.format().rate;
+        let start = track.start.pcm_frames(rate);
+        let total = self.inner.total_frames();
+        let end = track.end.map_or(total, |t| t.pcm_frames(rate)).min(total);
+        if sheet.path != next.path
+            || track.file != *file
+            || self.window.remaining() != 0
+            || start != self.window.start + self.window.length
+            || start >= end
+        {
+            return false;
+        }
+        self.window = Window::new(start, end);
+        self.tags = track.tags.clone();
+        self.tags.fill_missing(self.inner.tags().clone());
+        true
+    }
+
     fn read(&mut self, out: &mut Vec<i32>) -> Result<usize> {
         if self.window.remaining() == 0 {
             return Ok(0);
         }
+        if self.needs_seek {
+            self.seek(0)?;
+        }
         loop {
-            self.block.clear();
-            let count = self.inner.read(&mut self.block)?;
-            if count == 0 {
-                return Ok(0);
+            if self.cursor == self.block.len() {
+                self.block.clear();
+                self.cursor = 0;
+                if self.inner.read(&mut self.block)? == 0 {
+                    return Ok(0);
+                }
             }
+            let count = (self.block.len() - self.cursor) / self.channels;
             let Take::Keep { skip, kept } = self.window.take(count) else {
+                self.cursor = self.block.len();
                 continue;
             };
-            let start = skip * self.channels;
-            out.extend_from_slice(&self.block[start..start + kept * self.channels]);
+            let start = self.cursor + skip * self.channels;
+            self.cursor = start + kept * self.channels;
+            out.extend_from_slice(&self.block[start..self.cursor]);
             return Ok(kept);
         }
     }
@@ -220,6 +261,8 @@ impl PcmSource for SpanPcm {
         let offset = frame.min(self.window.length);
         let landed = self.inner.seek(self.window.start + offset)?;
         self.block.clear();
+        self.cursor = 0;
+        self.needs_seek = false;
         Ok(self.window.landed(offset, landed))
     }
 }
@@ -402,7 +445,7 @@ mod tests {
             position: 0,
             block: 7,
         });
-        let mut span = SpanPcm::new(inner, 10, 25, TrackTags::default()).expect("opens");
+        let mut span = SpanPcm::new(inner, 10, 25, TrackTags::default());
 
         let mut out = Vec::new();
         while span.read(&mut out).expect("reads") > 0 {}

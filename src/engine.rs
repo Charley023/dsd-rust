@@ -1,4 +1,4 @@
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -27,7 +27,7 @@ enum Command {
     Repeat(Repeat),
     Toggle,
     PauseToggle,
-    Stop,
+    Stop(Arc<AtomicBool>),
     Skip(i32),
     Seek {
         position: SeekPosition,
@@ -103,7 +103,8 @@ pub struct Status {
 pub struct Engine {
     commands: Sender<Command>,
     status: Arc<Mutex<Status>>,
-    worker: Option<thread::JoinHandle<()>>,
+    cancel: Mutex<Arc<AtomicBool>>,
+    worker: Option<thread::JoinHandle<anyhow::Result<()>>>,
 }
 
 impl Engine {
@@ -113,6 +114,8 @@ impl Engine {
         let published = Arc::clone(&status);
         // The worker is built on its own thread because a live session owns either the Core
         // Audio callback context or the USB device, neither of which travels between threads.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&cancel);
         let worker = thread::spawn(move || {
             Worker {
                 target,
@@ -120,16 +123,18 @@ impl Engine {
                 status: published,
                 commands: receiver,
                 session: None,
-                stop: Arc::new(AtomicBool::new(false)),
+                stop,
                 playlist: Vec::new(),
                 index: 0,
                 repeat: Repeat::Off,
+                handback_error: None,
             }
-            .run();
+            .run()
         });
         Self {
             commands,
             status,
+            cancel: Mutex::new(cancel),
             worker: Some(worker),
         }
     }
@@ -143,12 +148,16 @@ impl Engine {
 
     /// Wait until all earlier transport commands have published their result.
     pub fn synchronized_status(&self) -> anyhow::Result<Status> {
+        self.barrier()?.recv()?;
+        Ok(self.status())
+    }
+
+    pub fn barrier(&self) -> anyhow::Result<Receiver<()>> {
         let (tx, rx) = channel();
         self.commands
             .send(Command::Barrier(tx))
             .map_err(|_| anyhow::anyhow!("playback worker exited"))?;
-        rx.recv()?;
-        Ok(self.status())
+        Ok(rx)
     }
 
     pub fn load(&self, tracks: Vec<TrackRef>, index: usize) {
@@ -189,7 +198,10 @@ impl Engine {
     }
 
     pub fn stop(&self) {
-        self.send(Command::Stop);
+        let mut token = self.cancel.lock().unwrap_or_else(|e| e.into_inner());
+        token.store(true, Ordering::Release);
+        *token = Arc::new(AtomicBool::new(false));
+        self.send(Command::Stop(Arc::clone(&token)));
     }
 
     pub fn skip(&self, delta: i32) {
@@ -220,13 +232,26 @@ impl Engine {
     fn send(&self, command: Command) {
         let _ = self.commands.send(command);
     }
+
+    pub fn shutdown(&mut self) -> anyhow::Result<()> {
+        let Some(worker) = self.worker.take() else {
+            return Ok(());
+        };
+        self.cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .store(true, Ordering::Release);
+        self.send(Command::Quit);
+        worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("playback worker panicked"))?
+    }
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.send(Command::Quit);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+        if let Err(error) = self.shutdown() {
+            tracing::warn!("{error:#}");
         }
     }
 }
@@ -241,10 +266,11 @@ struct Worker {
     playlist: Vec<TrackRef>,
     index: usize,
     repeat: Repeat,
+    handback_error: Option<String>,
 }
 
 impl Worker {
-    fn run(mut self) {
+    fn run(mut self) -> anyhow::Result<()> {
         loop {
             let timeout = if self.session.is_some() { POLL } else { IDLE };
             match self.commands.recv_timeout(timeout) {
@@ -261,7 +287,12 @@ impl Worker {
             }
             self.publish();
         }
-        self.stop_playback();
+        let cleanup = self.finish_playback();
+        crate::player::with_handback(
+            self.handback_error
+                .map_or(Ok(()), |message| Err(anyhow::anyhow!(message))),
+            cleanup,
+        )
     }
 
     fn sync_index(&mut self) {
@@ -274,8 +305,7 @@ impl Worker {
         if let Some(session) = &self.session
             && let Err(error) = session.edit(&self.playlist, previous, self.repeat)
         {
-            self.stop_playback();
-            self.set_error(Some(format!("{error:#}")));
+            self.fail_playback(error);
         }
     }
 
@@ -327,7 +357,10 @@ impl Worker {
                     session.set_paused(!session.is_paused());
                 }
             }
-            Command::Stop => self.stop_playback(),
+            Command::Stop(next) => {
+                self.stop_playback();
+                self.stop = next;
+            }
             Command::Skip(delta) => {
                 let next = self.index as i32 + delta;
                 if next >= 0 && (next as usize) < self.playlist.len() {
@@ -353,8 +386,7 @@ impl Worker {
             return;
         };
         if let Err(error) = session.seek(position, expected_index) {
-            self.stop_playback();
-            self.set_error(Some(format!("{error:#}")));
+            self.fail_playback(error);
         }
     }
 
@@ -372,6 +404,7 @@ impl Worker {
     }
 
     fn start_at(&mut self, index: usize, seconds: f64) {
+        self.handback_error = None;
         let previous = self.session.take();
         let track = self.playlist.get(index);
         self.index = index;
@@ -397,10 +430,10 @@ impl Worker {
         );
         match result {
             Ok(session) => self.session = Some(session),
-            Err(error) => self.set_error(Some(format!(
-                "{}: {error:#}",
-                track.map(TrackRef::label).unwrap_or_default()
-            ))),
+            Err(error) if error.is::<crate::player::PlaybackCancelled>() => {}
+            Err(error) => {
+                self.record_failure(error.context(track.map(TrackRef::label).unwrap_or_default()))
+            }
         }
     }
 
@@ -432,26 +465,35 @@ impl Worker {
         let Some(reason) = self.session.as_ref().and_then(Playback::failure) else {
             return false;
         };
-        self.stop_playback();
-        self.set_error(Some(reason));
+        self.fail_playback(anyhow::anyhow!(reason));
         true
     }
 
-    /// End the current track, leaving a natively claimed DAC held for the next one.
-    fn end_session(&mut self) {
-        let Some(session) = self.session.take() else {
-            return;
-        };
-        if let Err(error) = session.finish(&mut self.target) {
-            self.set_error(Some(format!("{error:#}")));
+    fn finish_playback(&mut self) -> anyhow::Result<()> {
+        let playback = self
+            .session
+            .take()
+            .map_or(Ok(()), |s| s.finish(&mut self.target));
+        crate::player::with_handback(playback, self.target.release_dac())
+    }
+
+    fn stop_playback(&mut self) {
+        if let Err(error) = self.finish_playback() {
+            self.record_failure(error);
         }
     }
 
-    /// Stop playing altogether and give a natively claimed DAC back, so the rest of the
-    /// system can use it again while nothing is playing.
-    fn stop_playback(&mut self) {
-        self.end_session();
-        self.target.release_dac();
+    fn record_failure(&mut self, error: anyhow::Error) {
+        let message = format!("{error:#}");
+        if error.is::<crate::output::usb::device::HandbackFailure>() {
+            self.handback_error = Some(message.clone());
+        }
+        self.set_error(Some(message));
+    }
+
+    fn fail_playback(&mut self, error: anyhow::Error) {
+        let result = crate::player::with_handback::<()>(Err(error), self.finish_playback());
+        self.record_failure(result.unwrap_err());
     }
 
     fn set_error(&self, error: Option<String>) {
@@ -498,11 +540,11 @@ impl Worker {
 fn transition<T, S>(
     target: &mut T,
     change: impl FnOnce(&mut T) -> anyhow::Result<S>,
-    release: impl FnOnce(&mut T),
+    release: impl FnOnce(&mut T) -> anyhow::Result<()>,
 ) -> anyhow::Result<S> {
     let result = change(target);
     if result.is_err() {
-        release(target);
+        return crate::player::with_handback(result, release(target));
     }
     result
 }
@@ -533,6 +575,7 @@ mod tests {
             },
             |held| {
                 held.take();
+                Ok(())
             },
         );
         assert!(result.is_err());
@@ -547,6 +590,7 @@ mod tests {
             |_| Ok(()),
             |held| {
                 held.take();
+                Ok(())
             },
         )
         .unwrap();

@@ -307,13 +307,20 @@ pub struct Output {
     restore_mixing: bool,
     /// Set when this device was the system output before exclusive use moved it away.
     was_default_output: bool,
+    physical_layout: AudioStreamBasicDescription,
+    virtual_layout: AudioStreamBasicDescription,
     pub encoding: Encoding,
     pub buffer_frames: u32,
     pub state: Arc<PlaybackState>,
 }
 
 impl Output {
-    pub fn open(device: Device, request: &Request, consumer: Consumer<i32>) -> Result<Self> {
+    pub fn open(
+        device: Device,
+        request: &Request,
+        consumer: Consumer<i32>,
+        stop: &AtomicBool,
+    ) -> Result<Self> {
         let Request {
             pcm_rate,
             channels,
@@ -322,6 +329,7 @@ impl Output {
             buffer_frames,
             ..
         } = *request;
+        crate::player::check_cancelled(stop)?;
         let choice = choose_stream(&device, request)?;
         let (stream_index, stream) = (choice.index, choice.stream);
         let original_format = stream.physical_format()?;
@@ -336,6 +344,7 @@ impl Output {
         let mut mixing_disabled = false;
         let mut restore_mixing = false;
         if exclusive {
+            crate::player::check_cancelled(stop)?;
             match device.set_hog_mode(unsafe { libc::getpid() }) {
                 Ok(()) => hogged = true,
                 Err(error) => {
@@ -383,6 +392,8 @@ impl Output {
             running: false,
             restore_mixing,
             was_default_output,
+            physical_layout: original_format,
+            virtual_layout: original_virtual,
             encoding: Encoding::Float32,
             buffer_frames: 0,
             state: Arc::new(PlaybackState::default()),
@@ -392,17 +403,12 @@ impl Output {
         if let Err(error) = device.set_nominal_sample_rate(f64::from(pcm_rate)) {
             debug!("nominal sample rate not settable directly: {error}");
         }
-        adopt_format(&stream, &choice.formats, pcm_rate, FORMAT_TIMEOUT)
-            .with_context(|| format!("device rejected every {pcm_rate} Hz format"))?;
-
-        let actual = stream.physical_format()?;
-        anyhow::ensure!(
-            actual.mSampleRate == f64::from(pcm_rate)
-                && actual.mChannelsPerFrame >= u32::from(channels)
-                && Encoding::from_format(&actual).is_ok(),
-            "physical output could not preserve the requested rate, width and channels"
-        );
-        let virtual_format = negotiate_virtual_format(&stream, &actual, exclusive)?;
+        output.physical_layout =
+            adopt_format(&stream, &choice.formats, pcm_rate, FORMAT_TIMEOUT, stop)
+                .with_context(|| format!("device rejected every {pcm_rate} Hz format"))?;
+        let virtual_format =
+            negotiate_virtual_format(&stream, &output.physical_layout, exclusive, stop)?;
+        output.virtual_layout = virtual_format;
         anyhow::ensure!(
             virtual_format.mChannelsPerFrame >= u32::from(channels),
             "virtual output has too few channels"
@@ -477,9 +483,15 @@ impl Output {
         *CLAIMED.lock().unwrap_or_else(|error| error.into_inner()) = Some(reclaim);
     }
 
-    pub fn start(&mut self) -> Result<()> {
+    pub fn start(&mut self, stop: &AtomicBool) -> Result<()> {
         let deadline = Instant::now() + START_TIMEOUT;
         loop {
+            crate::player::check_cancelled(stop)?;
+            anyhow::ensure!(
+                same_layout(&self.stream.physical_format()?, &self.physical_layout, true)
+                    && same_layout(&self.stream.virtual_format()?, &self.virtual_layout, false),
+                "audio stream layout changed before playback started"
+            );
             let status = unsafe { AudioDeviceStart(self.device.0, self.proc_id) };
             if status == 0 {
                 self.running = true;
@@ -556,7 +568,13 @@ fn restore(reclaim: &Reclaim) {
     // track's format change fail with EAGAIN.
     if let Err(error) = reclaim.stream.set_physical_format(&reclaim.format) {
         warn!("could not restore the stream format: {error}");
-    } else if let Err(error) = settle(&reclaim.stream, reclaim.format.mSampleRate, FORMAT_TIMEOUT) {
+    } else if let Err(error) = wait_layout(
+        || reclaim.stream.physical_format(),
+        &reclaim.format,
+        true,
+        FORMAT_TIMEOUT,
+        &AtomicBool::new(false),
+    ) {
         debug!("stream format did not settle back: {error}");
     }
     if let Err(error) = reclaim.device.set_nominal_sample_rate(reclaim.rate) {
@@ -686,7 +704,7 @@ fn keep_distinct_layouts(formats: &mut Vec<AudioStreamBasicDescription>) {
 /// alternate settings with the clock ranges, and that intersection is sometimes narrower
 /// than what the hardware accepts. Setting the rate and reading it back is the only way to
 /// tell, so the stream goes back to the format it was on whatever the answer.
-pub fn probe_dop_rate(device: &Device, rate: u32) -> bool {
+pub fn probe_dop_rate(device: &Device, rate: u32, stop: &AtomicBool) -> bool {
     let Ok(streams) = device.output_streams() else {
         return false;
     };
@@ -697,10 +715,16 @@ pub fn probe_dop_rate(device: &Device, rate: u32) -> bool {
         let original_rate = device.nominal_sample_rate().unwrap_or(original.mSampleRate);
         let candidates = probe_candidates(&stream, original.mChannelsPerFrame);
         let _ = device.set_nominal_sample_rate(f64::from(rate));
-        let adopted = adopt_format(&stream, &candidates, rate, PROBE_TIMEOUT);
+        let adopted = adopt_format(&stream, &candidates, rate, PROBE_TIMEOUT, stop);
         let _ = stream.set_physical_format(&original);
         let _ = device.set_nominal_sample_rate(original_rate);
-        let _ = settle(&stream, original.mSampleRate, PROBE_TIMEOUT);
+        let _ = wait_layout(
+            || stream.physical_format(),
+            &original,
+            true,
+            PROBE_TIMEOUT,
+            &AtomicBool::new(false),
+        );
         match adopted {
             Ok(_) => return true,
             Err(error) => debug!("device would not take an unadvertised {rate} Hz: {error}"),
@@ -739,16 +763,18 @@ fn adopt_format(
     candidates: &[AudioStreamBasicDescription],
     pcm_rate: u32,
     timeout: Duration,
+    stop: &AtomicBool,
 ) -> Result<AudioStreamBasicDescription> {
     let mut last = None;
     for format in candidates {
+        crate::player::check_cancelled(stop)?;
         let mut format = *format;
         format.mSampleRate = f64::from(pcm_rate);
         match stream
             .set_physical_format(&format)
-            .and_then(|()| settle(stream, f64::from(pcm_rate), timeout))
+            .and_then(|()| wait_layout(|| stream.physical_format(), &format, true, timeout, stop))
         {
-            Ok(()) => return Ok(format),
+            Ok(adopted) => return Ok(adopted),
             Err(error) => {
                 debug!(
                     "device rejected {} bit format: {error}",
@@ -761,53 +787,83 @@ fn adopt_format(
     Err(last.unwrap_or_else(|| anyhow!("device offers no usable format at {pcm_rate} Hz")))
 }
 
-/// Changing the hardware format is asynchronous; wait for the device to settle.
-fn settle(stream: &Stream, rate: f64, timeout: Duration) -> Result<()> {
+fn same_layout(
+    actual: &AudioStreamBasicDescription,
+    wanted: &AudioStreamBasicDescription,
+    physical: bool,
+) -> bool {
+    let flags = if physical {
+        u32::MAX
+    } else {
+        !kAudioFormatFlagIsNonMixable
+    };
+    actual.mSampleRate == wanted.mSampleRate
+        && actual.mFormatID == wanted.mFormatID
+        && actual.mFormatFlags & flags == wanted.mFormatFlags & flags
+        && actual.mBytesPerPacket == wanted.mBytesPerPacket
+        && actual.mFramesPerPacket == wanted.mFramesPerPacket
+        && actual.mBytesPerFrame == wanted.mBytesPerFrame
+        && actual.mChannelsPerFrame == wanted.mChannelsPerFrame
+        && actual.mBitsPerChannel == wanted.mBitsPerChannel
+}
+
+fn wait_layout(
+    mut read: impl FnMut() -> Result<AudioStreamBasicDescription>,
+    wanted: &AudioStreamBasicDescription,
+    physical: bool,
+    timeout: Duration,
+    stop: &AtomicBool,
+) -> Result<AudioStreamBasicDescription> {
     let deadline = Instant::now() + timeout;
     loop {
-        if stream.physical_format()?.mSampleRate == rate {
-            return Ok(());
+        crate::player::check_cancelled(stop)?;
+        let actual = read()?;
+        if same_layout(&actual, wanted, physical) {
+            return Ok(actual);
         }
         if Instant::now() >= deadline {
-            bail!("device did not switch to {rate} Hz within {timeout:?}");
+            bail!(
+                "stream did not adopt the requested {} Hz, {}-bit, {}-channel layout",
+                wanted.mSampleRate,
+                wanted.mBitsPerChannel,
+                wanted.mChannelsPerFrame
+            );
         }
         std::thread::sleep(Duration::from_millis(20));
     }
 }
 
-/// The callback is handed the stream's virtual format, so what it is must be settled before
-/// the callback exists: writing float samples into an integer buffer would be pure noise.
-///
-/// A non-mixable physical format takes the mixer out of the path, and the virtual format then
-/// becomes the physical one - but not instantly, so wait for it rather than sampling too early.
 fn negotiate_virtual_format(
     stream: &Stream,
     physical: &AudioStreamBasicDescription,
     exclusive: bool,
+    stop: &AtomicBool,
 ) -> Result<AudioStreamBasicDescription> {
     if is_non_mixable(physical) {
-        let deadline = Instant::now() + VIRTUAL_FORMAT_TIMEOUT;
-        loop {
-            let current = stream.virtual_format()?;
-            if Encoding::from_format(&current).is_ok_and(Encoding::is_integer) {
-                return Ok(current);
-            }
-            if Instant::now() >= deadline {
-                debug!("device kept a float virtual format under a non-mixable physical one");
-                return Ok(current);
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        return wait_layout(
+            || stream.virtual_format(),
+            physical,
+            false,
+            VIRTUAL_FORMAT_TIMEOUT,
+            stop,
+        );
     }
-
-    let current = stream.virtual_format()?;
-    let wants_integer = exclusive
-        && Encoding::from_format(physical).is_ok_and(Encoding::is_integer)
-        && !Encoding::from_format(&current).is_ok_and(Encoding::is_integer);
-    if wants_integer && stream.set_virtual_format(physical).is_ok() {
-        return stream.virtual_format();
+    let mut wanted = stream.virtual_format()?;
+    if exclusive
+        && Encoding::from_format(physical)?.is_integer()
+        && !same_layout(&wanted, physical, false)
+        && stream.set_virtual_format(physical).is_ok()
+    {
+        wanted = *physical;
     }
-    Ok(current)
+    wanted.mSampleRate = physical.mSampleRate;
+    wait_layout(
+        || stream.virtual_format(),
+        &wanted,
+        false,
+        VIRTUAL_FORMAT_TIMEOUT,
+        stop,
+    )
 }
 
 #[cfg(test)]
@@ -832,6 +888,45 @@ mod tests {
         shift: 0,
         big_endian: false,
     };
+
+    #[test]
+    fn cancellation_interrupts_format_acquisition_with_the_previous_layout_still_active() {
+        use super::*;
+        let wanted = advertised(176_400.0, 24, 6);
+        let old = advertised(176_400.0, 32, 8);
+        let stop = AtomicBool::new(false);
+        let error = wait_layout(
+            || {
+                stop.store(true, Ordering::Release);
+                Ok(old)
+            },
+            &wanted,
+            true,
+            Duration::from_secs(20),
+            &stop,
+        )
+        .unwrap_err();
+        assert!(error.is::<crate::player::PlaybackCancelled>());
+    }
+
+    #[test]
+    fn a_same_rate_layout_change_waits_for_the_new_sample_representation() {
+        let old = advertised(176_400.0, 24, 3);
+        let new = advertised(176_400.0, 32, 4);
+        for physical in [true, false] {
+            let mut layouts = [old, old, new].into_iter();
+            let actual = super::wait_layout(
+                || Ok(layouts.next().unwrap()),
+                &new,
+                physical,
+                std::time::Duration::from_secs(1),
+                &false.into(),
+            )
+            .unwrap();
+            assert!(super::same_layout(&actual, &new, physical));
+            assert!(layouts.next().is_none());
+        }
+    }
 
     /// One advertised format, as the device would list it at `rate`.
     fn advertised(rate: f64, bits: u32, bytes: u32) -> AudioStreamBasicDescription {

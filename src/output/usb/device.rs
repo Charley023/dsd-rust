@@ -14,7 +14,10 @@
 
 use std::ffi::{CString, c_void};
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -198,17 +201,23 @@ impl Dac {
     /// the DAC back -- swallows the request, and `usbaudiod` then takes the interfaces during
     /// a window this process never saw. Polling harder does not help, because nothing will
     /// open that window again, so a race that comes up empty forces another re-enumeration.
-    pub fn acquire(self) -> Result<Held> {
+    pub fn acquire(self, stop: &AtomicBool) -> Result<Held> {
         let mut last = None;
         for attempt in 1..=RACE_ATTEMPTS {
-            if !self.force_reenumeration()? {
+            if !self.force_reenumeration(stop)? {
                 debug!(
                     "{}: cannot re-enumerate; racing on the current device",
                     self.name
                 );
             }
-            match self.race() {
+            match self.race(stop) {
                 Ok(held) => return Ok(held),
+                Err(error)
+                    if error.is::<HandbackFailure>()
+                        || error.is::<crate::player::PlaybackCancelled>() =>
+                {
+                    return Err(error);
+                }
                 Err(error) => {
                     debug!(
                         "{}: race attempt {attempt} came up empty: {error}",
@@ -232,9 +241,10 @@ impl Dac {
     ///
     /// `Ok(false)` when it is there but would not re-enumerate, which leaves the race to run
     /// on the device as it stands.
-    fn force_reenumeration(&self) -> Result<bool> {
+    fn force_reenumeration(&self, stop: &AtomicBool) -> Result<bool> {
         let deadline = Instant::now() + ATTACH_TIMEOUT;
         loop {
+            crate::player::check_cancelled(stop)?;
             // SAFETY: the device ref is released before this leaves the block, on every path.
             // Opening the device itself is allowed even while usbaudiod holds the interfaces,
             // and that is enough to ask for a re-enumeration.
@@ -257,14 +267,18 @@ impl Dac {
     }
 
     /// Poll for the interfaces and open them the instant they appear.
-    fn race(&self) -> Result<Held> {
+    fn race(&self, stop: &AtomicBool) -> Result<Held> {
         let deadline = Instant::now() + RACE_TIMEOUT;
         let mut control: Option<InterfaceRef> = None;
         let mut streaming: Option<InterfaceRef> = None;
+        let mut partial_device: Option<DeviceRef> = None;
         let started = Instant::now();
         let mut polls = 0_u32;
 
-        while Instant::now() < deadline && !(control.is_some() && streaming.is_some()) {
+        while Instant::now() < deadline
+            && !stop.load(Ordering::Acquire)
+            && !(control.is_some() && streaming.is_some())
+        {
             polls += 1;
             // SAFETY: interfaces are released below on every exit path.
             unsafe {
@@ -274,6 +288,9 @@ impl Dac {
                     for interface in [control.take(), streaming.take()].into_iter().flatten() {
                         call!(interface, USBInterfaceClose);
                         call!(interface, Release);
+                    }
+                    if let Some(previous) = partial_device.take() {
+                        call!(previous, Release);
                     }
                     std::thread::sleep(RACE_POLL);
                     continue;
@@ -290,6 +307,9 @@ impl Dac {
                         self.name,
                         started.elapsed().as_secs_f64() * 1000.0
                     );
+                    if let Some(previous) = partial_device.take() {
+                        call!(previous, Release);
+                    }
                     return Ok(Held::claim(
                         device,
                         control,
@@ -298,7 +318,11 @@ impl Dac {
                         self.name.clone(),
                     ));
                 }
-                call!(device, Release);
+                if partial_device.is_none() && (control.is_some() || streaming.is_some()) {
+                    partial_device = Some(device);
+                } else {
+                    call!(device, Release);
+                }
             }
             std::thread::sleep(RACE_POLL);
         }
@@ -309,7 +333,13 @@ impl Dac {
                 call!(interface, USBInterfaceClose);
                 call!(interface, Release);
             }
+            if let Some(device) = partial_device {
+                let result = reenumerate(device);
+                call!(device, Release);
+                handback_result(&self.name, result)?;
+            }
         }
+        crate::player::check_cancelled(stop)?;
         bail!(
             "still held after {:.1} s and {polls} polls",
             started.elapsed().as_secs_f64()
@@ -330,6 +360,7 @@ pub struct Held {
     streaming: InterfaceRef,
     pub native: NativeDsd,
     pub name: String,
+    owns_claim: bool,
 }
 
 // The interfaces are driven from one thread at a time; the session owns them exclusively.
@@ -360,7 +391,13 @@ impl Held {
             streaming,
             native,
             name,
+            owns_claim: true,
         }
+    }
+
+    pub fn release(mut self) -> Result<()> {
+        self.owns_claim = false;
+        hand_back_dac()
     }
 
     /// Select the native DSD alternate setting and set the clock, returning what the DAC
@@ -472,14 +509,15 @@ impl Held {
                     &raw mut max_packet,
                     &raw mut interval,
                 );
-                if result != sys::kIOReturnSuccess as sys::IOReturn
-                    || u32::from(kind) != sys::kUSBIsoc
-                {
+                ok(result, "GetPipeProperties")?;
+                if u32::from(kind) != sys::kUSBIsoc {
                     continue;
                 }
-                if u32::from(direction) == sys::kUSBOut {
+                if u32::from(direction) == sys::kUSBOut && number == self.native.out_endpoint {
                     data = Some(pipe);
-                } else {
+                } else if u32::from(direction) == sys::kUSBIn
+                    && self.native.feedback_endpoint == Some(number | 0x80)
+                {
                     feedback = Some(pipe);
                 }
             }
@@ -490,6 +528,12 @@ impl Held {
                 self.name
             );
         };
+        if self.native.feedback_endpoint.is_some() && feedback.is_none() {
+            bail!(
+                "{}: advertised native USB clock feedback endpoint is unavailable",
+                self.name
+            );
+        }
         Ok((data, feedback))
     }
 
@@ -500,7 +544,9 @@ impl Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        release_claimed_dac();
+        if self.owns_claim {
+            release_claimed_dac();
+        }
     }
 }
 
@@ -524,12 +570,34 @@ static CLAIMED: Mutex<Option<Claim>> = Mutex::new(None);
 /// `std::process::exit` runs no destructors, and a DAC that is never handed back stays
 /// missing from Core Audio until it is physically replugged.
 pub fn release_claimed_dac() {
+    if let Err(error) = hand_back_dac() {
+        tracing::warn!("{error:#}");
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct HandbackFailure(pub String);
+
+fn handback_result(name: &str, result: Option<sys::IOReturn>) -> Result<()> {
+    let Some(status) = result else {
+        return Err(HandbackFailure(format!("{name}: could not reopen the DAC for handback; reconnect it before using another player")).into());
+    };
+    ok(status, "USBDeviceReEnumerate").map_err(|error| {
+        HandbackFailure(format!(
+            "{name}: DAC handback failed ({error:#}); reconnect it before using another player"
+        ))
+        .into()
+    })
+}
+
+fn hand_back_dac() -> Result<()> {
     let claimed = CLAIMED
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .take();
     let Some(claim) = claimed else {
-        return;
+        return Ok(());
     };
     // SAFETY: every ref was created in `race`, and taking the entry above means this runs
     // once for them.
@@ -544,18 +612,9 @@ pub fn release_claimed_dac() {
         // device when it enumerates, so a device it lost stays lost: the DAC would
         // vanish from Core Audio until physically replugged. Re-enumerating puts it
         // through the normal matching path again and the daemon picks it back up.
-        match reenumerate(claim.device) {
-            Some(result) if result != sys::kIOReturnSuccess as sys::IOReturn => debug!(
-                "{}: could not hand the device back: 0x{result:08x}",
-                claim.name
-            ),
-            Some(_) => {}
-            None => debug!(
-                "{}: could not reopen the device to hand it back",
-                claim.name
-            ),
-        }
+        let result = reenumerate(claim.device);
         call!(claim.device, Release);
+        handback_result(&claim.name, result)
     }
 }
 
@@ -885,6 +944,25 @@ fn parse_clock_ranges(report: &[u8]) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use crate::output::usb::device::{names_match, parse_clock_ranges};
+
+    #[test]
+    fn handback_reports_both_reopen_and_reenumeration_failure() {
+        use super::*;
+        assert!(handback_result("test DAC", Some(sys::kIOReturnSuccess as _)).is_ok());
+        for failed in [None, Some(-1)] {
+            let error = handback_result("test DAC", failed).unwrap_err();
+            let result = crate::player::with_handback::<()>(
+                Err(anyhow::anyhow!("track failed")),
+                Err(error),
+            );
+            let message = format!("{:#}", result.unwrap_err());
+            assert!(
+                message.contains("test DAC")
+                    && message.contains("reconnect")
+                    && message.contains("track failed")
+            );
+        }
+    }
 
     #[test]
     fn the_core_audio_name_and_the_usb_name_of_one_device_match_either_way_round() {

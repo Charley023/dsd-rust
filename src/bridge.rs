@@ -165,11 +165,20 @@ fn parse_track(path: &str, number: &str) -> Result<TrackRef> {
 struct Bridge {
     tracks: Vec<TrackRef>,
     engine: Option<Engine>,
+    pending: Option<std::sync::mpsc::Receiver<()>>,
+    acquisition_error: Option<String>,
     uid: String,
     repeat: Repeat,
 }
 
 impl Bridge {
+    fn shutdown(&mut self) -> Result<()> {
+        self.pending = None;
+        self.engine
+            .take()
+            .map_or(Ok(()), |mut engine| engine.shutdown())
+    }
+
     fn request(&mut self, fields: &[&str]) -> Result<Vec<String>> {
         match fields {
             ["HELLO", "1"] => Ok(vec!["READY".into(), "1".into()]),
@@ -201,7 +210,7 @@ impl Bridge {
                     append_details(&mut reply, track, source.as_ref(), importing, detailed)?;
                 }
                 if !importing {
-                    self.engine = None;
+                    self.shutdown()?;
                     self.tracks = tracks;
                 }
                 Ok(reply)
@@ -304,7 +313,7 @@ impl Bridge {
                 }
                 self.snapshot()
             }
-            ["PLAY", uid, index, offset @ ..] if offset.len() <= 1 => {
+            [action @ ("PLAY" | "START"), uid, index, offset @ ..] if offset.len() <= 1 => {
                 let seconds = offset
                     .first()
                     .map_or(Ok(0.0), |value| value.parse::<f64>())?;
@@ -314,14 +323,20 @@ impl Bridge {
                 );
                 let index: usize = index.parse()?;
                 ensure!(index < self.tracks.len(), "track index out of range");
+                self.acquisition_error = None;
                 if self.engine.is_none() || self.uid != *uid {
-                    self.engine = None;
-                    ensure!(!uid.is_empty(), "Select an output device first");
-                    let target = Target::resolve(Some(uid))?;
-                    ensure!(
-                        target.device.uid()?.as_str() == *uid,
-                        "Selected output is unavailable"
-                    );
+                    self.shutdown()
+                        .inspect_err(|e| self.acquisition_error = Some(format!("{e:#}")))?;
+                    let target = (|| -> Result<Target> {
+                        ensure!(!uid.is_empty(), "Select an output device first");
+                        let target = Target::resolve(Some(uid))?;
+                        ensure!(
+                            target.device.uid()?.as_str() == *uid,
+                            "Selected output is unavailable"
+                        );
+                        Ok(target)
+                    })()
+                    .inspect_err(|e| self.acquisition_error = Some(format!("{e:#}")))?;
                     self.engine = Some(Engine::spawn(
                         target,
                         PlayOptions {
@@ -335,7 +350,23 @@ impl Bridge {
                 let engine = self.engine.as_ref().unwrap();
                 engine.set_repeat(self.repeat);
                 engine.load_at(self.tracks.clone(), index, seconds);
+                if *action == "START" {
+                    self.pending = Some(engine.barrier()?);
+                    return Ok(vec!["PENDING".into()]);
+                }
                 self.snapshot()
+            }
+            ["START_STATUS"] => {
+                if let Some(done) = &self.pending {
+                    match done.try_recv() {
+                        Ok(()) => self.pending = None,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            return Ok(vec!["PENDING".into()]);
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Ok(Self::status_fields(self.latest_status()))
             }
             ["PAUSE"] => {
                 let engine = self.engine.as_ref().context("nothing playing")?;
@@ -363,13 +394,14 @@ impl Bridge {
                 self.snapshot()
             }
             ["STOP"] => {
+                self.pending = None;
                 if let Some(engine) = &self.engine {
                     engine.stop();
                 }
                 self.snapshot()
             }
             ["DIAGNOSTICS"] => {
-                let status = self.status()?;
+                let status = self.latest_status();
                 let mut data = vec!["DIAGNOSTICS".into(), "1".into()];
                 let mut field = |key: &str, value: String| {
                     data.extend([key.to_owned(), value]);
@@ -402,19 +434,30 @@ impl Bridge {
                 }
                 Ok(data)
             }
-            ["STATUS"] => self.snapshot(),
+            ["STATUS"] => Ok(Self::status_fields(self.latest_status())),
             _ => bail!("unknown request or invalid arguments"),
         }
     }
 
-    fn status(&self) -> Result<Status> {
-        self.engine
-            .as_ref()
-            .map_or_else(|| Ok(Status::default()), Engine::synchronized_status)
+    fn latest_status(&self) -> Status {
+        self.engine.as_ref().map_or_else(
+            || Status {
+                error: self.acquisition_error.clone(),
+                ..Status::default()
+            },
+            Engine::status,
+        )
     }
 
     fn snapshot(&self) -> Result<Vec<String>> {
-        let status = self.status()?;
+        let status = match &self.engine {
+            Some(engine) => engine.synchronized_status()?,
+            None => self.latest_status(),
+        };
+        Ok(Self::status_fields(status))
+    }
+
+    fn status_fields(status: Status) -> Vec<String> {
         let active = status.state != State::Stopped;
         let track = status.track.filter(|_| active);
         let device = status.device.filter(|_| active);
@@ -431,7 +474,7 @@ impl Bridge {
                 status.progress.underrun_frames
             ));
         }
-        Ok(vec![
+        vec![
             "STATUS".into(),
             status.state.label().into(),
             status.index.to_string(),
@@ -450,7 +493,7 @@ impl Bridge {
                 .map(|d| d.transport.to_owned())
                 .unwrap_or_default(),
             warnings.join(" "),
-        ])
+        ]
     }
 }
 
@@ -461,8 +504,11 @@ pub fn run() -> Result<()> {
     for line in io::stdin().lock().lines() {
         let line = line?;
         if line == "QUIT" {
-            drop(bridge);
-            writeln!(output, "BYE")?;
+            if let Err(error) = bridge.shutdown() {
+                writeln!(output, "ERROR\t{}", encode(&format!("{error:#}")))?;
+            } else {
+                writeln!(output, "BYE")?;
+            }
             return Ok(());
         }
         let response = (|| {
@@ -491,7 +537,11 @@ pub fn run() -> Result<()> {
                         | "NEXT"
                 )
             ) {
-                bridge.engine = None;
+                if let Err(handback) = bridge.shutdown() {
+                    let combined = format!("{err:#}: {handback:#}");
+                    bridge.acquisition_error = Some(combined.clone());
+                    return vec!["ERROR".into(), combined];
+                }
             }
             vec!["ERROR".into(), format!("{err:#}")]
         });
@@ -506,7 +556,7 @@ pub fn run() -> Result<()> {
         )?;
         output.flush()?;
     }
-    Ok(())
+    bridge.shutdown()
 }
 
 #[cfg(test)]

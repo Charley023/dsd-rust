@@ -62,21 +62,25 @@ final class Player: ObservableObject {
         saveProgress()
     }
 
-    func shutdown() async {
+    @discardableResult
+    func shutdown() async -> String? {
         ready = false
         revision += 1
+        let interruptedStart = starting
+        operation?.cancel()
         await operation?.value
-        if transport.active, let status = try? await backend.request(["STATUS"]) {
+        if !interruptedStart, transport.active, let status = try? await backend.request(["STATUS"]) {
             try? apply(status)
         }
         saveProgress()
-        await backend.shutdown()
+        return await backend.shutdown()
     }
     @Published var devices: [OutputDevice] = []
     @Published var selectedDevice = ""
     @Published var selection: UUID?
     @Published var transport = Transport()
     @Published var error = ""
+    @Published private(set) var starting = false
     @Published var busy = false
     @Published var ready = false
     private var polling = false
@@ -123,6 +127,7 @@ final class Player: ObservableObject {
         self.operation = Task {
             defer { busy = false; self.operation = nil }
             do { try await operation() }
+            catch is CancellationError {}
             catch { self.error = error.localizedDescription }
         }
     }
@@ -402,9 +407,32 @@ final class Player: ObservableObject {
     }
 
     private func playIndex(_ index: Int, seconds: Double = 0) async throws {
-        if !queueInstalled { try await setQueue(queued, list: queuedList) }
-        _ = try await backend.request(["REPEAT", repeatMode.rawValue])
-        try await sendTransport(["PLAY", selectedDevice, String(index), String(seconds)])
+        try Task.checkCancellation()
+        starting = true
+        defer { starting = false }
+        do {
+            if !queueInstalled { try await setQueue(queued, list: queuedList) }
+            _ = try await backend.request(["REPEAT", repeatMode.rawValue])
+            try Task.checkCancellation()
+            var reply = try await backend.request(["START", selectedDevice, String(index), String(seconds)])
+            while reply == ["PENDING"] {
+                try await Task.sleep(nanoseconds: 20_000_000)
+                reply = try await backend.request(["START_STATUS"])
+            }
+            try Task.checkCancellation()
+            try apply(reply)
+            saveProgress()
+        } catch is CancellationError {
+            // Quit owns final teardown and keeps the last bookmark.
+            if ready {
+                try await sendTransport(["STOP"])
+                if error.isEmpty { bookmark = nil; saveProgress() }
+            }
+            throw CancellationError()
+        } catch {
+            transport = Transport()
+            throw error
+        }
     }
 
     func addToQueue(_ tracks: [Recording], next: Bool) {
@@ -487,6 +515,10 @@ final class Player: ObservableObject {
     }
 
     func command(_ fields: [String]) {
+        if fields == ["STOP"], starting {
+            operation?.cancel()
+            return
+        }
         perform { try await self.sendTransport(fields) }
     }
 

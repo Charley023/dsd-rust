@@ -120,6 +120,32 @@ impl Sequence {
         }
     }
 
+    // Only cached cue metadata is consulted here. Remap and publish the occurrence
+    // under the queue lock so an edit cannot install a different successor halfway.
+    fn continue_pcm(&self, source: &mut dyn PcmSource, start: u64) -> bool {
+        let mut plan = self.plan();
+        let Some(index) = plan
+            .segments
+            .back()
+            .and_then(|last| plan.repeat.next(last.index, plan.tracks.len()))
+        else {
+            return false;
+        };
+        if plan.invalidated || !source.continue_cue(&plan.tracks[index]) {
+            return false;
+        }
+        let format = source.format();
+        let info = TrackInfo {
+            format: AudioFormat::Pcm(format),
+            tags: source.tags().clone(),
+            container: source.container(),
+            total_frames: source.total_frames(),
+            duration: source.total_frames() as f64 / f64::from(format.rate),
+        };
+        plan.segments.push_back(Segment { index, start, info });
+        true
+    }
+
     pub fn current(&self) -> Segment {
         self.plan().segments[0].clone()
     }
@@ -235,6 +261,10 @@ impl PcmSource for PcmSequence {
                 self.position - self.track_start == self.source.total_frames(),
                 "PCM source ended at an unexpected frame"
             );
+            if self.plan.continue_pcm(self.source.as_mut(), self.position) {
+                self.track_start = self.position;
+                continue;
+            }
             if let Some(Source::Pcm(source)) =
                 self.plan
                     .successor(AudioFormat::Pcm(self.format()), self.position, 1)
@@ -582,6 +612,28 @@ pub(crate) mod tests {
         src.seek(0).unwrap();
         src.read(&mut Vec::new()).unwrap();
         assert_eq!(run.locate(320).index, 1);
+    }
+
+    #[test]
+    fn contiguous_flac_cue_spans_keep_the_decoder_and_split_block_samples() {
+        let dir = crate::test_dir::tempdir().unwrap();
+        let path = dir.path().join("side.flac");
+        fs::write(&path, include_bytes!("../tests/fixtures/cue-blocks.flac")).unwrap();
+        let cue = dir.path().join("side.cue");
+        fs::write(&cue, "FILE \"side.flac\" WAVE\n TRACK 01 AUDIO\n INDEX 01 00:00:00\n TRACK 02 AUDIO\n INDEX 01 00:00:01\n TRACK 03 AUDIO\n INDEX 01 00:00:02\n").unwrap();
+        let tracks = reader::tracks_of(&cue).unwrap();
+        let run = Sequence::new(&tracks, 0, Repeat::Off);
+        let mut source = run.source(1).unwrap();
+        // The open descriptor is still readable; reopening the file would fail.
+        fs::rename(path, dir.path().join("moved.flac")).unwrap();
+        let mut samples = Vec::new();
+        while source.read(&mut samples).unwrap() != 0 {}
+        let expected: Vec<_> = (0..1536)
+            .flat_map(|frame| [(13 * frame - 10_000) << 8, (12_000 - 7 * frame) << 8])
+            .collect();
+        assert_eq!(samples, expected);
+        assert_eq!(run.locate(588).index, 1);
+        assert_eq!(run.locate(1176).index, 2);
     }
 
     #[test]

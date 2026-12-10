@@ -168,7 +168,13 @@ struct PlaylistChecks {
                 HELLO*) printf 'READY\t1\n' ;;
                 DEVICES*) printf 'DEVICES\tTest Output\tTest Output\n' ;;
                 QUEUE*|REPEAT*) printf 'STATUS\tstopped\t0\t0\t0\t\t\t\t0\t\t\t\n' ;;
-                PLAY*) printf 'STATUS\tplaying\t0\t27.25\t120\tDSD256\tTest Output\tnative DSD\t352800\t\tinteger\t\n' ;;
+                QUIT*) if test -e "$(dirname "$0")/handback-failed"; then
+                    printf 'ERROR\tTest Output: DAC handback failed\n'
+                else printf 'BYE\n'; fi
+                break ;;
+                START_STATUS*) if test -e "$(dirname "$0")/pending"; then printf 'PENDING\n'; continue; fi
+                    printf 'STATUS\tplaying\t0\t27.25\t120\tDSD256\tTest Output\tnative DSD\t352800\t\tinteger\t\n' ;;
+                START*) printf 'PENDING\n' ;;
                 PAUSE*) printf 'STATUS\tpaused\t0\t27.25\t120\tDSD256\tTest Output\tnative DSD\t352800\t\tinteger\t\n' ;;
                 SEEK_AT*) printf 'STATUS\tpaused\t0\t45.75\t120\tDSD256\tTest Output\tnative DSD\t352800\t\tinteger\t\n' ;;
                 STATUS*) if test -e "$(dirname "$0")/disconnect"; then
@@ -176,7 +182,11 @@ struct PlaylistChecks {
                     continue
                 fi
                 printf 'STATUS\tplaying\t0\t28.5\t120\tDSD256\tTest Output\tnative DSD\t352800\t\tinteger\t\n' ;;
-                STOP*) printf 'STATUS\tstopped\t0\t0\t0\t\t\t\t0\t\t\t\n' ;;
+                STOP*) if test -e "$(dirname "$0")/handback-failed"; then
+                    printf 'STATUS\tstopped\t0\t0\t0\t\t\t\t0\tTest Output: DAC handback failed\t\t\n'
+                    continue
+                fi
+                printf 'STATUS\tstopped\t0\t0\t0\t\t\t\t0\t\t\t\n' ;;
             esac
         done
         """#.write(to: spy, atomically: true, encoding: .utf8)
@@ -191,7 +201,7 @@ struct PlaylistChecks {
         for _ in 0..<100 where model.busy { try await Task.sleep(nanoseconds: 10_000_000) }
         precondition(model.transport.state == "playing" && model.transport.elapsed == 27.25)
         let played = try String(contentsOf: log, encoding: .utf8)
-        precondition(played.contains("PLAY\tTest Output\t0\t27.25\n"))
+        precondition(played.contains("START\tTest Output\t0\t27.25\n"))
         await model.shutdown()
         precondition(tryRead(store).playback?.bookmark?.elapsed == 28.5)
 
@@ -204,7 +214,7 @@ struct PlaylistChecks {
         precondition(restarted.queued.map(\.id) == [next.id, finale.id])
         precondition(restarted.recordings.map(\.id) == [item.id, next.id, finale.id, encore.id])
         let commands = try String(contentsOf: log, encoding: .utf8)
-        precondition(commands.hasSuffix("QUEUE\t/music/next.dsf\t\t\t/music/finale.dsf\t\t\nREPEAT\ttrack\nPLAY\tTest Output\t0\t0.0\n"))
+        precondition(commands.hasSuffix("QUEUE\t/music/next.dsf\t\t\t/music/finale.dsf\t\t\nREPEAT\ttrack\nSTART\tTest Output\t0\t0.0\nSTART_STATUS\n"))
         restarted.playAlbum(originalAlbum, startingAt: finale.id)
         for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
         precondition(restarted.error.isEmpty && restarted.playingRecording?.id == finale.id)
@@ -232,10 +242,42 @@ struct PlaylistChecks {
         restarted.resumeSaved()
         for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
         precondition(restarted.transport.active)
+        let handbackFailed = folder.appendingPathComponent("handback-failed")
+        try Data().write(to: handbackFailed)
+        restarted.command(["STOP"])
+        for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+        precondition(!restarted.transport.active && restarted.error.contains("handback failed"))
+        precondition(restarted.bookmark != nil)
+        try FileManager.default.removeItem(at: handbackFailed)
+        restarted.resumeSaved()
+        for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+        precondition(restarted.transport.active)
         restarted.command(["STOP"])
         for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
         precondition(!restarted.transport.active && restarted.bookmark == nil)
-        await restarted.shutdown()
+        let pending = folder.appendingPathComponent("pending")
+        try Data().write(to: pending)
+        for quit in [false, true] {
+            let before = try String(contentsOf: log, encoding: .utf8)
+            restarted.playAlbum(originalAlbum)
+            for _ in 0..<100 {
+                let commands = try String(contentsOf: log, encoding: .utf8)
+                if commands.dropFirst(before.count).contains("START_STATUS") { break }
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            precondition(restarted.starting)
+            if quit {
+                try Data().write(to: handbackFailed)
+                let failure = await restarted.shutdown()
+                precondition(failure == "Test Output: DAC handback failed")
+            } else {
+                restarted.command(["STOP"])
+                for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+            }
+            let commands = try String(contentsOf: log, encoding: .utf8)
+            precondition(commands.hasSuffix(quit ? "QUIT\n" : "STOP\n"))
+            precondition(!restarted.busy && !restarted.transport.active)
+        }
     }
 
     private static func tryRead(_ url: URL) -> SavedPlaylists { try! SavedPlaylists.read(from: url) }

@@ -107,6 +107,11 @@ pub trait PcmSource: Send {
 
     fn format(&self) -> PcmFormat;
 
+    /// Advance an exhausted cue window without repositioning its decoder.
+    fn continue_cue(&mut self, _next: &TrackRef) -> bool {
+        false
+    }
+
     /// Frames of audio the whole recording holds.
     fn total_frames(&self) -> u64;
 
@@ -211,7 +216,7 @@ impl Source {
 
     /// Narrow this to one track of a cue sheet: the same audio, bounded to the times the
     /// sheet gives and carrying the names it gives instead of the file's.
-    fn narrowed(self, track: &CueTrack) -> Result<Self> {
+    fn narrowed(self, track: &CueTrack, sheet: Sheet) -> Result<Self> {
         let tags = track.tags.clone();
         match self {
             Self::Dsd { source, .. } => {
@@ -234,7 +239,9 @@ impl Source {
                     .map_or(total, |time| time.pcm_frames(rate))
                     .min(total);
                 let start = track.start.pcm_frames(rate).min(end);
-                Ok(Self::Pcm(Box::new(SpanPcm::new(source, start, end, tags)?)))
+                Ok(Self::Pcm(Box::new(
+                    SpanPcm::new(source, start, end, tags).with_sheet(sheet, track.file.clone()),
+                )))
             }
         }
     }
@@ -253,7 +260,7 @@ impl Source {
 pub fn open(track: &TrackRef) -> Result<Source> {
     if let Some(number) = track.number {
         if cue::is_cue(&track.path) {
-            return open_cue_track(&Sheet::read(&track.path)?, number);
+            return open_cue_track(Sheet::read(&track.path)?, number);
         }
         return Ok(Source::of_dsd(Box::new(
             Disc::open(&track.path)?.reader(number)?,
@@ -297,7 +304,7 @@ pub fn open(track: &TrackRef) -> Result<Source> {
 }
 
 /// Open one track of a cue sheet: the file the sheet names, bounded to the track.
-fn open_cue_track(sheet: &Sheet, number: u32) -> Result<Source> {
+fn open_cue_track(sheet: Sheet, number: u32) -> Result<Source> {
     let Some(track) = sheet.track(number) else {
         bail!(
             "{} lists tracks {}, so there is no track {number}",
@@ -314,7 +321,7 @@ fn open_cue_track(sheet: &Sheet, number: u32) -> Result<Source> {
     })?;
     let mut cue = track.clone();
     cue.tags.fill_missing(source.tags().clone());
-    source.narrowed(&cue)
+    source.narrowed(&cue, sheet)
 }
 
 /// Every recording a path holds, in playing order: one for a file, and one per track for a

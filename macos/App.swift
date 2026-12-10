@@ -18,7 +18,12 @@ final class Delegate: NSObject, NSApplicationDelegate {
         if !quitting {
             quitting = true
             Task {
-                await player.shutdown()
+                if let failure = await player.shutdown() {
+                    let alert = NSAlert()
+                    alert.messageText = "Could not release the audio output"
+                    alert.informativeText = failure
+                    alert.runModal()
+                }
                 sender.reply(toApplicationShouldTerminate: true)
             }
         }
@@ -141,6 +146,13 @@ struct PlayerWindow: View {
         }
         .frame(minWidth: 650, minHeight: 380)
         .disabled(!player.ready || player.busy)
+        .overlay(alignment: .bottomTrailing) {
+            if player.starting && player.ready {
+                Button("Stop playback start") { player.command(["STOP"]) }
+                    .keyboardShortcut(.cancelAction)
+                    .padding()
+            }
+        }
         .onDrop(of: [UTType.fileURL.identifier], isTargeted: $editor.dropTarget, perform: player.acceptDrop)
         .overlay {
             if editor.dropTarget { Rectangle().strokeBorder(Color.accentColor, lineWidth: 3).allowsHitTesting(false) }

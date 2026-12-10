@@ -33,6 +33,76 @@ pub(crate) const PREFILL_TIMEOUT: Duration = Duration::from_millis(300);
 /// How long a parked reader sleeps between looking at why it was parked.
 pub(crate) const PARK: Duration = Duration::from_millis(5);
 
+#[derive(Debug, thiserror::Error)]
+#[error("playback cancelled")]
+pub(crate) struct PlaybackCancelled;
+
+pub(crate) fn check_cancelled(stop: &AtomicBool) -> Result<()> {
+    if stop.load(Ordering::Acquire) {
+        return Err(PlaybackCancelled.into());
+    }
+    Ok(())
+}
+
+/// A file open or decoder seek may be blocked in the OS. Only the reader goes
+/// onto this thread, so cancellation never leaves a device on a blocked thread.
+pub(crate) fn prepare_reader<T: Send + 'static>(
+    stop: &AtomicBool,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+    check_cancelled(stop)?;
+    let (send, receive) = sync_channel(1);
+    thread::Builder::new()
+        .name("dsd-reader-open".into())
+        .spawn(move || {
+            let _ = send.send(work());
+        })?;
+    loop {
+        check_cancelled(stop)?;
+        match receive.recv_timeout(PARK) {
+            Ok(result) => return result,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => bail!("audio reader panicked during setup"),
+        }
+    }
+}
+
+/// Wait for the ring or its producer without blocking Stop and Quit.
+pub(crate) fn wait_prefill(stop: &AtomicBool, mut ready: impl FnMut() -> bool) -> Result<()> {
+    loop {
+        check_cancelled(stop)?;
+        if ready() {
+            return Ok(());
+        }
+        thread::sleep(PARK);
+    }
+}
+
+pub(crate) fn stop_reader(stop: &AtomicBool, handle: thread::JoinHandle<Result<()>>) -> Result<()> {
+    stop.store(true, Ordering::Release);
+    let deadline = Instant::now() + Duration::from_millis(200);
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            // The producer and file remain owned by this reader until its OS read returns.
+            return Ok(());
+        }
+        thread::sleep(PARK);
+    }
+    handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("audio reader panicked"))?
+}
+
+/// Keep the initiating error as well as any error returning the DAC to macOS.
+pub(crate) fn with_handback<T>(result: Result<T>, release: Result<()>) -> Result<T> {
+    match (result, release) {
+        (Err(error), Err(handback)) => Err(handback.context(format!("{error:#}"))),
+        (_, Err(error)) | (Err(error), _) => Err(error),
+        (Ok(value), Ok(())) => Ok(value),
+    }
+}
+
 /// Where `delta` seconds from `elapsed` lands, in whatever unit `per_second` counts, clamped
 /// to `total`. Carrier frames for a Core Audio session, DSD bytes for a native one.
 pub(crate) fn seek_to(elapsed: f64, delta: f64, per_second: f64, total: u64) -> u64 {
@@ -76,7 +146,7 @@ pub struct Target {
     /// DoP carrier rates the DAC's own clock claims that Core Audio does not advertise,
     /// waiting to be probed. A rate leaves this list the first time it is tried, so one the
     /// device turns down does not cost a probe again on every track.
-    unprobed_rates: Vec<u32>,
+    unprobed_rates: Option<Vec<u32>>,
     /// Unadvertised rates a probe proved the device accepts, which the stream choice has to
     /// be told about because they are in no format list it can read.
     probed_rates: Vec<u32>,
@@ -94,7 +164,7 @@ impl Target {
         let (device, name) = output::find_device(query)?;
         let dop_rates = supported_dop_rates(&device);
         Ok(Self {
-            unprobed_rates: unadvertised_dop_rates(&name, &dop_rates),
+            unprobed_rates: None,
             probed_rates: Vec::new(),
             dop_rates,
             uid: device.uid()?,
@@ -112,19 +182,29 @@ impl Target {
     /// list is an intersection that is sometimes narrower than the hardware. Where the DAC's
     /// clock claims the rate regardless, setting it and reading it back settles the question,
     /// and a DAC that answers yes skips the native path and the interface race behind it.
-    fn carries_dop(&mut self, rate: DsdRate) -> Result<bool> {
+    fn carries_dop(&mut self, rate: DsdRate, stop: &AtomicBool) -> Result<bool> {
         let pcm_rate = rate.dop_pcm_rate();
         if self.dop_rates.contains(&pcm_rate) || self.probed_rates.contains(&pcm_rate) {
             return Ok(true);
         }
-        if !self.unprobed_rates.contains(&pcm_rate) {
+        check_cancelled(stop)?;
+        let unprobed = self
+            .unprobed_rates
+            .get_or_insert_with(|| unadvertised_dop_rates(&self.name, &self.dop_rates));
+        check_cancelled(stop)?;
+        if !unprobed.contains(&pcm_rate) {
             return Ok(false);
         }
-        self.unprobed_rates.retain(|unprobed| *unprobed != pcm_rate);
+
         // The probe goes through Core Audio, which cannot see a DAC this process is holding
         // for native DSD, so a claim carried over from an earlier track ends before it.
-        self.restore_core_audio()?;
-        if !probe_dop_rate(&self.device, pcm_rate) {
+        self.restore_core_audio(stop)?;
+        let accepted = probe_dop_rate(&self.device, pcm_rate, stop);
+        check_cancelled(stop)?;
+        if let Some(rates) = &mut self.unprobed_rates {
+            rates.retain(|r| *r != pcm_rate);
+        }
+        if !accepted {
             return Ok(false);
         }
         debug!(
@@ -161,8 +241,8 @@ impl Target {
 
     /// Hand a natively held DAC back to `usbaudiod`. Instant, because picking the device up
     /// again is left to whoever next needs it through Core Audio.
-    pub fn release_dac(&mut self) {
-        self.dac = None;
+    pub fn release_dac(&mut self) -> Result<()> {
+        self.dac.take().map_or(Ok(()), Held::release)
     }
 
     /// Hand back any native claim and point `device` at the DAC again, ready for Core Audio.
@@ -170,14 +250,16 @@ impl Target {
     /// Core Audio cannot see a device whose interfaces this process holds, and claiming one
     /// re-enumerates it, which retires the `AudioDeviceID` that `device` names. The device is
     /// looked up by its original UID because enumeration can change both its ID and the system default.
-    fn restore_core_audio(&mut self) -> Result<()> {
-        self.release_dac();
+    fn restore_core_audio(&mut self, stop: &AtomicBool) -> Result<()> {
+        self.release_dac()?;
+        check_cancelled(stop)?;
         if !self.stale && self.device.uid().is_ok_and(|uid| uid == self.uid) {
             return Ok(());
         }
         let name = self.name.clone();
         let deadline = Instant::now() + REATTACH_TIMEOUT;
         loop {
+            check_cancelled(stop)?;
             // A device on its way out is still listed for a moment, but its streams are
             // already gone, so the rates it reports are what says it is really back.
             if let Ok((device, found)) = output::find_device(Some(&self.uid))
@@ -306,7 +388,23 @@ impl Session {
         stop: &Arc<AtomicBool>,
         seconds: f64,
     ) -> Result<Self> {
-        let mut source = sequence.source(16)?;
+        let plan = sequence.clone();
+        let (source, initial_frame) = prepare_reader(stop, move || {
+            let mut source = plan.source(16)?;
+            let initial_frame = if seconds > 0.0 {
+                let requested = seek_to(
+                    0.0,
+                    seconds,
+                    f64::from(source.format().carrier_rate()),
+                    source.total_frames().saturating_sub(1),
+                );
+                source.seek(requested)?
+            } else {
+                0
+            };
+
+            Ok((source, initial_frame))
+        })?;
         let format = source.format();
         let channels = format.channels() as usize;
         let pcm_rate = format.carrier_rate();
@@ -316,18 +414,6 @@ impl Session {
             format,
             duration: source.duration_secs(),
             total_frames: source.total_frames(),
-        };
-
-        let initial_frame = if seconds > 0.0 {
-            let requested = seek_to(
-                0.0,
-                seconds,
-                f64::from(pcm_rate),
-                info.total_frames.saturating_sub(1),
-            );
-            source.seek(requested)?
-        } else {
-            0
         };
 
         let device = target.device;
@@ -349,7 +435,7 @@ impl Session {
             buffer_frames: options.buffer_frames,
             allow_unadvertised_rate: target.probed_rates.contains(&pcm_rate),
         };
-        let mut output = Output::open(device, &request, consumer)
+        let mut output = Output::open(device, &request, consumer, stop)
             .with_context(|| format!("{} cannot play {format}", target.name))?;
 
         let device = DeviceInfo {
@@ -389,27 +475,21 @@ impl Session {
         );
 
         let prefill = (capacity / channels / 2) as u64;
-        while feed.frames_written.load(Ordering::Relaxed) < initial_frame.saturating_add(prefill)
-            && !feed.finished.load(Ordering::Relaxed)
-            && !feeder.is_finished()
-            && !stop.load(Ordering::Relaxed)
-        {
-            thread::sleep(Duration::from_millis(5));
-        }
-
-        if stop.load(Ordering::Relaxed)
+        let ready = wait_prefill(stop, || {
+            feed.frames_written.load(Ordering::Relaxed) >= initial_frame.saturating_add(prefill)
+                || feed.finished.load(Ordering::Relaxed)
+                || feeder.is_finished()
+        });
+        if ready.is_err()
             || (feeder.is_finished()
                 && feed.frames_written.load(Ordering::Relaxed) == initial_frame)
         {
-            feeder_stop.store(true, Ordering::Relaxed);
-            feeder
-                .join()
-                .map_err(|_| anyhow::anyhow!("audio reader panicked"))??;
+            stop_reader(&feeder_stop, feeder)?;
+            ready?;
             bail!("audio reader stopped before Core Audio started");
         }
-        if let Err(error) = output.start() {
-            feeder_stop.store(true, Ordering::Relaxed);
-            let _ = feeder.join();
+        if let Err(error) = output.start(stop) {
+            let _ = stop_reader(&feeder_stop, feeder);
             return Err(error);
         }
         Ok(Self {
@@ -532,25 +612,17 @@ impl Session {
         self.output.state.silence.store(true, Ordering::Relaxed);
         thread::sleep(TAIL);
         self.output.stop();
-        self.stop.store(true, Ordering::Relaxed);
-        let result = match self.feeder.take() {
-            Some(feeder) => feeder
-                .join()
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("audio reader panicked"))),
-            None => Ok(()),
-        };
-        self.stop.store(false, Ordering::Relaxed);
-        result
+        self.feeder
+            .take()
+            .map_or(Ok(()), |feeder| stop_reader(&self.stop, feeder))
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
         if let Some(feeder) = self.feeder.take() {
-            let _ = feeder.join();
+            let _ = stop_reader(&self.stop, feeder);
         }
-        self.stop.store(false, Ordering::Relaxed);
     }
 }
 
@@ -573,7 +645,8 @@ impl Playback {
         stop: &Arc<AtomicBool>,
         seconds: f64,
     ) -> Result<Self> {
-        let format = reader::open(&tracks[index])?.format();
+        let track = tracks[index].clone();
+        let format = prepare_reader(stop, move || Ok(reader::open(&track)?.format()))?;
         if let Some(dsd) = format.dsd() {
             anyhow::ensure!(
                 dsd.rate.hz() > 0 && dsd.rate.hz() % 16 == 0,
@@ -583,18 +656,18 @@ impl Playback {
         }
         let sequence = Sequence::new(tracks, index, repeat);
         if target.stale && target.dac.is_none() {
-            target.restore_core_audio()?;
+            target.restore_core_audio(stop)?;
         }
         let carried_as_dop = match format.dsd() {
             // PCM is carried by locking the device to the file's own sample rate, which every
             // DAC that plays the rate at all can do.
             None => true,
-            Some(dsd) => target.carries_dop(dsd.rate)?,
+            Some(dsd) => target.carries_dop(dsd.rate, stop)?,
         };
         if carried_as_dop {
             // Core Audio cannot see a DAC this process is holding for native DSD, so a claim
             // carried over from an earlier track ends here.
-            target.restore_core_audio()?;
+            target.restore_core_audio(stop)?;
             let session = Session::open_retrying(&sequence, target, options, stop, seconds)?;
             return Ok(Self::CoreAudio(Box::new(session)));
         }
@@ -1000,33 +1073,136 @@ fn queue(
 mod tests {
     use crate::player::{SeekPosition, seek_to};
 
-    #[test]
-    fn failed_open_is_stopped_and_visible_through_the_actual_worker_barrier() {
+    fn offline_engine() -> crate::engine::Engine {
         use super::*;
-        use crate::engine::{Engine, State};
-        // This ID never reaches HAL. Opening the missing file fails before negotiation,
-        // and a stale target skips the idle volume lookup.
         let target = Target {
             device: Device(0),
             uid: "absent".into(),
             name: "absent".into(),
             query: None,
             dop_rates: vec![],
-            unprobed_rates: vec![],
+            unprobed_rates: None,
             probed_rates: vec![],
             dac: None,
             stale: true,
         };
-        let dir = crate::test_dir::tempdir().unwrap();
-        let track = TrackRef::file(dir.path().join("missing.dsf"));
-        let engine = Engine::spawn(
+        crate::engine::Engine::spawn(
             target,
             PlayOptions {
                 exclusive: true,
                 buffer_ms: 10,
                 buffer_frames: None,
             },
-        );
+        )
+    }
+
+    #[test]
+    fn stop_and_quit_interrupt_a_worker_reading_a_stalled_file() {
+        use super::*;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::mpsc::channel;
+        let dir = crate::test_dir::tempdir().unwrap();
+        for quit in [false, true] {
+            let path = dir
+                .path()
+                .join(if quit { "quit.flac" } else { "stop.flac" });
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+
+            let mut engine = offline_engine();
+            engine.load(vec![TrackRef::file(path.clone())], 0);
+            // Opening the write end succeeds only once the real media reader is present.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let writer = loop {
+                if let Ok(writer) = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&path)
+                {
+                    break writer;
+                }
+                assert!(Instant::now() < deadline, "reader did not open the FIFO");
+                thread::sleep(PARK);
+            };
+            let (send, done) = channel();
+            let worker = thread::spawn(move || {
+                if quit {
+                    engine.shutdown().unwrap();
+                } else {
+                    engine.stop();
+                    let state = engine.synchronized_status().unwrap();
+                    assert_eq!(state.state, crate::engine::State::Stopped);
+                    assert!(state.error.is_none());
+                    // A later Play gets a fresh token and reaches the reader.
+                    engine.load(vec![TrackRef::file("missing-after-stop.flac".into())], 0);
+                    assert!(
+                        engine
+                            .synchronized_status()
+                            .unwrap()
+                            .error
+                            .unwrap()
+                            .contains("missing-after-stop")
+                    );
+                }
+                send.send(()).unwrap();
+            });
+            let result = done.recv_timeout(Duration::from_secs(2));
+            drop(writer);
+            worker.join().unwrap();
+            result.expect("Stop/Quit waited for the blocked file");
+        }
+    }
+
+    #[test]
+    fn cancelling_prefill_releases_ownership_while_the_reader_is_still_blocked() {
+        use super::*;
+        use std::sync::mpsc::channel;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let token = cancel.clone();
+        let (unblock, blocked) = channel();
+        let (acquired, prefill) = channel();
+        let (exited, reader_exited) = channel();
+        let (release, released) = channel();
+        let owner = thread::spawn(move || {
+            let reader_stop = Arc::new(AtomicBool::new(false));
+            let stopped = reader_stop.clone();
+            let feeder = thread::spawn(move || {
+                blocked.recv().unwrap();
+                exited.send(stopped.load(Ordering::Acquire)).unwrap();
+                Ok(())
+            });
+            acquired.send(()).unwrap();
+            assert!(
+                wait_prefill(&token, || false)
+                    .unwrap_err()
+                    .is::<PlaybackCancelled>()
+            );
+            stop_reader(&reader_stop, feeder).unwrap();
+            release.send(()).unwrap();
+        });
+        prefill.recv().unwrap();
+        cancel.store(true, Ordering::Release);
+        let result = released.recv_timeout(Duration::from_secs(2));
+        unblock.send(()).unwrap();
+        owner.join().unwrap();
+        assert!(reader_exited.recv_timeout(Duration::from_secs(2)).unwrap());
+        result.expect("ownership was retained by the stalled feeder");
+    }
+
+    #[test]
+    fn failed_open_is_stopped_and_visible_through_the_actual_worker_barrier() {
+        use super::*;
+        use crate::engine::State;
+        // This ID never reaches HAL. Opening the missing file fails before negotiation,
+        // and a stale target skips the idle volume lookup.
+        let dir = crate::test_dir::tempdir().unwrap();
+        let track = TrackRef::file(dir.path().join("missing.dsf"));
+        let engine = offline_engine();
         engine.set_repeat(Repeat::Queue);
         engine.load(vec![track], 0);
         let failed = engine.synchronized_status().unwrap();

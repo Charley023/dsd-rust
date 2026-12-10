@@ -47,7 +47,7 @@ pub fn run(dir: PathBuf, device: Option<&str>, options: PlayOptions) -> Result<(
     let mut terminal = enter_terminal()?;
     let result = app.event_loop(&mut terminal);
     leave_terminal();
-    result
+    crate::player::with_handback(result, app.engine.shutdown())
 }
 
 impl App {

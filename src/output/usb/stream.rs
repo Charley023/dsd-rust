@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use rtrb::Consumer;
 use tracing::debug;
 
@@ -95,6 +95,7 @@ struct Engine {
     stop: Arc<AtomicBool>,
     running: bool,
     last_output: Instant,
+    last_feedback: Option<Instant>,
     max_packet: usize,
     failure: Arc<Mutex<Option<String>>>,
     feedback_updates: u64,
@@ -124,6 +125,21 @@ fn check_packet(status: sys::IOReturn, actual: u16, requested: u16) -> Result<()
         bail!("short USB output microframe: {actual} of {requested} bytes");
     }
     Ok(())
+}
+
+fn watchdog(now: Instant, output: Instant, feedback: Option<Instant>) -> Option<&'static str> {
+    let timeout = Duration::from_secs(2);
+    if now.duration_since(output) >= timeout {
+        return Some(
+            "native USB completions stopped; check the DAC connection and press Play to retry",
+        );
+    }
+    if feedback.is_some_and(|last| now.duration_since(last) >= timeout) {
+        return Some(
+            "native USB clock feedback stopped; check the DAC connection and press Play to retry",
+        );
+    }
+    None
 }
 
 impl Engine {
@@ -289,20 +305,18 @@ impl Engine {
         if let Some(feedback) = self.feedback.as_ref() {
             for index in 0..UFRAMES_PER_XFER {
                 // SAFETY: the frame list and its buffer both have UFRAMES_PER_XFER entries.
-                let (actual, raw) = unsafe {
-                    let frame = feedback.frames.add(index);
-                    let bytes = feedback.data.cast::<u8>().add(index * 4);
-                    (
-                        (*frame).frActCount,
-                        u32::from_le_bytes([*bytes, *bytes.add(1), *bytes.add(2), *bytes.add(3)]),
-                    )
-                };
-                if actual < 4 {
+                let frame = unsafe { &*feedback.frames.add(index) };
+                if !succeeded(frame.frStatus) || frame.frActCount != 4 {
                     continue;
                 }
+                let raw = unsafe {
+                    let bytes = feedback.data.cast::<u8>().add(index * 4);
+                    u32::from_le_bytes([*bytes, *bytes.add(1), *bytes.add(2), *bytes.add(3)])
+                };
                 let samples = f64::from(raw) / 65_536.0;
                 let ratio = samples / self.nominal;
                 if (MIN_RATIO..=MAX_RATIO).contains(&ratio) {
+                    self.last_feedback = Some(Instant::now());
                     self.samples = samples;
                     self.feedback_updates += 1;
                 }
@@ -462,12 +476,13 @@ pub struct NativeStream {
 impl NativeStream {
     /// Configure the DAC, allocate the transfer buffers, and start streaming.
     pub fn start(
-        held: Held,
+        claim: &mut Option<Held>,
         consumer: Consumer<u8>,
         channels: usize,
         dsd_rate: u32,
         state: Arc<PlaybackState>,
     ) -> Result<Self> {
+        let held = claim.as_ref().context("native USB claim is missing")?;
         let frame_rate = held.configure(dsd_rate)?;
         let (out_pipe, feedback_pipe) = held.pipes()?;
         let name = held.name.clone();
@@ -487,11 +502,13 @@ impl NativeStream {
         let thread_failure = Arc::clone(&failure);
         let thread_state = Arc::clone(&state);
         let thread_stop = Arc::clone(&stop);
+        // Keep the claim on the target through every fallible setup step.
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
         let engine = thread::Builder::new()
             .name("dsd-usb".to_owned())
             .spawn(move || {
                 run(
-                    held,
+                    receive.recv().expect("startup owns the native claim"),
                     consumer,
                     thread_state,
                     thread_failure,
@@ -503,6 +520,10 @@ impl NativeStream {
                     max_packet,
                 )
             })?;
+        if let Err(error) = send.send(claim.take().expect("checked above")) {
+            *claim = Some(error.0);
+            bail!("native USB worker exited before setup");
+        }
 
         Ok(Self {
             failure,
@@ -575,6 +596,7 @@ fn run(
         running: true,
         max_packet,
         last_output: Instant::now(),
+        last_feedback: feedback_pipe.map(|_| Instant::now()),
         failure,
         feedback_updates: 0,
         in_flight: AtomicUsize::new(0),
@@ -631,8 +653,9 @@ fn run(
 
         while engine.running && !stop.load(Ordering::Relaxed) {
             sys::CFRunLoopRunInMode(sys::kCFRunLoopDefaultMode, 0.05, 1);
-            if engine.last_output.elapsed() >= Duration::from_secs(2) {
-                engine.fail("native USB completions stopped; check the DAC connection and press Play to retry".into());
+            if let Some(reason) = watchdog(Instant::now(), engine.last_output, engine.last_feedback)
+            {
+                engine.fail(reason.into());
             }
         }
         engine.running = false;
@@ -740,6 +763,19 @@ unsafe fn destroy_slots(streaming: *mut *mut sys::IOUSBInterfaceInterface500, en
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn healthy_output_does_not_mask_a_stalled_explicit_feedback_endpoint() {
+        let start = Instant::now();
+        let now = start + Duration::from_secs(2);
+        assert!(
+            watchdog(now, now, Some(start))
+                .unwrap()
+                .contains("clock feedback")
+        );
+        assert!(watchdog(now, now, Some(now)).is_none());
+        assert!(watchdog(now, now, None).is_none());
+    }
+
     #[test]
     fn a_short_or_failed_usb_packet_is_never_acknowledged_as_played() {
         assert!(check_packet(0, 352, 352).is_ok());

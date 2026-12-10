@@ -164,17 +164,24 @@ fn play_all(files: &[PathBuf], device: Option<&str>, options: &PlayOptions) -> R
         playlist.extend(reader::tracks_of(file)?);
     }
 
-    let mut index = 0;
-    while index < playlist.len() {
-        let played = player::play(&playlist, index, &mut target, options, &stop);
-        // An interrupt can surface as an error from a half-opened device. The user asked to
-        // stop, so that is not worth reporting as a failure.
-        if interrupted.load(Ordering::Relaxed) {
-            break;
+    let playback = (|| {
+        let mut index = 0;
+        while index < playlist.len() {
+            let played = player::play(&playlist, index, &mut target, options, &stop);
+            // An interrupt can surface as an error from a half-opened device. The user asked to
+            // stop, so that is not worth reporting as a failure.
+            if interrupted.load(Ordering::Relaxed)
+                && !played
+                    .as_ref()
+                    .is_err_and(|error| error.is::<output::usb::device::HandbackFailure>())
+            {
+                break;
+            }
+            index = played?;
         }
-        index = played?;
-    }
-    Ok(())
+        Ok(())
+    })();
+    player::with_handback(playback, target.release_dac())
 }
 
 fn show_devices(formats: bool) -> Result<()> {

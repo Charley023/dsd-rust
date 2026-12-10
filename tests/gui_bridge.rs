@@ -33,6 +33,23 @@ fn bridge_negotiates_recovers_from_errors_and_exits_on_eof_or_quit() {
             output.read_line(&mut response).unwrap();
             assert!(response.starts_with(expected), "{command}: {response}");
         }
+        for action in ["PLAY", "START"] {
+            writeln!(input, "{action}\tmissing-device-uid-for-regression\t0").unwrap();
+            let mut error = String::new();
+            output.read_line(&mut error).unwrap();
+            let message = error
+                .strip_prefix("ERROR\t")
+                .unwrap()
+                .trim_end_matches('\n');
+            assert!(!message.is_empty());
+            writeln!(input, "DIAGNOSTICS").unwrap();
+            let mut diagnostic = String::new();
+            output.read_line(&mut diagnostic).unwrap();
+            assert_eq!(
+                diagnostic,
+                format!("DIAGNOSTICS\t1\tstate\tstopped\terror\t{message}\n")
+            );
+        }
         if quit {
             writeln!(input, "QUIT").unwrap();
             let mut bye = String::new();

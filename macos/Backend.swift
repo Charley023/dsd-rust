@@ -68,13 +68,23 @@ final class Backend: @unchecked Sendable {
         return reply
     }
 
-    func shutdown() async {
+    @discardableResult
+    func shutdown() async -> String? {
         await withCheckedContinuation { continuation in
             queue.async {
+                guard !self.closed else { continuation.resume(returning: nil); return }
+                var failure: String?
+                if self.process.isRunning {
+                    do {
+                        guard try self.exchange(["QUIT"]) == ["BYE"] else {
+                            throw BridgeError.message("Unexpected response while releasing the output.")
+                        }
+                    } catch { failure = error.localizedDescription }
+                }
                 self.closed = true
-                try? self.input.fileHandleForWriting.close() // EOF makes Rust drop and join the worker
+                try? self.input.fileHandleForWriting.close()
                 if self.process.isRunning { self.process.waitUntilExit() }
-                continuation.resume()
+                continuation.resume(returning: failure)
             }
         }
     }
