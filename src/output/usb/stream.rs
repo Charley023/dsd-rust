@@ -23,10 +23,11 @@ use crate::output::usb::sys;
 
 /// Microframes per transfer: 4 ms of audio.
 const UFRAMES_PER_XFER: usize = 32;
-/// Transfers in flight, so 32 ms of scheduling headroom.
-const NUM_SLOTS: usize = 8;
+/// Keep 48 ms of output scheduled to absorb brief delays in callback delivery.
+const NUM_SLOTS: usize = 12;
 /// High-speed USB divides each 1 ms bus frame into 8 microframes.
 const UFRAMES_PER_MS: u64 = 8;
+const TRANSFER_MS: u64 = UFRAMES_PER_XFER as u64 / UFRAMES_PER_MS;
 /// Schedule the first transfer this many bus frames ahead of now.
 const START_LEAD: u64 = 10;
 
@@ -95,10 +96,12 @@ struct Engine {
     stop: Arc<AtomicBool>,
     running: bool,
     last_output: Instant,
+    last_output_gap: Duration,
     last_feedback: Option<Instant>,
     max_packet: usize,
     failure: Arc<Mutex<Option<String>>>,
     feedback_updates: u64,
+    feedback_rejections: u64,
     /// Transfers IOKit has taken and not yet completed. Their buffers and this engine have
     /// to outlive every one of them, so nothing is freed while this is above zero.
     ///
@@ -109,12 +112,47 @@ struct Engine {
 }
 
 fn usb_error(stage: &str, code: sys::IOReturn) -> String {
+    if code == sys::kIOReturnIsoTooOld {
+        return format!(
+            "Missed USB deadline during {stage} (IOReturn 0x{code:08x}). Resume or restart playback."
+        );
+    }
     let reason = match code as u32 {
         0xe00002c0 | 0xe00002d7 | 0xe00002d9 => "DAC disconnected or offline",
         _ if code == sys::kIOReturnUnderrun => "USB underrun",
         _ => "USB transfer failure",
     };
     format!("{reason} during {stage} (IOReturn 0x{code:08x}); press Play to retry")
+}
+
+/// A rejected write can only be retried at its original frame. An expired
+/// frame cannot become valid again, and moving audio forward would leave a gap.
+fn schedule_output(
+    frame: u64,
+    mut submit: impl FnMut(u64) -> sys::IOReturn,
+) -> Result<u64, sys::IOReturn> {
+    let mut result = submit(frame);
+    for _ in 1..SUBMIT_ATTEMPTS {
+        if succeeded(result) || result == sys::kIOReturnIsoTooOld {
+            break;
+        }
+        result = submit(frame);
+    }
+    if succeeded(result) {
+        Ok(frame + TRANSFER_MS)
+    } else {
+        Err(result)
+    }
+}
+
+/// There is only one outstanding clock read. By the time its callback runs
+/// the next nominal frame may have passed. Feedback contains no audio payload.
+fn feedback_start(planned: u64, now: u64) -> u64 {
+    if planned <= now + 2 {
+        now + START_LEAD / 2
+    } else {
+        planned
+    }
 }
 
 fn check_packet(status: sys::IOReturn, actual: u16, requested: u16) -> Result<()> {
@@ -238,33 +276,34 @@ impl Engine {
             engine: ptr::from_mut(self),
             slot,
         }));
-        let mut last = 0;
-        for _ in 0..SUBMIT_ATTEMPTS {
+        let scheduled = schedule_output(self.next_frame, |frame| {
             // SAFETY: the interface is held open and the buffers outlive the transfer.
-            let result = unsafe {
+            unsafe {
                 call!(
                     self.streaming,
                     LowLatencyWriteIsochPipeAsync,
                     self.out_pipe,
                     self.slots[slot].data,
-                    self.next_frame,
+                    frame,
                     UFRAMES_PER_XFER as u32,
                     0,
                     self.slots[slot].frames,
                     Some(on_complete),
                     token.cast::<c_void>(),
                 )
-            };
-            if succeeded(result) {
-                self.next_frame += UFRAMES_PER_XFER as u64 / UFRAMES_PER_MS;
-                self.in_flight.fetch_add(1, Ordering::Relaxed);
-                return;
             }
-            last = result;
+        });
+        match scheduled {
+            Ok(next) => {
+                self.next_frame = next;
+                self.in_flight.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(code) => {
+                // SAFETY: no callback will fire for a transfer that never started.
+                drop(unsafe { Box::from_raw(token) });
+                self.fail(usb_error("output scheduling", code));
+            }
         }
-        // SAFETY: no callback will fire for a transfer that never started.
-        drop(unsafe { Box::from_raw(token) });
-        self.fail(usb_error("output scheduling", last));
     }
 
     fn on_complete(&mut self, slot: usize, result: sys::IOReturn) {
@@ -288,7 +327,9 @@ impl Engine {
         self.state
             .frames_played
             .fetch_add(self.slots[slot].audio_frames, Ordering::Relaxed);
-        self.last_output = Instant::now();
+        let now = Instant::now();
+        self.last_output_gap = now.duration_since(self.last_output);
+        self.last_output = now;
         self.submit(slot);
     }
 
@@ -338,6 +379,9 @@ impl Engine {
         let (data, frames) = (feedback.data, feedback.frames);
 
         for _ in 0..SUBMIT_ATTEMPTS {
+            if let Some(now) = self.bus_frame() {
+                self.feedback_frame = feedback_start(self.feedback_frame, now);
+            }
             for index in 0..UFRAMES_PER_XFER {
                 // SAFETY: `frames` has UFRAMES_PER_XFER entries.
                 unsafe {
@@ -367,14 +411,13 @@ impl Engine {
                 )
             };
             if succeeded(result) {
-                self.feedback_frame += UFRAMES_PER_XFER as u64 / UFRAMES_PER_MS;
+                self.feedback_frame += TRANSFER_MS;
                 self.in_flight.fetch_add(1, Ordering::Relaxed);
                 return;
             }
             // SAFETY: no callback fires for a transfer that never started.
             drop(unsafe { Box::from_raw(token) });
-            self.feedback_frame = 0;
-            self.resync_feedback();
+            self.feedback_rejections += 1;
         }
         self.fail("USB feedback endpoint stopped accepting transfers".into());
     }
@@ -392,14 +435,6 @@ impl Engine {
             )
         };
         succeeded(result).then_some(frame)
-    }
-
-    fn resync_feedback(&mut self) {
-        if let Some(now) = self.bus_frame()
-            && self.feedback_frame <= now + 2
-        {
-            self.feedback_frame = now + START_LEAD / 2;
-        }
     }
 
     fn transfer_returned(&self) {
@@ -596,9 +631,11 @@ fn run(
         running: true,
         max_packet,
         last_output: Instant::now(),
+        last_output_gap: Duration::ZERO,
         last_feedback: feedback_pipe.map(|_| Instant::now()),
         failure,
         feedback_updates: 0,
+        feedback_rejections: 0,
         in_flight: AtomicUsize::new(0),
     });
 
@@ -657,6 +694,18 @@ fn run(
             {
                 engine.fail(reason.into());
             }
+        }
+        if !engine.running && !stop.load(Ordering::Relaxed) {
+            // Capture timing after leaving the callback, before resetting the interface.
+            tracing::warn!(
+                "USB next_output_frame={} bus_frame={:?} last_completion_gap_us={} window_ms={} feedback_rejections={} feedback_updates={}",
+                engine.next_frame,
+                engine.bus_frame(),
+                engine.last_output_gap.as_micros(),
+                NUM_SLOTS as u64 * TRANSFER_MS,
+                engine.feedback_rejections,
+                engine.feedback_updates
+            );
         }
         engine.running = false;
         // Take back every transfer still on the wire and let its completion land. Freeing
@@ -763,6 +812,60 @@ unsafe fn destroy_slots(streaming: *mut *mut sys::IOUSBInterfaceInterface500, en
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_feedback_moves_ahead_without_moving_the_audio_timeline() {
+        let mut audio = 1000;
+        let mut feedback = audio;
+        let mut sent = Vec::new();
+        for slot in 0..NUM_SLOTS {
+            audio = schedule_output(audio, |frame| {
+                sent.push(frame);
+                0
+            })
+            .unwrap();
+            assert_eq!(audio, 1000 + (slot as u64 + 1) * 4);
+        }
+        // The callback arrives after the old 32 ms window has passed.
+        let now = 1036;
+        feedback = feedback_start(feedback + TRANSFER_MS, now);
+        assert!(feedback > now);
+        assert_eq!(feedback_start(feedback, now), feedback);
+        assert!(audio > now);
+        schedule_output(audio, |frame| {
+            sent.push(frame);
+            0
+        })
+        .unwrap();
+        assert!(sent.windows(2).all(|pair| pair[1] == pair[0] + 4));
+    }
+
+    #[test]
+    fn expired_output_fails_once_without_rescheduling_the_payload() {
+        let mut attempts = Vec::new();
+        let error = schedule_output(1234, |frame| {
+            attempts.push(frame);
+            0xe00002ee_u32 as i32
+        })
+        .unwrap_err();
+        assert_eq!(attempts, [1234]);
+        let message = usb_error("output scheduling", error);
+        assert!(message.contains("Missed USB deadline") && message.contains("0xe00002ee"));
+        assert!(message.contains("Resume"));
+    }
+
+    #[test]
+    fn transient_rejection_retries_only_at_the_same_frame() {
+        let mut attempts = Vec::new();
+        let next = schedule_output(120, |frame| {
+            attempts.push(frame);
+            if attempts.len() == 1 { -1 } else { 0 }
+        })
+        .unwrap();
+        assert_eq!(attempts, [120, 120]);
+        assert_eq!(next, 124);
+    }
+
     #[test]
     fn healthy_output_does_not_mask_a_stalled_explicit_feedback_endpoint() {
         let start = Instant::now();

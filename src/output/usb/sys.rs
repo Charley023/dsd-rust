@@ -14,6 +14,7 @@ include!(concat!(env!("OUT_DIR"), "/usb_sys.rs"));
 /// `IOReturn.h` builds its codes from macros bindgen cannot evaluate:
 /// `iokit_common_err(x)` is `err_system(0x38) | err_sub(0) | x`, so `0xE0000000 | x`.
 pub const kIOReturnUnderrun: IOReturn = 0xE000_02E7_u32 as IOReturn;
+pub const kIOReturnIsoTooOld: IOReturn = 0xE000_02EE_u32 as IOReturn;
 
 /// UUID byte values copied from `IOKit.framework/Headers/usb/IOUSBLib.h` and
 /// `IOKit.framework/Headers/IOCFPlugIn.h`.

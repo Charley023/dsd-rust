@@ -97,7 +97,16 @@ pub(crate) fn stop_reader(stop: &AtomicBool, handle: thread::JoinHandle<Result<(
 /// Keep the initiating error as well as any error returning the DAC to macOS.
 pub(crate) fn with_handback<T>(result: Result<T>, release: Result<()>) -> Result<T> {
     match (result, release) {
-        (Err(error), Err(handback)) => Err(handback.context(format!("{error:#}"))),
+        (Err(error), Err(handback)) => {
+            // The watchdog and the session join can both report the same USB
+            // failure. Keep any additional release error and its concrete type.
+            let message = format!("{error:#}");
+            if handback.to_string() == message {
+                Err(handback)
+            } else {
+                Err(handback.context(message))
+            }
+        }
         (_, Err(error)) | (Err(error), _) => Err(error),
         (Ok(value), Ok(())) => Ok(value),
     }
@@ -1077,6 +1086,21 @@ fn queue(
 #[cfg(test)]
 mod tests {
     use crate::player::{SeekPosition, seek_to};
+
+    #[test]
+    fn repeated_stream_failure_preserves_a_distinct_handback_failure() {
+        use crate::output::usb::device::HandbackFailure;
+        let failure = || Err::<(), _>(anyhow::anyhow!("Missed USB deadline"));
+        let once = super::with_handback(failure(), failure()).unwrap_err();
+        assert_eq!(format!("{once:#}"), "Missed USB deadline");
+        let cleanup = super::with_handback(
+            failure(),
+            Err(HandbackFailure("release failed".into()).into()),
+        );
+        let both = super::with_handback(failure(), cleanup).unwrap_err();
+        assert_eq!(format!("{both:#}"), "Missed USB deadline: release failed");
+        assert!(both.is::<HandbackFailure>());
+    }
 
     fn offline_engine() -> crate::engine::Engine {
         use super::*;

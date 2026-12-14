@@ -23,6 +23,12 @@ The Rust tests exercise error reports, permissions, retention, panic capture, gr
 3. During the RU7 unplug test below, compare the newest report with the source and transport shown before unplugging. Look for the last known track, device, carrier, queue and underrun counts, and failure reason. Confirm a subsequent clean Quit leaves the report intact.
 4. If an unexpected exit occurs, reopen the player and check for a recovered report. For native crash details also check macOS DiagnosticReports for the same time and process. Review any paths or device identifiers before sharing.
 
+## Native USB deadline regression
+
+1. Reopen the rebuilt app and select Cayin RU7 Playback. If **Resume at 7:14** is still available, use it and verify the source shows stereo DSD256 with native DSD at 352800 Hz.
+2. Start the same album from the beginning and let it run through the previous stopping point and into the next movement. Continue for at least 20 minutes. Check continuity, the RU7 display and the underrun count. Test pause, resume, a seek, Stop and release to another player.
+3. If another deadline is missed, check for a single message and save the latest report. Compare `next_output_frame` with `bus_frame` sampled after the error. Note `last_completion_gap_us`, `feedback_rejections` and `feedback_updates`. Record the local time and whether the Mac was waking or the output changed. Playback should remain stopped until explicitly restarted.
+
 ## Manual application and hardware checks
 
 1. Launch the rebuilt DSD Player. Check that the window and file picker use dark appearance. Create a temporary playlist and drag in a tagged DSF album, a FLAC with artwork, a SACD image with a local cover, and a cue sheet if available. Verify titles and any composer, conductor, work, and movement tags the files actually carry. To check an older playlist, use **Refresh playlist metadata** from its menu.
