@@ -25,9 +25,10 @@ The Rust tests exercise error reports, permissions, retention, panic capture, gr
 
 ## Native USB deadline regression
 
-1. Reopen the rebuilt app and select Cayin RU7 Playback. If **Resume at 7:14** is still available, use it and verify the source shows stereo DSD256 with native DSD at 352800 Hz.
-2. Start the same album from the beginning and let it run through the previous stopping point and into the next movement. Continue for at least 20 minutes. Check continuity, the RU7 display and the underrun count. Test pause, resume, a seek, Stop and release to another player.
-3. If another deadline is missed, check for a single message and save the latest report. Compare `next_output_frame` with `bus_frame` sampled after the error. Note `last_completion_gap_us`, `feedback_rejections` and `feedback_updates`. Record the local time and whether the Mac was waking or the output changed. Playback should remain stopped until explicitly restarted.
+1. Quit the old app and open the rebuilt DSD Player. Select Cayin RU7 Playback. Use **Resume at 1:58** if still available, or start track 4 of the same album. Confirm stereo DSD256 and native DSD at 352800 Hz.
+2. Let the display turn off during playback while the Mac stays awake, then wake the display. Repeat three times without pausing playback. Note the local times, sound, RU7 indication and underrun counter. Check that the elapsed time keeps advancing and no new error report appears.
+3. Play the album for at least 20 minutes, including a natural transition. Check pause, seek, resume, Stop and handoff to another player. Up to 128 ms of submitted audio can still play after a manual control change.
+4. If another deadline is missed, save the newest report from **Help → Show Diagnostic Logs in Finder**. Verify `window_ms=128` and compare `next_output_frame` with `bus_frame` sampled after the error. Note `last_completion_gap_us`, `feedback_rejections` and `feedback_updates`. Record any display or device changes. Playback should remain stopped until explicitly restarted.
 
 ## Manual application and hardware checks
 

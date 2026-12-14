@@ -76,7 +76,7 @@ dsd-rust tui ~/Music                   # browse, play, and watch the transport
 ```
 
 `play` options: `--shared` leaves the device available to other apps, `--buffer-ms`
-sizes the queue between the reader and the audio callback (default 500), and
+sizes the reader queue (500 ms by default, at least 136 ms for native USB), and
 `--buffer-frames` overrides the device IO buffer size. Both `--shared` and
 `--buffer-frames` are Core Audio settings: a file that has to go over native DSD is
 refused under `--shared`, because that path claims the DAC outright.

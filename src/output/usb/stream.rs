@@ -23,11 +23,14 @@ use crate::output::usb::sys;
 
 /// Microframes per transfer: 4 ms of audio.
 const UFRAMES_PER_XFER: usize = 32;
-/// Keep 48 ms of output scheduled to absorb brief delays in callback delivery.
-const NUM_SLOTS: usize = 12;
+/// Cover the observed 90 ms completion gap with room for callback catch-up.
+const NUM_SLOTS: usize = 32;
 /// High-speed USB divides each 1 ms bus frame into 8 microframes.
 const UFRAMES_PER_MS: u64 = 8;
 const TRANSFER_MS: u64 = UFRAMES_PER_XFER as u64 / UFRAMES_PER_MS;
+pub(super) const WINDOW_MS: u64 = NUM_SLOTS as u64 * TRANSFER_MS;
+/// Fill the entire initial schedule plus two transfers for the reader to refill.
+pub(super) const PREFILL_MS: u64 = WINDOW_MS + 2 * TRANSFER_MS;
 /// Schedule the first transfer this many bus frames ahead of now.
 const START_LEAD: u64 = 10;
 
@@ -596,6 +599,12 @@ impl Drop for NativeStream {
     }
 }
 
+fn request_usb_qos() -> i32 {
+    // SAFETY: this affects only the calling thread. The relative priority is
+    // the default for this class. The thread exits when its native stream ends.
+    unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0) }
+}
+
 /// The engine thread: owns the run loop and the buffers, and holds the DAC until it returns
 /// it to whoever stopped the stream.
 #[allow(clippy::too_many_arguments)]
@@ -611,6 +620,10 @@ fn run(
     nominal: f64,
     max_packet: usize,
 ) -> Held {
+    let qos_error = request_usb_qos();
+    if qos_error != 0 {
+        tracing::warn!("Could not set native USB thread QoS (error {qos_error})");
+    }
     let streaming = held.streaming();
     let mut engine = Box::new(Engine {
         held: Some(held),
@@ -702,7 +715,7 @@ fn run(
                 engine.next_frame,
                 engine.bus_frame(),
                 engine.last_output_gap.as_micros(),
-                NUM_SLOTS as u64 * TRANSFER_MS,
+                WINDOW_MS,
                 engine.feedback_rejections,
                 engine.feedback_updates
             );
@@ -812,6 +825,44 @@ unsafe fn destroy_slots(streaming: *mut *mut sys::IOUSBInterfaceInterface500, en
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_worker_can_request_user_initiated_qos() {
+        assert_eq!(thread::spawn(request_usb_qos).join().unwrap(), 0);
+    }
+
+    #[test]
+    fn display_wake_gap_keeps_consecutive_audio_slots_ahead_of_the_bus() {
+        // The RU7 report measured 89,713 us between callbacks. At the previous
+        // 48 ms depth the next requested frame was already 41 ms in the past.
+        let gap_us = 89_713;
+        let previous = 7_709_382 - 48;
+        let bus = previous + gap_us / 1000;
+        assert_eq!(bus, 7_709_423);
+        let mut sent = Vec::new();
+        let mut next = previous;
+        for _ in 0..NUM_SLOTS {
+            next = schedule_output(next, |frame| {
+                sent.push(frame);
+                0
+            })
+            .unwrap();
+        }
+        // Refill every completed slot on the delayed run loop. Allow another
+        // millisecond per callback while catching up, without changing frames.
+        for i in 0..gap_us / (TRANSFER_MS * 1000) {
+            next = schedule_output(next, |frame| {
+                if frame <= bus + i {
+                    return sys::kIOReturnIsoTooOld;
+                }
+                sent.push(frame);
+                0
+            })
+            .expect("audio transfer expired during the measured wake delay");
+        }
+        assert_eq!(sent.len(), NUM_SLOTS + 22);
+        assert!(sent.windows(2).all(|pair| pair[1] == pair[0] + 4));
+    }
 
     #[test]
     fn late_feedback_moves_ahead_without_moving_the_audio_timeline() {

@@ -17,7 +17,7 @@ use crate::native;
 use crate::output::stream::PlaybackState;
 use crate::output::usb::descriptors::NativeDsd;
 use crate::output::usb::device::{Dac, Held};
-use crate::output::usb::stream::NativeStream;
+use crate::output::usb::stream::{NativeStream, PREFILL_MS};
 use crate::player::{DeviceInfo, PARK, PREFILL_TIMEOUT, Progress, SeekPosition, Target, seek_to};
 use crate::reader::DsdSource;
 use crate::sequence::Sequence;
@@ -26,6 +26,16 @@ use crate::sequence::Sequence;
 const TAIL: Duration = Duration::from_millis(150);
 /// Smallest ring worth having, whatever `--buffer-ms` says.
 const MIN_RING: usize = 1 << 16;
+
+fn minimum_prefill(rate: u32) -> u64 {
+    (u64::from(rate) * PREFILL_MS).div_ceil(1000)
+}
+
+fn ring_frames(rate: u32, frame_bytes: usize, buffer_ms: u32) -> u64 {
+    (u64::from(rate) * u64::from(buffer_ms) / 1000)
+        .max(minimum_prefill(rate))
+        .max(MIN_RING.div_ceil(frame_bytes) as u64)
+}
 
 #[derive(Debug, Default)]
 struct FeedState {
@@ -222,15 +232,14 @@ impl NativeSession {
         let dsd_rate = format.rate.hz();
 
         let frame_bytes = native::frame_bytes(channels);
-        let capacity =
-            (format.rate.native_frame_rate() as usize * frame_bytes * buffer_ms as usize / 1000)
-                .max(MIN_RING);
-        let (producer, consumer) = RingBuffer::<u8>::new(capacity);
+        let frame_rate = format.rate.native_frame_rate();
+        let queue_frames = ring_frames(frame_rate, frame_bytes, buffer_ms);
+        let (producer, consumer) = RingBuffer::<u8>::new(queue_frames as usize * frame_bytes);
 
         let info = NativeInfo {
             name: target.name.clone(),
             format,
-            frame_rate: format.rate.native_frame_rate(),
+            frame_rate,
             bytes_per_channel: source.total_bytes_per_channel(),
         };
 
@@ -245,7 +254,7 @@ impl NativeSession {
         let feeder = Feeder::spawn(Arc::clone(&source), producer, Arc::clone(&feed));
 
         // Prefill before taking the device, so the first transfers carry music.
-        let prefill = (capacity / frame_bytes / 2) as u64;
+        let prefill = (queue_frames / 2).max(minimum_prefill(frame_rate));
         crate::player::wait_prefill(stop, || {
             feed.frames_written.load(Ordering::Relaxed) >= initial_frame.saturating_add(prefill)
                 || feed.finished.load(Ordering::Relaxed)
@@ -293,7 +302,7 @@ impl NativeSession {
             feeder,
             feed,
             state,
-            queue_frames: (capacity / frame_bytes) as u64,
+            queue_frames,
             info,
         })
     }
@@ -345,7 +354,8 @@ impl NativeSession {
     /// an underrun. Bounded, because a seek to the end of the file never fills the queue.
     fn await_prefill(&self) {
         let deadline = Instant::now() + PREFILL_TIMEOUT;
-        while self.progress().queued_frames < self.queue_frames / 4
+        let prefill = (self.queue_frames / 4).max(minimum_prefill(self.info.frame_rate));
+        while self.progress().queued_frames < prefill
             && !self.feed.finished.load(Ordering::Relaxed)
             && Instant::now() < deadline
         {
@@ -530,6 +540,19 @@ fn queue(
 mod tests {
     use crate::dsd::{DsdFormat, DsdRate};
     use crate::output::usb::session::NativeInfo;
+
+    #[test]
+    fn short_native_buffers_can_prefill_the_entire_usb_window() {
+        use super::{TAIL, minimum_prefill, ring_frames};
+        use crate::output::usb::stream::WINDOW_MS;
+        for rate in [88_200, 176_400, 352_800, 705_600] {
+            let minimum = minimum_prefill(rate);
+            assert!(minimum > (u64::from(rate) * WINDOW_MS).div_ceil(1000));
+            assert!(ring_frames(rate, 8, 20) >= minimum);
+            assert_eq!(ring_frames(rate, 8, 500), u64::from(rate) / 2);
+        }
+        assert!(TAIL.as_millis() > u128::from(WINDOW_MS));
+    }
 
     fn info(bytes_per_channel: u64) -> NativeInfo {
         NativeInfo {
