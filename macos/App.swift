@@ -39,6 +39,13 @@ struct DSDPlayerApp: App {
             PlayerWindow(player: delegate.player)
         }
         .defaultSize(width: 940, height: 580)
+        .commands {
+            CommandGroup(after: .help) {
+                Button("Show Diagnostic Logs in Finder") {
+                    NSWorkspace.shared.open(Backend.logDirectory)
+                }
+            }
+        }
     }
 }
 

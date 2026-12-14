@@ -331,6 +331,7 @@ impl Bridge {
                 if self.engine.is_none() || self.uid != *uid {
                     self.shutdown()
                         .inspect_err(|e| self.acquisition_error = Some(format!("{e:#}")))?;
+                    crate::diagnostics::opening(&self.tracks[index], index, uid);
                     let target = (|| -> Result<Target> {
                         ensure!(!uid.is_empty(), "Select an output device first");
                         let target = Target::resolve(Some(uid))?;
@@ -509,6 +510,7 @@ pub fn run() -> Result<()> {
         let line = line?;
         if line == "QUIT" {
             if let Err(error) = bridge.shutdown() {
+                crate::diagnostics::report("shutdown", &format!("{error:#}"));
                 writeln!(output, "ERROR\t{}", encode(&format!("{error:#}")))?;
             } else {
                 writeln!(output, "BYE")?;
@@ -527,27 +529,45 @@ pub fn run() -> Result<()> {
             Ok::<_, anyhow::Error>(response)
         })()
         .unwrap_or_else(|err| {
+            let action = line.split('\t').next().unwrap_or_default();
+            let mut message = format!("{err:#}");
             // A failed request must never strand an active device claim.
             if !matches!(
-                line.split('\t').next(),
-                Some(
-                    "IMPORT"
-                        | "IMPORT_DETAIL"
-                        | "DETAILS"
-                        | "MEDIA_RATE"
-                        | "SOURCE"
-                        | "ARTWORK"
-                        | "QUEUE"
-                        | "NEXT"
-                )
+                action,
+                "IMPORT"
+                    | "IMPORT_DETAIL"
+                    | "DETAILS"
+                    | "MEDIA_RATE"
+                    | "SOURCE"
+                    | "ARTWORK"
+                    | "QUEUE"
+                    | "NEXT"
+            ) && let Err(handback) = bridge.shutdown()
+            {
+                message = format!("{message}: {handback:#}");
+                bridge.acquisition_error = Some(message.clone());
+                crate::diagnostics::report("shutdown", &message);
+            } else if matches!(
+                action,
+                "START"
+                    | "PLAY"
+                    | "START_STATUS"
+                    | "OPEN"
+                    | "STATUS"
+                    | "PAUSE"
+                    | "STOP"
+                    | "SEEK"
+                    | "SEEK_AT"
+                    | "NEXT"
+                    | "QUEUE"
+                    | "REPEAT"
             ) {
-                if let Err(handback) = bridge.shutdown() {
-                    let combined = format!("{err:#}: {handback:#}");
-                    bridge.acquisition_error = Some(combined.clone());
-                    return vec!["ERROR".into(), combined];
+                crate::diagnostics::report("command", &format!("{action}: {message}"));
+                if bridge.engine.is_none() {
+                    crate::diagnostics::stopped();
                 }
             }
-            vec!["ERROR".into(), format!("{err:#}")]
+            vec!["ERROR".into(), message]
         });
         writeln!(
             output,
@@ -560,7 +580,14 @@ pub fn run() -> Result<()> {
         )?;
         output.flush()?;
     }
-    bridge.shutdown()
+    let shutdown = bridge.shutdown();
+    if std::env::var_os("DSD_PLAYER_GUI_PID").is_some() {
+        crate::diagnostics::report(
+            "unexpected-exit",
+            "The macOS app closed its connection without sending QUIT",
+        );
+    }
+    shutdown
 }
 
 #[cfg(test)]

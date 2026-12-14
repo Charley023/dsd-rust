@@ -14,6 +14,15 @@ shasum -a 256 target/release/dsd-rust
 
 The existing SACD DST decoder triggers `clippy::needless_range_loop` in a strict run on Rust 1.100. Compare the baseline executable hash with the value in [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md). Use the GUI build's bundled helper when checking new behavior.
 
+## Automatic diagnostics
+
+The Rust tests exercise error reports, permissions, retention, panic capture, grouped underruns, clean shutdown, managed EOF, concurrent sessions and recovery after a killed helper. The Swift checks use a disposable helper that kills only itself and a missing helper executable. These fixtures write to temporary folders.
+
+1. Open the rebuilt app and choose **Help → Show Diagnostic Logs in Finder**. Check the newest report time. A live `.pending` file is expected. Quit normally and verify the pending file disappears without creating a failure report.
+2. Add a disposable copy of a recording to a test playlist, then rename the copy in Finder. Press Play on that entry. Check the newest `.log` for the file name, attempted device, time and error. Restore the name. This check fails before audio output begins.
+3. During the RU7 unplug test below, compare the newest report with the source and transport shown before unplugging. Look for the last known track, device, carrier, queue and underrun counts, and failure reason. Confirm a subsequent clean Quit leaves the report intact.
+4. If an unexpected exit occurs, reopen the player and check for a recovered report. For native crash details also check macOS DiagnosticReports for the same time and process. Review any paths or device identifiers before sharing.
+
 ## Manual application and hardware checks
 
 1. Launch the rebuilt DSD Player. Check that the window and file picker use dark appearance. Create a temporary playlist and drag in a tagged DSF album, a FLAC with artwork, a SACD image with a local cover, and a cue sheet if available. Verify titles and any composer, conductor, work, and movement tags the files actually carry. To check an older playlist, use **Refresh playlist metadata** from its menu.

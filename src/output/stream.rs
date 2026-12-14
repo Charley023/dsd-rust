@@ -12,7 +12,7 @@ use coreaudio_sys::{
     kAudioFormatLinearPCM,
 };
 use rtrb::Consumer;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use crate::dop::{self, Marker, SILENCE_PAYLOAD};
 use crate::output::encoding::Encoding;
@@ -518,7 +518,10 @@ impl Output {
         }
         let status = unsafe { AudioDeviceStop(self.device.0, self.proc_id) };
         if status != 0 {
-            warn!("AudioDeviceStop failed: {}", hal::status_text(status));
+            crate::diagnostics::output_error(format!(
+                "AudioDeviceStop failed: {}",
+                hal::status_text(status)
+            ));
         }
         self.running = false;
     }
@@ -567,7 +570,7 @@ fn restore(reclaim: &Reclaim) {
     // Wait for the restore to land: leaving a reconfiguration in flight makes the next
     // track's format change fail with EAGAIN.
     if let Err(error) = reclaim.stream.set_physical_format(&reclaim.format) {
-        warn!("could not restore the stream format: {error}");
+        crate::diagnostics::output_error(format!("could not restore the stream format: {error}"));
     } else if let Err(error) = wait_layout(
         || reclaim.stream.physical_format(),
         &reclaim.format,
@@ -586,17 +589,17 @@ fn restore(reclaim: &Reclaim) {
     if let Some(frames) = reclaim.buffer
         && let Err(error) = reclaim.device.set_buffer_frame_size(frames)
     {
-        warn!("could not restore buffer size: {error}");
+        crate::diagnostics::output_error(format!("could not restore buffer size: {error}"));
     }
     if reclaim.restore_mixing
         && let Err(error) = reclaim.device.set_mixing(true)
     {
-        warn!("could not re-enable mixing: {error}");
+        crate::diagnostics::output_error(format!("could not re-enable mixing: {error}"));
     }
     if reclaim.hogged
         && let Err(error) = reclaim.device.set_hog_mode(-1)
     {
-        warn!("could not release exclusive access: {error}");
+        crate::diagnostics::output_error(format!("could not release exclusive access: {error}"));
     }
     // Claiming a device moves the system output elsewhere, and macOS does not move it back.
     let moved_away = reclaim.was_default_output

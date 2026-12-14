@@ -9,6 +9,38 @@ enum BridgeError: LocalizedError {
 
 /// One outstanding request per pipe. Blocking reads and device acquisition stay off the UI thread.
 final class Backend: @unchecked Sendable {
+    static let logDirectory: URL = {
+        if let path = ProcessInfo.processInfo.environment["DSD_PLAYER_LOG_DIR"] {
+            return URL(fileURLWithPath: path, isDirectory: true)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/DSD Player", isDirectory: true)
+    }()
+
+    private static func saveReport(_ event: String, pid: Int32, details: Data) -> Bool {
+        let now = Date()
+        let report = logDirectory.appendingPathComponent("DSD-\(Int64(now.timeIntervalSince1970 * 1000))-\(pid)-\(event).log")
+        var data = Data("Event = helper \(event)\nUTC = \(now.ISO8601Format())\nPID = \(pid)\n".utf8)
+        data.append(details)
+        return FileManager.default.createFile(atPath: report.path, contents: data, attributes: [.posixPermissions: 0o600])
+    }
+
+    // The helper writes its own errors. A fatal signal can interrupt it before
+    // it has a chance to report, so preserve its last complete snapshot here.
+    private static func helperExited(_ process: Process) {
+        let pid = process.processIdentifier
+        let pending = logDirectory.appendingPathComponent("session-\(pid).pending")
+        let signal = process.terminationReason == .uncaughtSignal
+        guard signal || process.terminationStatus != 0 else { return }
+        let files = FileManager.default
+        let snapshot = files.contents(atPath: pending.path)
+        guard signal || snapshot != nil else { return } // handled error, already logged
+        let event = "\(signal ? "signal" : "exit")-\(process.terminationStatus)"
+        if saveReport(event, pid: pid, details: snapshot ?? Data()) {
+            try? files.removeItem(at: pending)
+        }
+    }
+
     private let queue = DispatchQueue(label: "dsd-rust.bridge")
     private let process = Process()
     private let input = Pipe()
@@ -47,7 +79,21 @@ final class Backend: @unchecked Sendable {
             process.arguments = ["gui-bridge"]
             process.standardInput = input
             process.standardOutput = output
-            try process.run()
+            var environment = ProcessInfo.processInfo.environment
+            environment["DSD_PLAYER_LOG_DIR"] = Self.logDirectory.path
+            environment["DSD_PLAYER_GUI_PID"] = String(ProcessInfo.processInfo.processIdentifier)
+            environment["DSD_PLAYER_OS"] = ProcessInfo.processInfo.operatingSystemVersionString
+            process.environment = environment
+            process.terminationHandler = { Self.helperExited($0) }
+            try? FileManager.default.createDirectory(at: Self.logDirectory, withIntermediateDirectories: true,
+                                                     attributes: [.posixPermissions: 0o700])
+            do {
+                try process.run()
+            } catch {
+                _ = Self.saveReport("launch", pid: ProcessInfo.processInfo.processIdentifier,
+                                    details: Data(error.localizedDescription.utf8))
+                throw error
+            }
         }
         guard process.isRunning else { throw BridgeError.message("The playback process exited. Reopen the player.") }
         let line = fields.map(Self.encode).joined(separator: "\t") + "\n"

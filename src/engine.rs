@@ -394,7 +394,7 @@ impl Worker {
     fn set_volume(&mut self, decibels: f32) {
         match self.target.adjust_volume(decibels) {
             Ok(_) => self.set_error(None),
-            Err(error) => self.set_error(Some(format!("{error:#}"))),
+            Err(error) => self.record_failure(error),
         }
     }
 
@@ -458,8 +458,12 @@ impl Worker {
             .as_ref()
             .is_some_and(Playback::reader_failed_and_drained)
         {
-            self.set_error(Some("audio reader exited".into()));
-            self.stop_playback(); // joining the reader supplies the underlying error
+            // Joining the reader normally supplies a more specific error.
+            let error = self
+                .finish_playback()
+                .err()
+                .unwrap_or_else(|| anyhow::anyhow!("audio reader exited"));
+            self.record_failure(error);
             return true;
         }
         let Some(reason) = self.session.as_ref().and_then(Playback::failure) else {
@@ -488,6 +492,7 @@ impl Worker {
         if error.is::<crate::output::usb::device::HandbackFailure>() {
             self.handback_error = Some(message.clone());
         }
+        crate::diagnostics::report("playback", &message);
         self.set_error(Some(message));
     }
 
@@ -504,34 +509,47 @@ impl Worker {
     }
 
     fn publish(&self) {
+        let mut next = Status {
+            playlist_len: self.playlist.len(),
+            index: self.index,
+            volume: self.target.volume(),
+            ..Status::default()
+        };
+        if let Some(session) = &self.session {
+            let (segment, progress) = session.snapshot();
+            let paused = session.is_paused();
+            let device = session.device();
+            let track = self.playlist.get(segment.index);
+            if let Some(track) = track {
+                crate::diagnostics::observe(
+                    track,
+                    segment.index,
+                    &segment.info,
+                    &device,
+                    progress,
+                    paused,
+                );
+            }
+            next.state = if paused {
+                State::Paused
+            } else {
+                State::Playing
+            };
+            next.index = segment.index;
+            next.track_ref = track.cloned();
+            next.track = Some(segment.info);
+            next.joins = session.joins();
+            next.device = Some(device);
+            next.progress = progress;
+        } else {
+            crate::diagnostics::stopped();
+        }
         let mut status = self
             .status
             .lock()
             .unwrap_or_else(|guard| guard.into_inner());
-        status.playlist_len = self.playlist.len();
-        status.index = self.index;
-        status.volume = self.target.volume();
-        let Some(session) = &self.session else {
-            status.state = State::Stopped;
-            status.progress = Progress::default();
-            status.joins = 0;
-            status.device = None;
-            status.track = None;
-            status.track_ref = None;
-            return;
-        };
-        status.state = if session.is_paused() {
-            State::Paused
-        } else {
-            State::Playing
-        };
-        let (segment, progress) = session.snapshot();
-        status.index = segment.index;
-        status.track_ref = self.playlist.get(segment.index).cloned();
-        status.track = Some(segment.info);
-        status.joins = session.joins();
-        status.device = Some(session.device());
-        status.progress = progress;
+        next.error = status.error.take();
+        *status = next;
     }
 }
 

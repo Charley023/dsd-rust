@@ -131,6 +131,7 @@ fn enter_terminal() -> Result<ratatui::DefaultTerminal> {
         leave_terminal();
         release_claimed_device();
         release_claimed_dac();
+        crate::diagnostics::finish();
         std::process::exit(130);
     })?;
     let previous = std::panic::take_hook();

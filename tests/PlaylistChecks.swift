@@ -9,6 +9,9 @@ struct PlaylistChecks {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
+        let logs = folder.appendingPathComponent("logs")
+        setenv("DSD_PLAYER_LOG_DIR", logs.path, 1)
+        precondition(Backend.logDirectory.path == logs.path)
         let store = folder.appendingPathComponent("saved/playlists.json")
         let helper = URL(fileURLWithPath: CommandLine.arguments[1])
         func player() -> Player { Player(backend: Backend(executable: helper), storeURL: store) }
@@ -141,10 +144,44 @@ struct PlaylistChecks {
         precondition(FileManager.default.fileExists(atPath: cue.path))
         await cold.shutdown()
 
+        let clean = try FileManager.default.contentsOfDirectory(atPath: logs.path)
+        precondition(clean.isEmpty)
+        try await checkHelperCrash(in: folder)
+        let missing = Backend(executable: folder.appendingPathComponent("missing-helper"))
+        let failed = try? await missing.request(["HELLO", "1"])
+        let launchLogs = try FileManager.default.contentsOfDirectory(atPath: logs.path)
+        precondition(failed == nil && launchLogs.contains { $0.hasSuffix("-launch.log") })
         try await checkColdResume(in: folder)
         try checkArtworkAndAlbumOrder(in: folder)
         try checkSampleRateLabels()
-        print("Playlist, artwork, and playback-state checks passed")
+        print("Playlist, artwork, playback-state and crash log checks passed")
+    }
+
+    private static func checkHelperCrash(in folder: URL) async throws {
+        let script = folder.appendingPathComponent("crash-helper")
+        try """
+        #!/bin/sh
+        read request
+        umask 077
+        echo "synthetic playback snapshot" > "$DSD_PLAYER_LOG_DIR/session-$$.pending"
+        kill -KILL $$
+        """.write(to: script, atomically: true, encoding: .utf8)
+        let files = FileManager.default
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+        let backend = Backend(executable: script)
+        let reply = try? await backend.request(["HELLO", "1"])
+        precondition(reply == nil)
+        await backend.shutdown()
+        for _ in 0..<200 {
+            let entries = try files.contentsOfDirectory(at: Backend.logDirectory, includingPropertiesForKeys: nil)
+            if entries.count == 1, let log = entries.first, log.pathExtension == "log" {
+                let text = try String(contentsOf: log, encoding: .utf8)
+                precondition(text.contains("helper signal-9") && text.contains("synthetic playback snapshot"))
+                return
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        throw BridgeError.message("The terminated helper did not leave a report.")
     }
 
     private static func checkSampleRateLabels() throws {

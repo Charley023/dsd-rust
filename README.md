@@ -45,6 +45,13 @@ the output. Consecutive compatible tracks share a stream, including native DSD a
 buffer underruns. The [RU7 acceptance procedure](docs/TESTING.md#phase-3--cayin-ru7-acceptance)
 covers listening tests and DAC release. Quitting closes the helper's input and waits for its playback worker to finish.
 
+Playback failures, buffer underruns and unexpected exits automatically leave local
+reports in `~/Library/Logs/DSD Player/`. Choose **Help → Show Diagnostic Logs in Finder**
+and open the newest `.log`. After an abrupt exit, reopen the player once to recover
+the last snapshot. A `.pending` file is normal while the player is running.
+The player keeps the latest 30 reports. Review them before sharing because they can
+contain recording names, paths and device identifiers. Nothing is uploaded.
+
 The playlist groups albums and exposes whole-album actions in each section. Select a
 track to see available classical metadata and embedded or local cover art. Use **Queue**
 to play, reorder, or remove upcoming entries, and **Repeat** to loop a track or the

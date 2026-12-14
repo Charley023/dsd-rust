@@ -571,7 +571,7 @@ static CLAIMED: Mutex<Option<Claim>> = Mutex::new(None);
 /// missing from Core Audio until it is physically replugged.
 pub fn release_claimed_dac() {
     if let Err(error) = hand_back_dac() {
-        tracing::warn!("{error:#}");
+        crate::diagnostics::output_error(format!("{error:#}"));
     }
 }
 

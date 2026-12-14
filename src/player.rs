@@ -646,6 +646,7 @@ impl Playback {
         seconds: f64,
     ) -> Result<Self> {
         let track = tracks[index].clone();
+        crate::diagnostics::opening(&track, index, &target.name);
         let format = prepare_reader(stop, move || Ok(reader::open(&track)?.format()))?;
         if let Some(dsd) = format.dsd() {
             anyhow::ensure!(
@@ -751,10 +752,6 @@ impl Playback {
             Self::CoreAudio(session) => session.device.clone(),
             Self::Native(session) => session.device(),
         }
-    }
-
-    pub fn progress(&self) -> Progress {
-        self.snapshot().1
     }
 
     pub fn snapshot(&self) -> (Segment, Progress) {
@@ -903,8 +900,16 @@ pub fn play(
     let mut shown = u64::MAX;
     let mut failure = None;
     while !stop.load(Ordering::Relaxed) {
-        let progress = session.progress();
-        let index = session.index();
+        let (segment, progress) = session.snapshot();
+        let index = segment.index;
+        crate::diagnostics::observe(
+            &playlist[index],
+            index,
+            &segment.info,
+            &device,
+            progress,
+            false,
+        );
         if current != index {
             let track = session.track();
             println!(

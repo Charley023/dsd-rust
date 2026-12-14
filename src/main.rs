@@ -1,5 +1,6 @@
 mod audio;
 mod bridge;
+mod diagnostics;
 mod dop;
 mod dsd;
 mod engine;
@@ -93,12 +94,34 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
         )
         .with_target(false);
+    use tracing_subscriber::fmt::writer::MakeWriterExt;
     if matches!(command, Command::GuiBridge) {
-        logger.with_writer(std::io::stderr).init();
+        logger
+            .with_ansi(false)
+            .with_writer(std::io::stderr.and(|| diagnostics::Recent))
+            .init();
     } else {
-        logger.init();
+        logger
+            .with_writer(std::io::stdout.and(|| diagnostics::Recent))
+            .init();
     }
 
+    let mode = match &command {
+        Command::Play { .. } => "CLI",
+        Command::Tui { .. } => "TUI",
+        Command::GuiBridge => "SwiftUI helper",
+        _ => return run(command),
+    };
+    diagnostics::start(mode);
+    let result = run(command);
+    if let Err(error) = &result {
+        diagnostics::report("playback", &format!("{error:#}"));
+    }
+    diagnostics::finish();
+    result
+}
+
+fn run(command: Command) -> Result<()> {
     match command {
         Command::Play {
             files,
@@ -139,6 +162,13 @@ fn main() -> Result<()> {
 }
 
 fn play_all(files: &[PathBuf], device: Option<&str>, options: &PlayOptions) -> Result<()> {
+    if let Some(first) = files.first() {
+        diagnostics::opening(
+            &reader::TrackRef::file(first.clone()),
+            0,
+            device.unwrap_or("system default"),
+        );
+    }
     let mut target = Target::resolve(device)?;
     let stop = Arc::new(AtomicBool::new(false));
     let interrupted = Arc::new(AtomicBool::new(false));
@@ -153,6 +183,7 @@ fn play_all(files: &[PathBuf], device: Option<&str>, options: &PlayOptions) -> R
             eprintln!();
             output::stream::release_claimed_device();
             output::usb::device::release_claimed_dac();
+            diagnostics::finish();
             std::process::exit(130);
         }
         handler_stop.store(true, Ordering::Relaxed);

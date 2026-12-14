@@ -40,6 +40,14 @@ Core Audio registers its restore information before attempting format changes. S
 
 `STATUS` retains its original 12 fields. Its warning text includes producer underruns during active playback. `DIAGNOSTICS` returns the version and alternating key/value fields. Active fields include source format, carrier/rate, queue index, elapsed carrier frames in the track, submitted or queued audio awaiting consumption, underruns and continuous transitions reached in the run. Idle diagnostics retain an acquisition failure even if the selected output could not be resolved before creating a worker. The exclusive and mixing fields describe host-side configuration. A DAC panel observation or digital capture is separate evidence.
 
+## Automatic diagnostic reports
+
+`src/diagnostics.rs` serves the desktop helper, CLI Play and TUI. The control thread records opening and stopped state, samples progress in memory and replaces a private recovery file at track or pause changes and about every five seconds during playback. The render and USB completion paths perform no routine logging or disk writes. Accumulating underruns produce one report per burst, with a second of stable playback separating bursts. Failure reports include the available context, error chain and up to 8 KiB of recent tracing output. Rust panics also capture a backtrace. Diagnostic failures are best effort and do not change playback decisions.
+
+The helper receives the app PID and macOS version through its environment. Managed EOF without QUIT records a lost app connection. Swift saves helper launch errors and captures the last snapshot when the helper dies by signal. If both processes disappear, the next player launch promotes orphaned snapshots to unexpected-exit reports after checking for live PIDs. Such reports identify the last observed state, which may precede the failure. They cannot distinguish a crash from a forced exit. Orderly exit removes the pending file.
+
+The default directory is `~/Library/Logs/DSD Player/`. Reports use owner-only permissions and stay local. Rust prunes to 30 reports at startup and after writing an event. The test suites override the directory with `DSD_PLAYER_LOG_DIR` to isolate synthetic failures.
+
 ## Metadata and album artwork
 
 Rust reads DSF ID3, DSDIFF DIIN and ID3, FLAC Vorbis comments, cue-sheet text, and the SACD table of contents. It carries album artist, composer, conductor, ensemble or orchestra, soloist, work, movement and movement number, disc and track numbers, date, and genre when the source supplies them. Cue entries take their sheet's metadata and fill missing fields from the referenced file. SACD metadata is limited to the available disc and track fields.
