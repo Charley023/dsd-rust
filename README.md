@@ -19,10 +19,19 @@ from Finder into the window, or choose **Add files…**. Each import appends to 
 playlist. Cue sheets and SACD images expand into individual tracks. **Add folder…** imports
 supported recordings directly inside the folder you choose, in filename order.
 
-Select a track and use the up, down, and minus buttons beneath the list to reorder or remove
-it. Edits are saved automatically. Playlists refer to the original files by path. Browsing
-or editing another playlist keeps the current one playing. Double-click a track to play it.
-Editing the playing playlist updates its queue in place. Removing the playing track stops playback.
+Select a track, Command-click for individual selections, or Shift-click for a range.
+Use the arrows beneath the list to reorder the selection. Delete and the minus button remove
+selected entries from the playlist and keep the audio files on disk. Right-click to remove,
+copy to another playlist, play next, or add to the queue. Edits save automatically.
+
+Double-click a track to play from that point in the album as a separate queue. Starting
+with the transport Play button links the queue to the playlist. Removing the playing
+entry from a linked playlist stops playback. Other playlists can be edited independently.
+
+**Output** automatically selects a newly connected audio output. If the selected device
+disappears, the player selects the macOS default output. During playback, **Next output**
+shows a new choice for the next explicit playback start. **Device** shows the current stream.
+Connecting a device leaves idle playback stopped.
 
 Choose the DAC under **Output**, select a track, and press **Play**. Space pauses or
 resumes the current track. The arrows select tracks while stopped and skip tracks

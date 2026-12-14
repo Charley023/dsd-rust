@@ -25,6 +25,14 @@ The existing SACD DST decoder triggers `clippy::needless_range_loop` in a strict
 
 Record the app revision, macOS version, DAC and file format, displayed carrier, and result. Treat what the UI reports, what the DAC displays, and what the listener hears as separate observations.
 
+## Playlist selection and automatic outputs
+
+1. Use a temporary playlist with several tracks from one album and two copies of one track. Right-click one copy and choose **Remove track from playlist**. Verify the other copy remains and the source file still opens.
+2. Command-click nonadjacent tracks and Shift-click a range. Check the selection count. Move the selection up and down, copy it to a second playlist, then choose **Add to queue**. Check the order in each destination. Use Delete or minus to remove the selection and relaunch to confirm the edit persisted.
+3. Start a linked queue with Play. Remove two upcoming tracks and confirm playback continues. Remove the playing entry and confirm the player stops. Repeat with a separate album queue and verify playlist edits leave it intact.
+4. With the player idle, connect the RU7 and check that **Output** selects it automatically. Unplug it and compare the selection to the macOS default in Sound settings. Reconnect and verify selection returns to the RU7 while playback stays stopped.
+5. Play DSD256 on the RU7 using native USB. Check that the picker retains the RU7 while it is claimed. Connect another output and confirm **Next output** names it while **Device** still shows the RU7. Stop and verify that the returning RU7 leaves the new selection in place. Press Play with a compatible recording to use the new device.
+
 ## Phase 3 · Cayin RU7 acceptance
 
 Use the release app built by `./macos/build.sh`. The preserved CLI at `target/release/dsd-rust` is the earlier reference. For Phase 3 CLI and TUI checks use `target/gui-build/release/dsd-rust`.

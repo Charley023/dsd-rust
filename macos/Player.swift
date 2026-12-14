@@ -1,8 +1,9 @@
 import AppKit
+import CoreAudio
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct OutputDevice: Identifiable {
+struct OutputDevice: Identifiable, Equatable {
     let id: String
     let name: String
 }
@@ -47,6 +48,11 @@ final class Player: ObservableObject {
     private var operation: Task<Void, Never>?
     private var lastSave = Date.distantPast
     private var revision = 0
+    private var receivedOutputs = false
+    private var outputRefresh: Task<Void, Never>?
+    private var playbackOutput = ""
+    private var returningOutput: (id: String, until: ContinuousClock.Instant)?
+    var outputPending: Bool { transport.active && playbackOutput != selectedDevice }
     var hasOutput: Bool { devices.contains { $0.id == selectedDevice } }
     var canStop: Bool { ready && (starting || (transport.active && !busy)) }
     var transportLabel: String {
@@ -62,14 +68,23 @@ final class Player: ObservableObject {
         saveProgress()
     }
 
-    func selectTrack(_ id: UUID?) {
-        selection = id
+    @Published private(set) var selectedTracks: Set<UUID> = []
+    var selectedIndex: Int? { recordings.firstIndex { selectedTracks.contains($0.id) } }
+    var selection: UUID? {
+        get { selectedIndex.map { recordings[$0].id } }
+        set { selectedTracks = newValue.map { [$0] } ?? [] }
+    }
+
+    func selectTracks(_ ids: Set<UUID>) {
+        guard ids != selectedTracks else { return }
+        selectedTracks = ids
         saveProgress()
     }
 
     @discardableResult
     func shutdown() async -> String? {
         ready = false
+        outputRefresh?.cancel()
         revision += 1
         let interruptedStart = starting
         operation?.cancel()
@@ -82,7 +97,6 @@ final class Player: ObservableObject {
     }
     @Published var devices: [OutputDevice] = []
     @Published var selectedDevice = ""
-    @Published var selection: UUID?
     @Published var transport = Transport()
     @Published var error = ""
     @Published private(set) var starting = false
@@ -116,10 +130,89 @@ final class Player: ObservableObject {
         } catch { self.error = error.localizedDescription }
     }
 
-    private func updateDevices() async throws {
-        let fields = try await backend.request(["DEVICES"])
-        guard fields.first == "DEVICES", fields.count % 2 == 1 else { throw invalidReply }
-        devices = stride(from: 1, to: fields.count, by: 2).map { OutputDevice(id: fields[$0], name: fields[$0+1]) }
+    // These notifications only trigger a read of the helper's output list.
+    // Rust retains ownership of all device configuration and playback.
+    func watchOutputs() async {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        let (events, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let listener: AudioObjectPropertyListenerBlock = { _, _ in continuation.yield(()) }
+        var registered: [AudioObjectPropertyAddress] = []
+        for selector in [kAudioHardwarePropertyDevices, kAudioHardwarePropertyDefaultOutputDevice] {
+            var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+                                                     mElement: kAudioObjectPropertyElementMain)
+            if AudioObjectAddPropertyListenerBlock(system, &address, .main, listener) == noErr {
+                registered.append(address)
+            }
+        }
+        defer {
+            for var address in registered {
+                AudioObjectRemovePropertyListenerBlock(system, &address, .main, listener)
+            }
+            continuation.finish()
+        }
+        if registered.count < 2 {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                if !Task.isCancelled { scheduleOutputRefresh() }
+            }
+            return
+        }
+        for await _ in events { scheduleOutputRefresh() }
+    }
+
+    private func scheduleOutputRefresh() {
+        guard ready else { return }
+        outputRefresh?.cancel()
+        outputRefresh = Task {
+            do {
+                // Newly enumerated devices can appear before their output streams are ready.
+                for delay: UInt64 in [250_000_000, 1_000_000_000] {
+                    try await Task.sleep(nanoseconds: delay)
+                    while busy { try await Task.sleep(nanoseconds: 100_000_000) }
+                    try await updateDevices()
+                }
+            } catch is CancellationError {
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
+    func updateDevices() async throws {
+        let fields = try await backend.request(["OUTPUTS"])
+        try Task.checkCancellation()
+        guard ready else { return }
+        guard fields.first == "OUTPUTS", fields.count >= 2, fields.count.isMultiple(of: 2) else { throw invalidReply }
+        let systemDefault = fields[1]
+        var outputs = stride(from: 2, to: fields.count, by: 2).map { OutputDevice(id: fields[$0], name: fields[$0+1]) }
+        // A native claim temporarily removes this exact UID from Core Audio.
+        if transport.active, transport.carrier == "native DSD",
+           let held = devices.first(where: { $0.id == playbackOutput }),
+           !outputs.contains(where: { $0.id == held.id }) {
+            outputs.append(held)
+        }
+        var previous = Set(devices.map(\.id))
+        // A normal USB handback can span several snapshots. Its return should
+        // never override a different output connected during playback.
+        if let returningOutput {
+            if ContinuousClock.now < returningOutput.until { previous.insert(returningOutput.id) }
+            if outputs.contains(where: { $0.id == returningOutput.id }) || ContinuousClock.now >= returningOutput.until {
+                self.returningOutput = nil
+            }
+        }
+        let added = receivedOutputs ? outputs.filter { !previous.contains($0.id) } : []
+        receivedOutputs = true
+        if outputs != devices { devices = outputs }
+        let next: String
+        if let connected = added.first(where: { $0.id == systemDefault }) ?? added.last {
+            next = connected.id
+        } else if !hasOutput {
+            next = outputs.contains { $0.id == systemDefault } ? systemDefault : ""
+        } else {
+            return
+        }
+        if next != selectedDevice {
+            selectedDevice = next
+            saveProgress()
+        }
     }
 
     private var invalidReply: BridgeError { .message("Unexpected response from the playback process.") }
@@ -260,12 +353,15 @@ final class Player: ObservableObject {
     }
 
     private func commit(_ next: SavedPlaylists) throws {
-        let selected = next.current.tracks.first { $0.id == selection }?.id ?? next.current.tracks.first?.id
+        let tracks = next.current.tracks
+        var remaining = selectedTracks.intersection(tracks.map(\.id))
+        if remaining.isEmpty, let first = tracks.first { remaining.insert(first.id) }
+        let selected = tracks.first { remaining.contains($0.id) }?.id
         var snapshot = next
         snapshot.playback = memory(selection: selected)
         try snapshot.save(to: storeURL)
         saved = snapshot
-        selection = selected
+        selectedTracks = remaining
     }
 
     func selectPlaylist(_ id: UUID) {
@@ -305,17 +401,36 @@ final class Player: ObservableObject {
         }
     }
 
+    func canMoveSelection(_ direction: Int) -> Bool {
+        let tracks = recordings
+        return tracks.indices.contains { index in
+            let neighbor = index + direction
+            return selectedTracks.contains(tracks[index].id) && tracks.indices.contains(neighbor)
+                && !selectedTracks.contains(tracks[neighbor].id)
+        }
+    }
+
     func moveSelection(_ direction: Int) {
-        guard let i = recordings.firstIndex(where: { $0.id == selection }),
-              recordings.indices.contains(i + direction) else { return }
+        guard canMoveSelection(direction) else { return }
         var tracks = recordings
-        tracks.swapAt(i, i + direction)
+        // Move each selected run one place, preserving the order within it.
+        let indices = direction < 0 ? Array(tracks.indices) : Array(tracks.indices.reversed())
+        for index in indices where selectedTracks.contains(tracks[index].id) {
+            let neighbor = index + direction
+            if tracks.indices.contains(neighbor), !selectedTracks.contains(tracks[neighbor].id) {
+                tracks.swapAt(index, neighbor)
+            }
+        }
         perform { try await self.replaceTracks(tracks) }
     }
 
     func removeSelection() {
-        guard let selection else { return }
-        let tracks = recordings.filter { $0.id != selection }
+        removeTracks(selectedTracks)
+    }
+
+    func removeTracks(_ ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        let tracks = recordings.filter { !ids.contains($0.id) }
         perform { try await self.replaceTracks(tracks) }
     }
 
@@ -325,11 +440,6 @@ final class Player: ObservableObject {
         next.lists[i].tracks = tracks
         try commit(next)
         if showingQueue { try await setQueue(tracks, list: next.selected) }
-    }
-
-    func removeAlbum(_ album: AlbumGroup) {
-        let ids = album.ids
-        perform { try await self.replaceTracks(self.recordings.filter { !ids.contains($0.id) }) }
     }
 
     func sortAlbum(_ id: UUID) {
@@ -349,15 +459,15 @@ final class Player: ObservableObject {
         perform { try await self.replaceTracks(reordered) }
     }
 
-    func copyAlbum(_ album: AlbumGroup, to playlist: UUID) {
+    func copyTracks(_ tracks: [Recording], to playlist: UUID) {
         perform {
             if playlist == self.saved.selected {
-                try await self.replaceTracks(self.recordings + album.tracks.map { $0.copyForQueue() })
+                try await self.replaceTracks(self.recordings + tracks.map { $0.copyForQueue() })
                 return
             }
             var next = self.saved
             guard let i = next.lists.firstIndex(where: { $0.id == playlist }) else { return }
-            next.lists[i].tracks.append(contentsOf: album.tracks.map { $0.copyForQueue() })
+            next.lists[i].tracks.append(contentsOf: tracks.map { $0.copyForQueue() })
             try self.commit(next)
             if self.queuedList == playlist { try await self.setQueue(next.lists[i].tracks, list: playlist) }
         }
@@ -374,7 +484,7 @@ final class Player: ObservableObject {
         queueInstalled = true
         if let bookmark, !queued.contains(where: { $0.id == bookmark.track }) { self.bookmark = nil }
         try apply(status, followTrack: false)
-        if showingQueue, let playing = playingRecording?.id, playing != oldPlaying { selection = playing }
+        if showingQueue, selectedTracks.count <= 1, let playing = playingRecording?.id, playing != oldPlaying { selection = playing }
         saveProgress()
     }
 
@@ -419,7 +529,8 @@ final class Player: ObservableObject {
             if !queueInstalled { try await setQueue(queued, list: queuedList) }
             _ = try await backend.request(["REPEAT", repeatMode.rawValue])
             try Task.checkCancellation()
-            var reply = try await backend.request(["START", selectedDevice, String(index), String(seconds)])
+            playbackOutput = selectedDevice
+            var reply = try await backend.request(["START", playbackOutput, String(index), String(seconds)])
             while reply == ["PENDING"] {
                 try await Task.sleep(nanoseconds: 20_000_000)
                 reply = try await backend.request(["START_STATUS"])
@@ -487,7 +598,7 @@ final class Player: ObservableObject {
             let target = transport.index + delta
             if queued.indices.contains(target) { return target }
             if repeatMode == .queue, queued.count > 1 { return delta > 0 ? 0 : queued.count - 1 }
-        } else if let index = recordings.firstIndex(where: { $0.id == selection }),
+        } else if let index = selectedIndex,
                   recordings.indices.contains(index + delta) { return index + delta }
         return nil
     }
@@ -499,7 +610,7 @@ final class Player: ObservableObject {
         if transport.active {
             perform { try await self.playIndex(index) }
         } else {
-            selectTrack(recordings[index].id)
+            selectTracks([recordings[index].id])
         }
     }
 
@@ -558,14 +669,21 @@ final class Player: ObservableObject {
               let elapsed = Double(fields[3]), let duration = Double(fields[4]), let rate = Int(fields[8]) else {
             throw invalidReply
         }
-        if followTrack, showingQueue, fields[1] != "stopped", queued.indices.contains(index),
+        if followTrack, showingQueue, selectedTracks.count <= 1, fields[1] != "stopped", queued.indices.contains(index),
            (!transport.active || transport.index != index) {
             selection = queued[index].id
         }
         let wasActive = transport.active
+        let wasNative = transport.carrier == "native DSD"
         transport = Transport(state: fields[1], index: index, elapsed: elapsed, duration: duration,
                               format: fields[5], device: fields[6], carrier: fields[7], rate: rate,
                               sampleEncoding: fields[10], warning: fields[11])
+        if wasNative && !transport.active {
+            if fields[9].isEmpty && playbackOutput != selectedDevice {
+                returningOutput = (playbackOutput, .now + .seconds(3))
+            }
+            scheduleOutputRefresh()
+        }
         if transport.active { markPosition() }
         else if wasActive && fields[9].isEmpty { bookmark = nil }
         if !fields[9].isEmpty { error = fields[9] }

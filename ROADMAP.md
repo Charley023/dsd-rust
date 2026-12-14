@@ -5,7 +5,7 @@ The GUI already opens DSF, DSDIFF, FLAC, SACD images and cue sheets. Manual play
 | Session | Model | Scope | Completion evidence |
 | --- | --- | --- | --- |
 | 1. Application functionality | Sol High | Embedded and local artwork, classical metadata, album actions, repeat and queue management, and idle playback-state restoration | Regression tests and a local Git checkpoint. Document the hardware checks and results. |
-| 2. Playback engineering and reliability | Astra High | Phase 3 playback engineering is implemented. A compatible queue runs on one native USB or Core Audio stream. Includes failure cleanup, device recovery, continuity tests and transport diagnostics. | The six playback review findings have software fixes and regression coverage. RU7 signal lock, listening, unplug/replug and handoff to other players await physical acceptance. |
+| 2. Playback engineering and reliability | Astra High | Phase 3 playback engineering is implemented. A compatible queue runs on one native USB or Core Audio stream. Includes failure cleanup, device recovery, continuity tests and transport diagnostics. | The six playback review findings have software fixes and regression coverage. The listener reported that the Phase 3 RU7 physical tests passed on December 14, 2026. |
 | 3. User experience and macOS integration | Sol High | Refine the dark interface, standard and focus layouts, shortcuts, native controls, and window restoration. | Verify the everyday playlist and listening workflow and keyboard accessibility on macOS. |
 | 4. Independent review and final validation | Astra High | Review architecture, correctness, regressions, and the Mac build as a whole. | Complete the test matrix, hardware sign-off, and a final local checkpoint. |
 

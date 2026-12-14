@@ -16,6 +16,7 @@ fn bridge_negotiates_recovers_from_errors_and_exits_on_eof_or_quit() {
         for (command, expected) in [
             ("HELLO\t2", "ERROR\t"),
             ("HELLO\t1", "READY\t1\n"),
+            ("OUTPUTS", "OUTPUTS\t"),
             ("PLAY\tMissing DAC\t0", "ERROR\t"),
             ("REPEAT\tqueue", "STATUS\tstopped\t"),
             ("QUEUE\t/missing.dsf\t\t", "STATUS\tstopped\t"),

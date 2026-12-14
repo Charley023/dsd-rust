@@ -73,9 +73,8 @@ struct PlayerWindow: View {
     @ObservedObject var player: Player
     private var active: Bool { player.transport.active }
     @StateObject private var editor = PlaylistEditor()
-    private var selectedIndex: Int? { player.recordings.firstIndex { $0.id == player.selection } }
     private var recording: Recording? {
-        player.playingRecording ?? selectedIndex.map { player.recordings[$0] }
+        player.playingRecording ?? player.selectedIndex.map { player.recordings[$0] }
     }
     private var canPlay: Bool { active || (player.selection != nil && player.hasOutput) }
 
@@ -87,7 +86,7 @@ struct PlayerWindow: View {
                 Button { player.chooseMusic(folder: true) } label: { Label("Add folder…", systemImage: "folder") }
                     .keyboardShortcut("o", modifiers: [.command, .shift])
                 Spacer()
-                Picker("Output", selection: Binding(get: { player.selectedDevice }, set: player.selectDevice)) {
+                Picker(player.outputPending ? "Next output" : "Output", selection: Binding(get: { player.selectedDevice }, set: player.selectDevice)) {
                     Text("Choose a device").tag("")
                     if !player.selectedDevice.isEmpty && !player.hasOutput {
                         Text("Saved output unavailable").tag(player.selectedDevice)
@@ -173,6 +172,7 @@ struct PlayerWindow: View {
             Button("Cancel", role: .cancel) {}
             Button("Delete playlist", role: .destructive) { player.deletePlaylist() }
         } message: { Text("Only the playlist is removed. Your audio files stay on disk.") }
+        .task { await player.watchOutputs() }
         .task {
             await player.start()
             while !Task.isCancelled {
@@ -209,7 +209,7 @@ struct PlayerWindow: View {
             if player.recordings.isEmpty {
                 Text("Drop files here to add tracks.").foregroundStyle(.secondary).padding(.horizontal)
             }
-            List(selection: Binding(get: { player.selection }, set: player.selectTrack)) {
+            List(selection: Binding(get: { player.selectedTracks }, set: player.selectTracks)) {
                 ForEach(Array(player.albums.enumerated()), id: \.element.headingID) { index, album in
                     albumHeading(album, index: index)
                     if !editor.isCollapsed(album) {
@@ -218,22 +218,39 @@ struct PlayerWindow: View {
                                      backend: player.backend)
                                 .tag(row.id)
                                 .onTapGesture(count: 2) { player.playAlbum(album, startingAt: row.id) }
-                                .contextMenu {
-                                    Button("Play track") { player.play(row.id) }.disabled(!player.hasOutput)
-                                    Button("Play next") { player.addToQueue([row], next: true) }
-                                    Button("Add to queue") { player.addToQueue([row], next: false) }
-                                    Divider()
-                                    Button("Reveal in Finder") { player.revealInFinder(row) }
-                                }
                         }
                     }
                 }
             }
+            .onDeleteCommand { player.removeSelection() }
+            .contextMenu(forSelectionType: UUID.self) { ids in
+                let tracks = player.recordings.filter { ids.contains($0.id) }
+                if let first = tracks.first {
+                    if tracks.count == 1 {
+                        Button("Play track") { player.play(first.id) }.disabled(!player.hasOutput)
+                    }
+                    Button("Play next") { player.addToQueue(tracks, next: true) }
+                    Button("Add to queue") { player.addToQueue(tracks, next: false) }
+                    Menu("Copy to playlist") {
+                        ForEach(player.saved.lists) { list in
+                            Button(list.name) { player.copyTracks(tracks, to: list.id) }
+                        }
+                    }
+                    if tracks.count == 1 {
+                        Button("Reveal in Finder") { player.revealInFinder(first) }
+                    }
+                    Divider()
+                    Button(tracks.count == 1 ? "Remove track from playlist" : "Remove \(tracks.count) tracks from playlist",
+                           role: .destructive) { player.removeTracks(ids) }
+                }
+            }
             HStack {
-                control("Move track up", "arrow.up", disabled: (selectedIndex ?? 0) == 0) { player.moveSelection(-1) }
-                control("Move track down", "arrow.down",
-                        disabled: selectedIndex.map { $0 + 1 >= player.recordings.count } ?? true) { player.moveSelection(1) }
-                control("Remove track", "minus", disabled: selectedIndex == nil) { player.removeSelection() }
+                control("Move up", "arrow.up", disabled: !player.canMoveSelection(-1)) { player.moveSelection(-1) }
+                control("Move down", "arrow.down", disabled: !player.canMoveSelection(1)) { player.moveSelection(1) }
+                control("Remove from playlist", "minus", disabled: player.selectedTracks.isEmpty) { player.removeSelection() }
+                if player.selectedTracks.count > 1 {
+                    Text("\(player.selectedTracks.count) selected").font(.caption).foregroundStyle(.secondary)
+                }
             }.padding([.horizontal, .bottom], 8)
         }.frame(minWidth: 250, maxWidth: 345)
     }
@@ -241,7 +258,10 @@ struct PlayerWindow: View {
     private func albumHeading(_ album: AlbumGroup, index: Int) -> some View {
         let collapsed = editor.isCollapsed(album)
         return HStack(spacing: 6) {
-            Button { editor.toggleAlbum(album) } label: {
+            Button {
+                editor.toggleAlbum(album)
+                if !collapsed { player.selectTracks(player.selectedTracks.subtracting(album.ids)) }
+            } label: {
                 Image(systemName: collapsed ? "chevron.right" : "chevron.down")
                     .font(.caption.weight(.semibold))
                     .frame(width: 20, height: 24)
@@ -259,7 +279,7 @@ struct PlayerWindow: View {
                 Button("Add album to queue") { player.addToQueue(album.tracks, next: false) }
                 Menu("Copy album to playlist") {
                     ForEach(player.saved.lists) { list in
-                        Button(list.name) { player.copyAlbum(album, to: list.id) }
+                        Button(list.name) { player.copyTracks(album.tracks, to: list.id) }
                     }
                 }
                 Divider()
@@ -268,7 +288,7 @@ struct PlayerWindow: View {
                 Button("Move album up") { player.moveAlbum(album.id, by: -1) }.disabled(index == 0)
                 Button("Move album down") { player.moveAlbum(album.id, by: 1) }
                     .disabled(index + 1 == player.albums.count)
-                Button("Remove album from playlist", role: .destructive) { player.removeAlbum(album) }
+                Button("Remove album from playlist", role: .destructive) { player.removeTracks(album.ids) }
             } label: { Image(systemName: "ellipsis.circle") }
             .accessibilityLabel("Album actions")
             .menuStyle(.borderlessButton).fixedSize()

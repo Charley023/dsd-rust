@@ -104,3 +104,13 @@ The transport shows **Starting…** during playback startup. Its usual **Stop** 
 The release app built and passed strict codesign verification. The Swift checks passed for the Stop control's availability, startup status and cancellation. All 170 Rust tests passed. The preserved CLI matched its recorded SHA-256. The RU7 acceptance procedure now uses the same Stop button.
 
 A full local Git bundle at `local-checkpoints/macos-gui.bundle` protects the history of playback checkpoint `69c2a03` and this UI update from Cargo build cleanup. To restore the bundle into a new directory, run `git clone -b macos-gui local-checkpoints/macos-gui.bundle recovered-player` from the project root.
+
+### Playlist multi-selection and automatic output selection · December 14, 2026
+
+**Hardware acceptance.** The listener reported that the preceding Phase 3 physical tests passed on the Cayin RU7. The report covers the prior build as a whole. Individual recording, transport and panel observations were unspecified.
+
+**Playlist changes.** Command-click and Shift-click select multiple track occurrences. Right-click offers removal, copying and queue actions in playlist order. Delete and minus remove selected playlist entries. The arrows move each selected group by one place. Files stay on disk and duplicate occurrences remain individually addressable. On relaunch, the first selected track is restored.
+
+**Output changes.** The player follows newly connected outputs and falls back to the macOS default when its selection disappears. It preserves an available saved preference at launch. During a stream the picker labels a pending choice **Next output**. The active session keeps its device until an explicit playback change or disconnection. A native USB claim and return can temporarily change the Core Audio list, so the app tracks the active UID and guards against a returning DAC displacing a newly chosen output.
+
+**Verification.** All 169 Rust unit tests and the helper integration test passed. The Swift tests passed for batch moves, removal of duplicate occurrences, persistence, output changes with identical names, default fallback, native ownership, disconnection, reattachment and handback. The release build, strict codesign verification, Rust formatting and Clippy with the existing SACD exception passed. The baseline CLI SHA-256 matched its recorded value. The new device checks used simulated lists. The [manual checks](TESTING.md#playlist-selection-and-automatic-outputs) cover native macOS gestures and real device changes for this revision.

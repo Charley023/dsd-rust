@@ -59,7 +59,17 @@ struct PlaylistChecks {
         model.moveAlbum(disc.id, by: -1)
         try await finish(model)
         let original = model.recordings.map(\.id)
+        model.selectTracks([original[0], original[2]])
+        model.moveSelection(-1)
+        try await finish(model)
+        precondition(model.recordings.map(\.id) == [original[0], original[2], original[1]])
+        precondition(model.selectedTracks == Set([original[0], original[2]]))
+        model.moveSelection(1)
+        try await finish(model)
+        precondition(model.recordings.map(\.id) == [original[1], original[0], original[2]])
         model.selection = original[1]
+        model.moveSelection(1)
+        try await finish(model)
         model.moveSelection(-1)
         try await finish(model)
         precondition(model.recordings.map(\.trackNumber) == ["2", "1", ""])
@@ -118,6 +128,17 @@ struct PlaylistChecks {
         cold.clearQueue()
         try await finish(cold)
         precondition(cold.queued.isEmpty && cold.recordings.count == 2)
+        let originals = cold.recordings
+        cold.copyTracks(originals, to: cold.saved.selected)
+        try await finish(cold)
+        let copies = Array(cold.recordings.suffix(2))
+        cold.selectTracks([originals[0].id, copies[0].id])
+        cold.removeSelection()
+        try await finish(cold)
+        precondition(cold.recordings.map(\.id) == [originals[1].id, copies[1].id])
+        precondition(tryRead(store).current.tracks.map(\.id) == cold.recordings.map(\.id))
+        precondition(FileManager.default.fileExists(atPath: side.path))
+        precondition(FileManager.default.fileExists(atPath: cue.path))
         await cold.shutdown()
 
         try await checkColdResume(in: folder)
@@ -166,7 +187,9 @@ struct PlaylistChecks {
             printf '%s\n' "$line" >> "$log"
             case "$line" in
                 HELLO*) printf 'READY\t1\n' ;;
-                DEVICES*) printf 'DEVICES\tTest Output\tTest Output\n' ;;
+                OUTPUTS*) if test -e "$(dirname "$0")/outputs"; then
+                    cat "$(dirname "$0")/outputs"
+                else printf 'OUTPUTS\tTest Output\tTest Output\tTest Output\n'; fi ;;
                 QUEUE*|REPEAT*) printf 'STATUS\tstopped\t0\t0\t0\t\t\t\t0\t\t\t\n' ;;
                 QUIT*) if test -e "$(dirname "$0")/handback-failed"; then
                     printf 'ERROR\tTest Output: DAC handback failed\n'
@@ -191,19 +214,58 @@ struct PlaylistChecks {
         done
         """#.write(to: spy, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: spy.path)
+        let outputs = folder.appendingPathComponent("outputs")
+        func setOutputs(_ ids: [String], defaultUID: String = "built-in") throws {
+            let fields = ["OUTPUTS", defaultUID] + ids.flatMap { [$0, "Output"] }
+            try (fields.joined(separator: "\t") + "\n").write(to: outputs, atomically: true, encoding: .utf8)
+        }
+        try setOutputs(["display", "built-in", "Test Output"])
         let model = Player(backend: Backend(executable: spy), storeURL: store)
         await model.start()
         let startup = try String(contentsOf: log, encoding: .utf8)
-        precondition(startup == "HELLO\t1\nDEVICES\n")
+        precondition(startup == "HELLO\t1\nOUTPUTS\n")
         precondition(model.selectedDevice == "Test Output" && model.repeatMode == .track)
         precondition(model.bookmark?.elapsed == 27.25 && model.canResume && !model.transport.active)
+        try setOutputs(["display", "built-in"])
+        try await model.updateDevices()
+        precondition(model.selectedDevice == "built-in")
+        try setOutputs(["headphones", "display", "built-in"])
+        try await model.updateDevices()
+        precondition(model.selectedDevice == "headphones")
+        model.selectDevice("display")
+        try setOutputs(["built-in", "headphones", "display"])
+        try await model.updateDevices()
+        precondition(model.selectedDevice == "display")
+        try setOutputs([], defaultUID: "")
+        try await model.updateDevices()
+        precondition(!model.hasOutput && model.selectedDevice.isEmpty)
+        try setOutputs(["built-in", "display"])
+        try await model.updateDevices()
+        precondition(model.selectedDevice == "built-in")
+        try setOutputs(["Test Output", "built-in", "display"])
+        try await model.updateDevices()
+        precondition(model.selectedDevice == "Test Output" && !model.transport.active)
+        precondition(tryRead(store).playback?.output == "Test Output")
+        let passive = try String(contentsOf: log, encoding: .utf8)
+        precondition(passive.dropFirst(startup.count).split(separator: "\n").allSatisfy { $0 == "OUTPUTS" })
         model.resumeSaved()
         for _ in 0..<100 where model.busy { try await Task.sleep(nanoseconds: 10_000_000) }
         precondition(model.transport.state == "playing" && model.transport.elapsed == 27.25)
         let played = try String(contentsOf: log, encoding: .utf8)
         precondition(played.contains("START\tTest Output\t0\t27.25\n"))
+        try setOutputs(["built-in", "display"])
+        try await model.updateDevices()
+        precondition(model.selectedDevice == "Test Output" && model.hasOutput && !model.outputPending)
+        try setOutputs(["headphones", "built-in", "display"])
+        try await model.updateDevices()
+        precondition(model.selectedDevice == "headphones" && model.outputPending)
+        precondition(model.transport.device == "Test Output" && model.transport.active)
+        try setOutputs(["Test Output", "headphones", "built-in", "display"])
+        try await model.updateDevices()
+        precondition(model.selectedDevice == "headphones")
         await model.shutdown()
         precondition(tryRead(store).playback?.bookmark?.elapsed == 28.5)
+        try setOutputs(["Test Output", "built-in"], defaultUID: "Test Output")
 
         let restarted = Player(backend: Backend(executable: spy), storeURL: store)
         await restarted.start()
@@ -230,15 +292,22 @@ struct PlaylistChecks {
         let afterSeek = try String(contentsOf: log, encoding: .utf8)
         precondition(afterSeek.hasSuffix("PAUSE\nSEEK_AT\t0\t45.75\n"))
         let disconnect = folder.appendingPathComponent("disconnect")
+        try setOutputs(["built-in"])
         try Data().write(to: disconnect)
         await restarted.poll()
         precondition(!restarted.transport.active && restarted.error.contains("disconnected"))
         precondition(restarted.bookmark?.elapsed == 45.75)
+        for _ in 0..<100 where restarted.selectedDevice != "built-in" {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        precondition(restarted.selectedDevice == "built-in" && restarted.error.contains("disconnected"))
         try FileManager.default.removeItem(at: disconnect)
+        try setOutputs(["built-in", "Test Output"])
         restarted.refreshDevices()
         for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
         let reconnected = try String(contentsOf: log, encoding: .utf8)
-        precondition(reconnected.hasSuffix("STATUS\nDEVICES\n") && !restarted.transport.active)
+        precondition(reconnected.hasSuffix("STATUS\nOUTPUTS\nOUTPUTS\n") && !restarted.transport.active)
+        precondition(restarted.selectedDevice == "Test Output")
         restarted.resumeSaved()
         for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
         precondition(restarted.transport.active && restarted.canStop)
@@ -256,6 +325,18 @@ struct PlaylistChecks {
         for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
         precondition(!restarted.transport.active && restarted.bookmark == nil)
         precondition(!restarted.canStop)
+        restarted.playAlbum(originalAlbum)
+        for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+        try setOutputs(["built-in", "headphones"])
+        try await restarted.updateDevices()
+        precondition(restarted.outputPending && restarted.selectedDevice == "headphones")
+        restarted.command(["STOP"])
+        for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+        try await restarted.updateDevices()
+        try setOutputs(["built-in", "headphones", "Test Output"])
+        try await restarted.updateDevices()
+        precondition(!restarted.transport.active && restarted.selectedDevice == "headphones")
+        restarted.selectDevice("Test Output")
         let pending = folder.appendingPathComponent("pending")
         try Data().write(to: pending)
         for quit in [false, true] {

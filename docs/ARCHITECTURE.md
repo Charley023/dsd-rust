@@ -8,7 +8,7 @@ The native SwiftUI app bundles a single long-lived Rust helper. SwiftUI manages 
 
 | Request | Responsibility |
 | --- | --- |
-| `DEVICES` | Enumerate Core Audio devices by UID and name without selecting a playback target. |
+| `DEVICES` / `OUTPUTS` | List Core Audio outputs by UID and name. `OUTPUTS` also returns the default output UID, or an empty field while unavailable. Both queries are passive. |
 | `IMPORT_DETAIL` / `DETAILS` | Resolve a deliberate import or reread metadata for exact track references. Return tags, media type, and source sample rate. |
 | `MEDIA_RATE` | Read media type and source sample rate when an older playlist entry lacks them. |
 | `SOURCE` | Resolve the playlist entry to its media file for Finder, following the FILE reference of a cue track. |
@@ -30,7 +30,9 @@ The CLI, TUI and SwiftUI helper use the same Rust playback sessions. A session b
 
 The timeline measures DSD bits or PCM samples per channel. The worker publishes the occurrence reached by the output counter. Native progress counts audio in successful USB completions, and Core Audio counts frames rendered to a buffer. Neither measures the DAC's analog output time. Queue edits remap occurrences, including duplicates. An edit invalidating prefetched audio flushes and refills the current stream. Intentional pause, seek, skip and edits arriving inside device buffering have different timing from an uninterrupted natural transition. Seeking resets the read-ahead timeline. DSF and FLAC can begin inside a decoded block by dropping its prefix.
 
-An incompatible successor ends the run. The old output drains and the next session negotiates the requested configuration. A missing successor reaches the normal failed-open cleanup path after its predecessor drains. A decoder error can drain an already-queued valid prefix. Paused playback and hardware loss can initiate teardown without waiting for the valid prefix to drain. The worker releases hardware on terminal failure and waits for an explicit playback command. Stop and Quit also release the claim. Reattaching a DAC and refreshing the device menu only make it selectable.
+An incompatible successor ends the run. The old output drains and the next session negotiates the requested configuration. A missing successor reaches the normal failed-open cleanup path after its predecessor drains. A decoder error can drain an already-queued valid prefix. Paused playback and hardware loss can initiate teardown without waiting for the valid prefix to drain. The worker releases hardware on terminal failure and waits for an explicit playback command. Stop and Quit also release the claim. SwiftUI observes changes to the Core Audio device list and default output. It asks the helper for a fresh snapshot after enumeration settles. The first snapshot keeps an available saved UID or uses the macOS default. Subsequent snapshots select a newly added output, preferring the default if several arrive together. Removing the selected device falls back to the default. With no available default, playback waits for a selection.
+
+A native USB claim can hide the active UID from Core Audio. The picker retains that device during native playback and refreshes after release. If another output was selected during the stream, a three-second grace period prevents the released DAC from overriding it as macOS re-enumerates. Output selection changes apply on the next explicit playback start. Device notifications never start a session.
 
 Stop signals the active startup from outside the worker queue. Commands following Stop use a fresh cancellation flag. Both transports check for cancellation during prefill. A reader blocked in an OS file operation can outlive the session. Its thread owns media and queue data only. On teardown the worker gives the feeder up to 200 ms to join before continuing to release the output. The app explicitly requests Quit and surfaces a failed native handback.
 
@@ -46,7 +48,7 @@ Swift requests artwork for the visible recording. ID3 PIC/APIC and FLAC PICTURE 
 
 ## Playlists, queue, and persistence
 
-Each playlist occurrence has a UUID separate from the underlying file path and source track number. A repeat import or queue insertion can contain another occurrence of the same recording. SACD and cue entries group by source file. Audio files group by the combination of album folder, album title, and tagged album artist. Recognizable disc subfolders of one tagged album share the enclosing album folder. Imports sort affected sections by disc and track number, with stable order for ties. The album menu uses the same sort. Playlist sections follow adjacent tracks so manual ordering stays meaningful.
+Each playlist occurrence has a UUID separate from the underlying file path and source track number. Multi-selection uses these UUIDs. The app processes selected entries in playlist order, preserves selected groups during moves, and saves the first selected occurrence for relaunch. A repeat import or queue insertion can contain another occurrence of the same recording. SACD and cue entries group by source file. Audio files group by the combination of album folder, album title, and tagged album artist. Recognizable disc subfolders of one tagged album share the enclosing album folder. Imports sort affected sections by disc and track number, with stable order for ties. The album menu uses the same sort. Playlist sections follow adjacent tracks so manual ordering stays meaningful.
 
 Album headings are regular scrolling rows. The chevron on the left hides or shows the associated tracks. Collapse state belongs to the window and does not affect the saved playlist or playback queue.
 

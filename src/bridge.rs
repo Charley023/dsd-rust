@@ -182,8 +182,12 @@ impl Bridge {
     fn request(&mut self, fields: &[&str]) -> Result<Vec<String>> {
         match fields {
             ["HELLO", "1"] => Ok(vec!["READY".into(), "1".into()]),
-            ["DEVICES"] => {
-                let mut reply = vec!["DEVICES".into()];
+            [action @ ("DEVICES" | "OUTPUTS")] => {
+                let mut reply = vec![action.to_string()];
+                if *action == "OUTPUTS" {
+                    let default = Device::default_output().and_then(|device| device.uid());
+                    reply.push(default.unwrap_or_default());
+                }
                 for device in Device::all()? {
                     if let (Ok(uid), Ok(name)) = (device.uid(), device.name())
                         && !uid.is_empty()
