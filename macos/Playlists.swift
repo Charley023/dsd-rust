@@ -145,6 +145,24 @@ struct AlbumGroup: Identifiable {
     var title: String { tracks[0].albumTitle }
     var ids: Set<UUID> { Set(tracks.map(\.id)) }
 
+    static func playingAlbumID(for recording: Recording?, in albums: [Self]) -> UUID? {
+        guard let recording else { return nil }
+        // Linked queues preserve the exact occurrence, even for repeated albums.
+        if let exact = albums.first(where: { $0.tracks.contains { $0.id == recording.id } }) {
+            return exact.id
+        }
+        // Play Next and Add to Queue make new occurrences. Only mark a section
+        // when the file and its CUE/SACD track identify one unambiguous album.
+        var match: UUID?
+        for album in albums where album.tracks.contains(where: {
+            $0.path == recording.path && $0.trackNumber == recording.trackNumber
+        }) {
+            guard match == nil else { return nil }
+            match = album.id
+        }
+        return match
+    }
+
     var sortedTracks: [Recording] {
         tracks.enumerated().sorted {
             let left = $0.element.albumOrder

@@ -256,6 +256,7 @@ struct PlayerWindow: View {
 
     private var playlistPane: some View {
         let albums = player.albums
+        let playingAlbum = AlbumGroup.playingAlbumID(for: player.playingRecording, in: albums)
         let expand = editor.disclosure.allCollapsed(albums)
         let action = expand ? "Expand all albums" : "Collapse all albums"
         return VStack(alignment: .leading, spacing: 6) {
@@ -297,7 +298,7 @@ struct PlayerWindow: View {
             }
             List(selection: Binding(get: { player.selectedTracks }, set: player.selectTracks)) {
                 ForEach(Array(albums.enumerated()), id: \.element.headingID) { index, album in
-                    albumHeading(album, index: index)
+                    albumHeading(album, index: index, playing: album.id == playingAlbum)
                     if !editor.disclosure.isCollapsed(album) {
                         ForEach(album.tracks) { row in
                             TrackRow(track: row, playing: player.playingRecording?.id == row.id,
@@ -342,8 +343,9 @@ struct PlayerWindow: View {
         }.frame(minWidth: 280, idealWidth: 335, maxWidth: 370)
     }
 
-    private func albumHeading(_ album: AlbumGroup, index: Int) -> some View {
+    private func albumHeading(_ album: AlbumGroup, index: Int, playing: Bool) -> some View {
         let collapsed = editor.disclosure.isCollapsed(album)
+        let paused = player.transport.state == "paused"
         return HStack(spacing: 6) {
             Button {
                 editor.disclosure.setCollapsed(!collapsed, for: [album])
@@ -357,7 +359,14 @@ struct PlayerWindow: View {
             .buttonStyle(.borderless)
             .accessibilityLabel((collapsed ? "Expand " : "Collapse ") + album.title)
             .help(collapsed ? "Expand album" : "Collapse album")
-            Text(album.title).font(.system(size: 14, weight: .semibold)).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 7) {
+                if playing {
+                    Image(systemName: paused ? "pause.fill" : "speaker.wave.2.fill")
+                        .foregroundStyle(Finish.rust)
+                        .accessibilityLabel(paused ? "Paused" : "Now playing")
+                }
+                Text(album.title).font(.system(size: 14, weight: .semibold)).fixedSize(horizontal: false, vertical: true)
+            }
                 .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
                 .contentShape(Rectangle())
                 .overlay {
@@ -365,6 +374,7 @@ struct PlayerWindow: View {
                         .accessibilityHidden(true)
                 }
                 .help("Drag to reorder albums. Double-click to replace the queue and play this album.")
+                .accessibilityElement(children: .combine)
                 .accessibilityAddTraits(.isHeader)
                 .accessibilityAction(named: "Play album") { player.playAlbum(album) }
             Menu {
@@ -389,6 +399,7 @@ struct PlayerWindow: View {
         }
         .padding(.vertical, 6)
         .modifier(RowHover())
+        .listRowBackground(playing ? Finish.selection : Color.clear)
     }
 
     private var detailsPane: some View {
