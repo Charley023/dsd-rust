@@ -158,3 +158,11 @@ The desktop player, CLI Play and TUI now save private local reports in `~/Librar
 The **×** at the right edge of the error banner clears the displayed message. Its tooltip and accessibility label read **Dismiss error**. It sends no playback command and leaves diagnostic files intact.
 
 An isolated SwiftUI test with simulated DSD64 over DoP at 176400 Hz confirmed that playback continued, the banner stayed hidden through progress updates and a new occurrence of the same error appeared again. No physical DAC was used. All 177 Rust unit tests and four integration tests, Swift checks, formatting, Clippy with the existing SACD exception, release build and strict signature verification passed. The baseline CLI hash was unchanged. See [Automatic diagnostics](TESTING.md#automatic-diagnostics) for the manual log check.
+
+### Stale error after reconnecting the DAC · December 15, 2026
+
+**Listener report on `277a0dd`.** After dismissing a missing-DAC error for a Schubert SACD track, the listener connected the Cayin RU7 and played Bin Hu's *Prelude* (DSD256 DSF, native DSD at 352800 Hz). The earlier message returned during successful playback.
+
+**Fix.** The helper retains the previous failure for diagnostics until the next start. Swift now ignores that historical error when a queue or repeat edit begins and ends stopped. New playback attempts and edits that interrupt active playback still report failures. Audio and logging are unchanged.
+
+**Verification.** The Swift test reproduced the stale banner before the fix and passed afterward with simulated output removal, repeated failed starts, dismissal, reconnection, playback of a different track and progress polling. It also checked a release failure during an active queue edit. The bundled helper retained one simulated missing-device failure in queue, repeat and diagnostics replies and wrote one log. All 177 Rust unit tests and four integration tests passed, including native payload and DoP marker checks. Swift checks, release build, signature verification, formatting and Clippy with the existing SACD exception passed. The baseline CLI hash matched. The updated build awaits the [physical reconnect check](TESTING.md#automatic-diagnostics).

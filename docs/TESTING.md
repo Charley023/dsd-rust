@@ -22,6 +22,7 @@ The Rust tests exercise error reports, permissions, retention, panic capture, gr
 2. Add a disposable copy of a recording to a test playlist, then rename the copy in Finder. Press Play on that entry. Check the newest `.log` for the file name, attempted device, time and error. Click **×** at the right of the error message. Confirm the banner disappears and the log remains. Press Play again and verify the error reappears. Restore the name. This check fails before audio output begins.
 3. During the RU7 unplug test below, compare the newest report with the source and transport shown before unplugging. Look for the last known track, device, carrier, queue and underrun counts, and failure reason. Confirm a subsequent clean Quit leaves the report intact.
 4. If an unexpected exit occurs, reopen the player and check for a recovered report. For native crash details also check macOS DiagnosticReports for the same time and process. Review any paths or device identifiers before sharing.
+5. With the RU7 disconnected, try the Schubert SACD track on the built-in output and dismiss the missing-DAC error. Repeat once to confirm a new failure still appears, then dismiss it. Connect the RU7 and start a different track, such as Bin Hu's DSD256 DSF. Check that the old banner stays hidden while the queue changes and the clock advances on native DSD at 352800 Hz. The original reports should remain available.
 
 ## Native USB deadline regression
 

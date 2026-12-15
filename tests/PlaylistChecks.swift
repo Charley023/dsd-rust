@@ -220,6 +220,7 @@ struct PlaylistChecks {
         try #"""
         #!/bin/sh
         log="$(dirname "$0")/commands"
+        last_error=''
         while IFS= read -r line; do
             printf '%s\n' "$line" >> "$log"
             case "$line" in
@@ -227,14 +228,18 @@ struct PlaylistChecks {
                 OUTPUTS*) if test -e "$(dirname "$0")/outputs"; then
                     cat "$(dirname "$0")/outputs"
                 else printf 'OUTPUTS\tTest Output\tTest Output\tTest Output\n'; fi ;;
-                QUEUE*|REPEAT*) printf 'STATUS\tstopped\t0\t0\t0\t\t\t\t0\t\t\t\n' ;;
                 QUIT*) if test -e "$(dirname "$0")/handback-failed"; then
                     printf 'ERROR\tTest Output: DAC handback failed\n'
                 else printf 'BYE\n'; fi
                 break ;;
                 START_STATUS*) if test -e "$(dirname "$0")/pending"; then printf 'PENDING\n'; continue; fi
+                    if test -n "$last_error"; then
+                        printf 'STATUS\tstopped\t0\t0\t0\t\t\t\t0\t%s\t\t\n' "$last_error"
+                        continue
+                    fi
                     printf 'STATUS\tplaying\t0\t27.25\t120\tDSD256\tTest Output\tnative DSD\t352800\t\tinteger\t\n' ;;
-                START*) printf 'PENDING\n' ;;
+                START*built-in*) last_error='Encore: no attached USB DAC'; printf 'PENDING\n' ;;
+                START*) last_error=''; printf 'PENDING\n' ;;
                 PAUSE*) printf 'STATUS\tpaused\t0\t27.25\t120\tDSD256\tTest Output\tnative DSD\t352800\t\tinteger\t\n' ;;
                 SEEK_AT*) printf 'STATUS\tpaused\t0\t45.75\t120\tDSD256\tTest Output\tnative DSD\t352800\t\tinteger\t\n' ;;
                 STATUS*) if test -e "$(dirname "$0")/disconnect"; then
@@ -242,11 +247,10 @@ struct PlaylistChecks {
                     continue
                 fi
                 printf 'STATUS\tplaying\t0\t28.5\t120\tDSD256\tTest Output\tnative DSD\t352800\t\tinteger\t\n' ;;
-                STOP*) if test -e "$(dirname "$0")/handback-failed"; then
-                    printf 'STATUS\tstopped\t0\t0\t0\t\t\t\t0\tTest Output: DAC handback failed\t\t\n'
-                    continue
+                STOP*|QUEUE*|REPEAT*) if test -e "$(dirname "$0")/handback-failed"; then
+                    last_error='Test Output: DAC handback failed'
                 fi
-                printf 'STATUS\tstopped\t0\t0\t0\t\t\t\t0\t\t\t\n' ;;
+                printf 'STATUS\tstopped\t0\t0\t0\t\t\t\t0\t%s\t\t\n' "$last_error" ;;
             esac
         done
         """#.write(to: spy, atomically: true, encoding: .utf8)
@@ -302,18 +306,39 @@ struct PlaylistChecks {
         precondition(model.selectedDevice == "headphones")
         await model.shutdown()
         precondition(tryRead(store).playback?.bookmark?.elapsed == 28.5)
-        try setOutputs(["Test Output", "built-in"], defaultUID: "Test Output")
-
+        // The helper retains a failed start in idle snapshots until the next START.
+        try setOutputs(["built-in"])
         let restarted = Player(backend: Backend(executable: spy), storeURL: store)
         await restarted.start()
+        for _ in 0..<2 {
+            restarted.playAlbum(restarted.albums[1])
+            for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+            precondition(!restarted.transport.active && restarted.error == "Encore: no attached USB DAC")
+            restarted.error = "" // Dismiss the banner.
+        }
+        try setOutputs(["Test Output", "built-in"], defaultUID: "Test Output")
+        try await restarted.updateDevices()
+        precondition(restarted.selectedDevice == "Test Output" && restarted.error.isEmpty)
+        restarted.setRepeat(.track)
+        for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+        precondition(restarted.error.isEmpty && !restarted.transport.active)
         let originalAlbum = restarted.albums[0]
         restarted.playAlbum(originalAlbum, startingAt: next.id)
         for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
         precondition(restarted.error.isEmpty && restarted.playingRecording?.id == next.id)
+        await restarted.poll()
+        precondition(restarted.error.isEmpty && restarted.transport.elapsed == 28.5)
         precondition(restarted.queued.map(\.id) == [next.id, finale.id])
         precondition(restarted.recordings.map(\.id) == [item.id, next.id, finale.id, encore.id])
         let commands = try String(contentsOf: log, encoding: .utf8)
-        precondition(commands.hasSuffix("QUEUE\t/music/next.dsf\t\t\t/music/finale.dsf\t\t\nREPEAT\ttrack\nSTART\tTest Output\t0\t0.0\nSTART_STATUS\n"))
+        precondition(commands.hasSuffix("QUEUE\t/music/next.dsf\t\t\t/music/finale.dsf\t\t\nREPEAT\ttrack\nSTART\tTest Output\t0\t0.0\nSTART_STATUS\nSTATUS\n"))
+        // Releasing a live output during a queue edit can still fail.
+        let handbackFailed = folder.appendingPathComponent("handback-failed")
+        try Data().write(to: handbackFailed)
+        restarted.clearQueue()
+        for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+        precondition(!restarted.transport.active && restarted.error.contains("handback failed"))
+        try FileManager.default.removeItem(at: handbackFailed)
         restarted.playAlbum(originalAlbum, startingAt: finale.id)
         for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
         precondition(restarted.error.isEmpty && restarted.playingRecording?.id == finale.id)
@@ -348,7 +373,6 @@ struct PlaylistChecks {
         restarted.resumeSaved()
         for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
         precondition(restarted.transport.active && restarted.canStop)
-        let handbackFailed = folder.appendingPathComponent("handback-failed")
         try Data().write(to: handbackFailed)
         restarted.command(["STOP"])
         for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }

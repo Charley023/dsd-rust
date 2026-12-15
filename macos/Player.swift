@@ -483,7 +483,7 @@ final class Player: ObservableObject {
         queuedList = list
         queueInstalled = true
         if let bookmark, !queued.contains(where: { $0.id == bookmark.track }) { self.bookmark = nil }
-        try apply(status, followTrack: false)
+        try apply(status, source: .queue)
         if showingQueue, selectedTracks.count <= 1, let playing = playingRecording?.id, playing != oldPlaying { selection = playing }
         saveProgress()
     }
@@ -587,7 +587,7 @@ final class Player: ObservableObject {
 
     func setRepeat(_ mode: RepeatMode) {
         perform {
-            try self.apply(await self.backend.request(["REPEAT", mode.rawValue]))
+            try self.apply(await self.backend.request(["REPEAT", mode.rawValue]), source: .repeatMode)
             self.repeatMode = mode
             self.saveProgress()
         }
@@ -664,12 +664,14 @@ final class Player: ObservableObject {
         }
     }
 
-    private func apply(_ fields: [String], followTrack: Bool = true) throws {
+    private enum StatusSource { case transport, queue, repeatMode }
+
+    private func apply(_ fields: [String], source: StatusSource = .transport) throws {
         guard fields.count == 12, fields[0] == "STATUS", let index = Int(fields[2]),
               let elapsed = Double(fields[3]), let duration = Double(fields[4]), let rate = Int(fields[8]) else {
             throw invalidReply
         }
-        if followTrack, showingQueue, selectedTracks.count <= 1, fields[1] != "stopped", queued.indices.contains(index),
+        if source != .queue, showingQueue, selectedTracks.count <= 1, fields[1] != "stopped", queued.indices.contains(index),
            (!transport.active || transport.index != index) {
             selection = queued[index].id
         }
@@ -686,6 +688,10 @@ final class Player: ObservableObject {
         }
         if transport.active { markPosition() }
         else if wasActive && fields[9].isEmpty { bookmark = nil }
-        if !fields[9].isEmpty { error = fields[9] }
+        // Idle QUEUE and REPEAT snapshots retain the previous attempt's error.
+        // A fresh start or an edit that stops live playback can report a new one.
+        if !fields[9].isEmpty, source == .transport || wasActive || transport.active {
+            error = fields[9]
+        }
     }
 }
