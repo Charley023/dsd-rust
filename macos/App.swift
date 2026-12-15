@@ -6,6 +6,19 @@ import UniformTypeIdentifiers
 final class Delegate: NSObject, NSApplicationDelegate {
     let player = Player()
     private var quitting = false
+    private lazy var aboutPanel: NSPanel = {
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 360, height: 432),
+                            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        panel.title = "About Rust in Peace"
+        panel.isReleasedWhenClosed = false
+        panel.contentView = NSHostingView(rootView: AboutView())
+        panel.center()
+        return panel
+    }()
+
+    func showAbout() {
+        aboutPanel.makeKeyAndOrderFront(nil)
+    }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         signal(SIGPIPE, SIG_IGN)
@@ -35,11 +48,14 @@ final class Delegate: NSObject, NSApplicationDelegate {
 struct DSDPlayerApp: App {
     @NSApplicationDelegateAdaptor(Delegate.self) private var delegate
     var body: some Scene {
-        Window("DSD Player", id: "player") {
+        Window("Rust in Peace", id: "player") {
             PlayerWindow(player: delegate.player)
         }
         .defaultSize(width: 940, height: 580)
         .commands {
+            CommandGroup(replacing: .appInfo) {
+                Button("About Rust in Peace") { delegate.showAbout() }
+            }
             CommandGroup(after: .help) {
                 Button("Copy Playback Diagnostics") {
                     Task { await delegate.player.copyDiagnostics() }
@@ -49,6 +65,32 @@ struct DSDPlayerApp: App {
                 }
             }
         }
+    }
+}
+
+private struct AboutView: View {
+    private let silver = Color(red: 225/255, green: 227/255, blue: 229/255)
+    private let artwork = Bundle.main.url(forResource: "The-Analogue-Within", withExtension: "png")
+        .flatMap { NSImage(contentsOf: $0) }
+
+    var body: some View {
+        ZStack {
+            Color(red: 16/255, green: 18/255, blue: 20/255)
+            Image(nsImage: artwork ?? NSApp.applicationIconImage)
+                .resizable().interpolation(.high).frame(width: 250, height: 250)
+                .position(x: 180, y: 134.5)
+                .accessibilityLabel("The Analogue Within")
+            Text("Rust in Peace").font(.system(size: 33.5)).tracking(0.125)
+                .position(x: 180, y: 273)
+            Text("Bit-perfect. World imperfect.").font(.system(size: 14)).tracking(0.375)
+                .foregroundStyle(silver.opacity(0.76)).position(x: 180, y: 312.5)
+            Rectangle().fill(Color(red: 173/255, green: 114/255, blue: 80/255))
+                .frame(width: 36, height: 1.5).position(x: 180, y: 338)
+            Text("Native DSD Player for macOS").font(.system(size: 11.5))
+                .foregroundStyle(silver.opacity(0.56)).position(x: 180, y: 363.5)
+        }
+        .foregroundStyle(silver)
+        .frame(width: 360, height: 432)
     }
 }
 

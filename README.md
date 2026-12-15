@@ -1,9 +1,9 @@
-# dsd-rust
+<img src="macos/branding/Wordmark.png" width="600" alt="Rust in Peace — Bit-perfect. World imperfect.">
 
-A bit-perfect command line player for macOS. Samples reach the DAC exactly as the file
-stores them: DSD wrapped in DSD over PCM (DoP) 1.1 or sent natively, and PCM at the file's
-own sample rate. Either way the device is claimed and locked to the rate the recording
-wants, so nothing resamples, mixes, or attenuates on the way.
+**Rust in Peace** is a native macOS music player built on the `dsd-rust` command-line player.
+It sends DSD to the DAC natively or through DSD over PCM (DoP) 1.1 and plays PCM at
+the recording's original sample rate and bit depth. Exclusive playback preserves the
+original samples without resampling, mixing or attenuation.
 
 It reads DSF, DSDIFF, FLAC, and SACD disc images, and splits a file that holds a whole
 side into tracks where a cue sheet sits beside it.
@@ -11,8 +11,12 @@ side into tracks where a cue sheet sits beside it.
 ## macOS desktop player
 
 Build the local SwiftUI app from this checkout with `./macos/build.sh`. Open
-`target/gui-build/DSD Player.app` in Finder. The app bundles its own Rust helper.
+`target/gui-build/Rust in Peace.app` in Finder. The app bundles its own Rust helper.
 All GUI build products go under `target/gui-build`, separate from the CLI in `target/release`.
+
+Upgrading from DSD Player? Quit the old app before opening Rust in Peace. Both use the
+same playlists, playback preferences and diagnostic folders. The app menu includes
+**About Rust in Peace**. See [The Analogue Within](docs/BRANDING.md) for the artwork and design notes.
 
 Use the menu beside the playlist name to create, rename, or delete a playlist. Drag files
 from Finder into the window, or choose **Add files…**. Each import appends to the selected

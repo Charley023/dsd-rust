@@ -8,11 +8,18 @@ CARGO_TARGET_DIR=target/gui-build cargo test --locked --offline
 CARGO_TARGET_DIR=target/gui-build cargo clippy --locked --offline --all-targets --all-features -- -D warnings -A clippy::needless_range_loop
 ./macos/build.sh
 tests/check-playlists.sh
-codesign --verify --deep --strict 'target/gui-build/DSD Player.app'
+codesign --verify --deep --strict 'target/gui-build/Rust in Peace.app'
 shasum -a 256 target/release/dsd-rust
 ```
 
 The existing SACD DST decoder triggers `clippy::needless_range_loop` in a strict run on Rust 1.100. Compare the baseline executable hash with the value in [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md). Use the GUI build's bundled helper when checking new behavior.
+
+## Branding and upgrades
+
+1. Quit the previous DSD Player before opening `target/gui-build/Rust in Peace.app`. Check the Finder and Dock icon against the [approved artwork](BRANDING.md).
+2. Verify the window and app menu say **Rust in Peace**. Check that the saved playlists, output choice if available, queue and resume position appear without starting playback.
+3. Open **Rust in Peace → About Rust in Peace**. Check the silver waveform, name, tagline and descriptor. Close and reopen the panel. The main window should stay available and the transport should remain unchanged.
+4. Check that **Help → Show Diagnostic Logs in Finder** still opens the original DSD Player log directory.
 
 ## Automatic diagnostics
 
@@ -26,14 +33,14 @@ The Rust tests exercise error reports, permissions, retention, panic capture, gr
 
 ## Native USB deadline regression
 
-1. Quit the old app and open the rebuilt DSD Player. Select Cayin RU7 Playback. Use **Resume at 1:58** if still available, or start track 4 of the same album. Confirm stereo DSD256 and native DSD at 352800 Hz.
+1. Quit the old app and open the rebuilt Rust in Peace. Select Cayin RU7 Playback. Use **Resume at 1:58** if still available, or start track 4 of the same album. Confirm stereo DSD256 and native DSD at 352800 Hz.
 2. Let the display turn off during playback while the Mac stays awake, then wake the display. Repeat three times without pausing playback. Note the local times, sound, RU7 indication and underrun counter. Check that the elapsed time keeps advancing and no new error report appears.
 3. Play the album for at least 20 minutes, including a natural transition. Check pause, seek, resume, Stop and handoff to another player. Up to 128 ms of submitted audio can still play after a manual control change.
 4. If another deadline is missed, save the newest report from **Help → Show Diagnostic Logs in Finder**. Verify `window_ms=128` and compare `next_output_frame` with `bus_frame` sampled after the error. Note `last_completion_gap_us`, `feedback_rejections` and `feedback_updates`. Record any display or device changes. Playback should remain stopped until explicitly restarted.
 
 ## Manual application and hardware checks
 
-1. Launch the rebuilt DSD Player. Check that the window and file picker use dark appearance. Create a temporary playlist and drag in a tagged DSF album, a FLAC with artwork, a SACD image with a local cover, and a cue sheet if available. Verify titles and any composer, conductor, work, and movement tags the files actually carry. To check an older playlist, use **Refresh playlist metadata** from its menu.
+1. Launch the rebuilt Rust in Peace. Check that the window and file picker use dark appearance. Create a temporary playlist and drag in a tagged DSF album, a FLAC with artwork, a SACD image with a local cover, and a cue sheet if available. Verify titles and any composer, conductor, work, and movement tags the files actually carry. To check an older playlist, use **Refresh playlist metadata** from its menu.
 2. Check that each album section displays the expected tracks in disc and track order. Select recordings with embedded artwork and local artwork, then a recording without artwork. Use the album menu to move one section, copy it to another playlist, and remove the copy. Confirm the original tracks and files are still available.
 3. Select **Cayin RU7 Playback**. Set a comfortable hardware volume. Play a known stereo DSD256 track and check **DSD256 (11.2896 MHz)**, **native DSD · 352800 Hz · integer**, the RU7 display, and clean sound on both channels. Play a DSD64 track from a real SACD image and check **DoP · 176400 Hz**. For FLAC, check the displayed transport rate against the source.
 4. With DSD256 playing, use **Play next** or **Play album next** and **Add to queue**. Check the queue order. Move an entry while the clock advances and confirm the current track continues. Verify that switching playlists keeps playback running. Use a short test track to check that **Repeat Track** restarts it, **Repeat Queue** wraps at the end, and **Off** stops at the end.
@@ -76,7 +83,7 @@ Use the release app built by `./macos/build.sh`. The preserved CLI at `target/re
        INDEX 01 01:00:00
    ```
 
-2. **Check idle ownership.** Connect the RU7 and play a familiar passage through it in Apple Music. Launch DSD Player with its saved queue. Refresh outputs. Apple Music should continue and DSD Player should stay stopped. Pause the other app, select the RU7 in DSD Player, and set a comfortable hardware volume.
+2. **Check idle ownership.** Connect the RU7 and play a familiar passage through it in Apple Music. Launch Rust in Peace with its saved queue. Refresh outputs. Apple Music should continue and Rust in Peace should stay stopped. Pause the other app, select the RU7 in Rust in Peace, and set a comfortable hardware volume.
 3. **Check native continuity.** Double-click the first cue track with Repeat Off. Let it play *naturally* across both boundaries. Expect the GUI to advance once at each index, elapsed time to restart, the RU7 to retain signal lock, and the sound to match the reference without an extra tick, mute or repeated attack. Within track 3, choose **Help → Copy Playback Diagnostics**. Expect `source_hz = 11289600`, `carrier = native DSD`, `carrier_hz = 352800`, `continuous_transitions = 2` and `underrun_frames = 0`. Repeat the run three times. Record the panel indication actually visible on your RU7.
 4. **Check DoP separately.** Repeat step 3 with a DSD64 DSF and the same cue boundaries, or use consecutive movements from a DSD64 SACD image with a known continuous passage. Expect `source_hz = 2822400`, `carrier = DoP`, `carrier_hz = 176400`, an increasing transition count and zero underruns. A silence already on the recording also plays in the continuous stream.
 5. **Exercise controls.** On each transport pause for five seconds, resume, scrub backward and forward, and skip a track. Switch between Repeat Track, Repeat Queue and Off. Check a natural wrap, a duplicate queue entry, Play Next, moving a pending entry and removing the active occurrence. Check the next audible movement against the displayed title. A manual seek or skip is an intentional discontinuity. Stop and confirm that Resume is cleared.
