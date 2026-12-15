@@ -278,6 +278,10 @@ struct PlaylistChecks {
                 START*) last_error=''; printf 'PENDING\n' ;;
                 PAUSE*) printf 'STATUS\tpaused\t0\t27.25\t120\tDSD256\tTest Output\tnative DSD\t352800\t\tinteger\t\n' ;;
                 SEEK_AT*) printf 'STATUS\tpaused\t0\t45.75\t120\tDSD256\tTest Output\tnative DSD\t352800\t\tinteger\t\n' ;;
+                STATUS_DETAIL*)
+                    index=0
+                    if test -e "$(dirname "$0")/join"; then index=1; fi
+                    printf 'STATUS\tplaying\t%s\t28.5\t120\tDSD256\tTest Output\tnative DSD\t352800\t\tinteger\t\tDIAGNOSTICS\t1\tstate\tplaying\tqueue_index\t%s\tcarrier\tnative DSD\tdevice\tTest Output\tcarrier_hz\t352800\tstream_id\t7\tsource_container\tDSF\tsource_hz\t11289600\tcontinuous_transitions\t%s\n' "$index" "$index" "$index" ;;
                 STATUS*) if test -e "$(dirname "$0")/disconnect"; then
                     printf 'STATUS\tstopped\t0\t0\t0\t\t\t\t0\tUSB disconnected\t\t\n'
                     continue
@@ -386,6 +390,32 @@ struct PlaylistChecks {
         precondition(restarted.recordings.map(\.id) == [item.id, next.id, finale.id, encore.id])
         let commands = try String(contentsOf: log, encoding: .utf8)
         precondition(commands.hasSuffix("QUEUE\t/music/next.dsf\t\t\t/music/finale.dsf\t\t\nREPEAT\ttrack\nSTART\tTest Output\t0\t0.0\nSTART_STATUS\nSTATUS\n"))
+        restarted.inspectorOpen = true
+        await restarted.poll()
+        let native = SignalPath(stream: restarted.transport, cue: false)
+        precondition(native.link == "Direct USB" && native.stages[0].1.contains("11289600 Hz"))
+        precondition(native.stages[2].1.contains("352800 Hz") && native.packing.contains("32 DSD"))
+        precondition(native.metrics.contains { $0.0 == "Underrun silence" && $0.1 == "Unavailable" })
+        let boundary = folder.appendingPathComponent("join")
+        try Data().write(to: boundary)
+        await restarted.poll()
+        precondition(restarted.playingRecording?.id == finale.id)
+        precondition(restarted.transport.detail["continuous_transitions"] == "1")
+        precondition(restarted.transport.detail["stream_id"] == native.stream.detail["stream_id"])
+        try FileManager.default.removeItem(at: boundary)
+        restarted.inspectorOpen = false
+        await restarted.poll()
+        let inspected = try String(contentsOf: log, encoding: .utf8)
+        precondition(inspected == commands + "STATUS_DETAIL\nSTATUS_DETAIL\nSTATUS\n")
+        precondition(restarted.transport.detail.isEmpty && restarted.transport.active)
+        let dop = SignalPath(stream: Transport(state: "paused", carrier: "DoP", rate: 176400,
+                                             detail: ["source_container": "SACD"]), cue: false)
+        precondition(dop.link == "Core Audio" && dop.packing.contains("0xFA") && dop.decoding.contains("unavailable"))
+        let pcm = SignalPath(stream: Transport(state: "playing", carrier: "PCM", rate: 96000,
+                                             detail: ["source_container": "FLAC"]), cue: true)
+        precondition(pcm.stages[0].1.contains("CUE → FLAC") && pcm.decoding.contains("Lossless"))
+        precondition(pcm.stages[2].1.contains("96000 Hz") && pcm.link == "Core Audio")
+        precondition(SignalPath(stream: Transport(), cue: false).integrity == "No active playback")
         // Releasing a live output during a queue edit can still fail.
         let handbackFailed = folder.appendingPathComponent("handback-failed")
         try Data().write(to: handbackFailed)
@@ -412,6 +442,7 @@ struct PlaylistChecks {
         try Data().write(to: disconnect)
         await restarted.poll()
         precondition(!restarted.transport.active && restarted.error.contains("disconnected"))
+        precondition(restarted.transportLabel == "Disconnected" && restarted.transport.detail.isEmpty)
         precondition(restarted.bookmark?.elapsed == 45.75)
         for _ in 0..<100 where restarted.selectedDevice != "built-in" {
             try await Task.sleep(nanoseconds: 10_000_000)

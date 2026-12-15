@@ -3,5 +3,5 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 build="$PWD/target/gui-build"
 swiftc -swift-version 5 -parse-as-library -module-cache-path "$build/swift-cache" \
-  macos/{Backend,Playlists,Player,Artwork,Theme}.swift tests/PlaylistChecks.swift -o "$build/check-playlists"
+  macos/{Backend,Playlists,Player,Artwork,Theme,SignalPath}.swift tests/PlaylistChecks.swift -o "$build/check-playlists"
 "$build/check-playlists" "$build/Rust in Peace.app/Contents/Helpers/dsd-rust"

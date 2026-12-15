@@ -315,6 +315,10 @@ pub struct Output {
 }
 
 impl Output {
+    pub fn stream_channels(&self) -> u32 {
+        self.virtual_layout.mChannelsPerFrame
+    }
+
     pub fn open(
         device: Device,
         request: &Request,

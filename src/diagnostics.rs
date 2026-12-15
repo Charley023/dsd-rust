@@ -383,6 +383,10 @@ mod tests {
             total_frames: 1_764_000,
         };
         let device = DeviceInfo {
+            stream_id: 1,
+            output_channels: 2,
+            storage_bits: 32,
+            usb: None,
             name: "Test DAC".into(),
             carrier: "DoP",
             bits: 24,

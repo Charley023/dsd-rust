@@ -338,9 +338,19 @@ pub struct TrackInfo {
     pub total_frames: u64,
 }
 
+/// Correlate status snapshots without consulting the audio callback.
+pub(crate) fn next_stream_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// What the device settled on for this track.
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
+    pub stream_id: u64,
+    pub output_channels: u32,
+    pub storage_bits: usize,
+    pub usb: Option<crate::output::usb::device::ClaimDetails>,
     pub name: String,
     /// How the audio reaches the DAC: "DoP", "native DSD", or "PCM".
     pub carrier: &'static str,
@@ -448,6 +458,10 @@ impl Session {
             .with_context(|| format!("{} cannot play {format}", target.name))?;
 
         let device = DeviceInfo {
+            stream_id: next_stream_id(),
+            output_channels: output.stream_channels(),
+            storage_bits: output.encoding.bytes_per_sample() * 8,
+            usb: None,
             name: target.name.clone(),
             carrier: format.carrier_name(),
             bits: format.carrier_bits(),

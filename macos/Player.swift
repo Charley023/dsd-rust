@@ -19,6 +19,7 @@ struct Transport {
     var rate = 0
     var sampleEncoding = ""
     var warning = ""
+    var detail = [String: String]()
     var active: Bool { state != "stopped" }
 }
 
@@ -57,7 +58,11 @@ final class Player: ObservableObject {
     var canStop: Bool { ready && (starting || (transport.active && !busy)) }
     var transportLabel: String {
         if starting { return "Starting…" }
-        return busy ? "Working…" : transport.state.capitalized
+        if seeking { return "Seeking…" }
+        if !transport.active, let failure = lastFailure {
+            return failure.localizedCaseInsensitiveContains("disconnected") ? "Disconnected" : "Playback failed"
+        }
+        return transport.active || attempted ? transport.state.capitalized : "Idle"
     }
     var canResume: Bool { !transport.active && hasOutput && bookmark != nil }
     var albums: [AlbumGroup] { AlbumGroup.group(recordings) }
@@ -95,6 +100,10 @@ final class Player: ObservableObject {
         saveProgress()
         return await backend.shutdown()
     }
+    @Published var inspectorOpen = false
+    @Published private(set) var lastFailure: String?
+    @Published private(set) var seeking = false
+    private var attempted = false
     @Published var devices: [OutputDevice] = []
     @Published var selectedDevice = ""
     @Published var transport = Transport()
@@ -532,6 +541,7 @@ final class Player: ObservableObject {
 
     private func playIndex(_ index: Int, seconds: Double = 0) async throws {
         try Task.checkCancellation()
+        attempted = true
         starting = true
         defer { starting = false }
         do {
@@ -555,6 +565,7 @@ final class Player: ObservableObject {
             }
             throw CancellationError()
         } catch {
+            lastFailure = error.localizedDescription
             transport = Transport()
             throw error
         }
@@ -631,9 +642,12 @@ final class Player: ObservableObject {
 
     private func sendTransport(_ fields: [String]) async throws {
         do {
+            seeking = fields.first?.hasPrefix("SEEK") == true
+            defer { seeking = false }
             try apply(await backend.request(fields))
             saveProgress()
         } catch {
+            lastFailure = error.localizedDescription
             transport = Transport()
             throw error
         }
@@ -660,7 +674,7 @@ final class Player: ObservableObject {
         polling = true
         defer { polling = false }
         do {
-            let status = try await backend.request(["STATUS"])
+            let status = try await backend.request([inspectorOpen ? "STATUS_DETAIL" : "STATUS"])
             if revision == before {
                 let oldTrack = playingRecording?.id
                 try apply(status)
@@ -669,14 +683,14 @@ final class Player: ObservableObject {
                 }
             }
         } catch {
-            if revision == before { self.error = error.localizedDescription; transport = Transport() }
+            if revision == before { self.error = error.localizedDescription; lastFailure = self.error; transport = Transport() }
         }
     }
 
     private enum StatusSource { case transport, queue, repeatMode }
 
     private func apply(_ fields: [String], source: StatusSource = .transport) throws {
-        guard fields.count == 12, fields[0] == "STATUS", let index = Int(fields[2]),
+        guard fields.count >= 12, fields[0] == "STATUS", let index = Int(fields[2]),
               let elapsed = Double(fields[3]), let duration = Double(fields[4]), let rate = Int(fields[8]) else {
             throw invalidReply
         }
@@ -688,7 +702,8 @@ final class Player: ObservableObject {
         let wasNative = transport.carrier == "native DSD"
         transport = Transport(state: fields[1], index: index, elapsed: elapsed, duration: duration,
                               format: fields[5], device: fields[6], carrier: fields[7], rate: rate,
-                              sampleEncoding: fields[10], warning: fields[11])
+                              sampleEncoding: fields[10], warning: fields[11],
+                              detail: SignalPath.details(fields))
         if wasNative && !transport.active {
             if fields[9].isEmpty && playbackOutput != selectedDevice {
                 returningOutput = (playbackOutput, .now + .seconds(3))
@@ -701,6 +716,9 @@ final class Player: ObservableObject {
         // A fresh start or an edit that stops live playback can report a new one.
         if !fields[9].isEmpty, source == .transport || wasActive || transport.active {
             error = fields[9]
+            lastFailure = error
+        } else if transport.active || wasActive {
+            lastFailure = nil
         }
     }
 }

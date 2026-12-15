@@ -405,9 +405,15 @@ impl Bridge {
                 }
                 self.snapshot()
             }
-            ["DIAGNOSTICS"] => {
+            [action @ ("DIAGNOSTICS" | "STATUS_DETAIL")] => {
+                // Use the same published snapshot on both sides of a track boundary.
                 let status = self.latest_status();
-                let mut data = vec!["DIAGNOSTICS".into(), "1".into()];
+                let mut data = if *action == "STATUS_DETAIL" {
+                    Self::status_fields(status.clone())
+                } else {
+                    Vec::new()
+                };
+                data.extend(["DIAGNOSTICS".into(), "1".into()]);
                 let mut field = |key: &str, value: String| {
                     data.extend([key.to_owned(), value]);
                 };
@@ -418,6 +424,40 @@ impl Bridge {
                         crate::audio::AudioFormat::Dsd(f) => (f.rate.hz(), 1),
                         crate::audio::AudioFormat::Pcm(f) => (f.rate, f.bits),
                     };
+                    field("stream_id", device.stream_id.to_string());
+                    field(
+                        "source_encoding",
+                        if track.format.dsd().is_some() {
+                            "DSD"
+                        } else {
+                            "PCM"
+                        }
+                        .into(),
+                    );
+                    field("requested_uid", self.uid.clone());
+                    field("carrier_bits", device.bits.to_string());
+                    field("storage_bits", device.storage_bits.to_string());
+                    field("output_channels", device.output_channels.to_string());
+                    if device.buffer_frames > 0 {
+                        field("buffer_frames", device.buffer_frames.to_string());
+                    }
+                    field("queue_frames", status.progress.queue_frames.to_string());
+                    if let Some(usb) = device.usb {
+                        field("usb_id", format!("{:04x}:{:04x}", usb.vendor, usb.product));
+                        field(
+                            "claim_ms",
+                            format!("{:.1}", usb.elapsed.as_secs_f64() * 1000.0),
+                        );
+                        field("claim_attempts", usb.attempts.to_string());
+                        field("claim_polls", usb.polls.to_string());
+                        field("usb_control", usb.native.control_interface.to_string());
+                        field("usb_stream", usb.native.streaming_interface.to_string());
+                        field("usb_alt", usb.native.alt_setting.to_string());
+                        field("usb_out", format!("0x{:02x}", usb.native.out_endpoint));
+                        if let Some(ep) = usb.native.feedback_endpoint {
+                            field("usb_feedback", format!("0x{ep:02x}"));
+                        }
+                    }
                     field("queue_index", status.index.to_string());
                     field("source_container", track.container.into());
                     field("source_hz", rate.to_string());

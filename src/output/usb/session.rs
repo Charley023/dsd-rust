@@ -101,6 +101,8 @@ impl Drop for Feeder {
 }
 
 pub struct NativeSession {
+    stream_id: u64,
+    usb: super::device::ClaimDetails,
     pub(crate) sequence: Sequence,
     stream: NativeStream,
     /// Shared with the reader thread, which gives it up whenever a seek asks for it.
@@ -283,7 +285,9 @@ impl NativeSession {
         }
         let name = claim.name().to_owned();
 
-        target.dac = Some(claim.hold(stop)?);
+        let held = claim.hold(stop)?;
+        let usb = held.details;
+        target.dac = Some(held);
         crate::player::check_cancelled(stop)?;
         state.frames_played.store(initial_frame, Ordering::Relaxed);
         let stream = NativeStream::start(
@@ -296,6 +300,8 @@ impl NativeSession {
         .with_context(|| format!("{name} cannot play {} natively", format.rate))?;
 
         Ok(Self {
+            stream_id: crate::player::next_stream_id(),
+            usb,
             sequence: sequence.clone(),
             stream,
             source,
@@ -365,6 +371,10 @@ impl NativeSession {
 
     pub fn device(&self) -> DeviceInfo {
         DeviceInfo {
+            stream_id: self.stream_id,
+            output_channels: u32::from(self.usb.native.channels),
+            storage_bits: 32,
+            usb: Some(self.usb),
             name: self.info.name.clone(),
             carrier: "native DSD",
             bits: 32,

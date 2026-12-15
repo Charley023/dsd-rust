@@ -163,10 +163,10 @@ struct PlayerWindow: View {
             }
             Divider()
             VStack(spacing: Finish.gap) {
+                SignalPanel(player: player)
                 playbackScrubber
                 HStack {
                     Group {
-                        Text(player.transportLabel).font(.headline).foregroundStyle(Finish.silver)
                         if let bookmark = player.bookmark, !active {
                             Button("Resume at " + playbackTime(bookmark.elapsed)) { player.resumeSaved() }
                                 .disabled(!player.canResume)
@@ -412,7 +412,6 @@ struct PlayerWindow: View {
                                 Spacer()
                                 Text("Queue \(player.transport.index + 1) of \(player.queued.count)").monospacedDigit()
                             }.foregroundStyle(Finish.secondary)
-                            Text([player.transport.carrier, "\(player.transport.rate) Hz", player.transport.sampleEncoding, player.transport.device].joined(separator: " · "))
                             if !player.transport.warning.isEmpty { Text(player.transport.warning).foregroundStyle(.orange) }
                         }
                         if let fields = recording.metadata?.details, !fields.isEmpty {
@@ -451,11 +450,6 @@ struct PlayerWindow: View {
             .disabled(disabled).help(label).accessibilityLabel(label)
     }
 
-}
-
-func playbackTime(_ seconds: Double) -> String {
-    let n = Int(seconds.isFinite ? min(max(0, seconds), 1_000_000_000) : 0)
-    return String(format: "%d:%02d", n / 60, n % 60)
 }
 
 private final class ScrubPreview: ObservableObject {

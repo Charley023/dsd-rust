@@ -202,6 +202,7 @@ impl Dac {
     /// a window this process never saw. Polling harder does not help, because nothing will
     /// open that window again, so a race that comes up empty forces another re-enumeration.
     pub fn acquire(self, stop: &AtomicBool) -> Result<Held> {
+        let started = Instant::now();
         let mut last = None;
         for attempt in 1..=RACE_ATTEMPTS {
             if !self.force_reenumeration(stop)? {
@@ -211,7 +212,11 @@ impl Dac {
                 );
             }
             match self.race(stop) {
-                Ok(held) => return Ok(held),
+                Ok(mut held) => {
+                    held.details.attempts = attempt;
+                    held.details.elapsed = started.elapsed();
+                    return Ok(held);
+                }
                 Err(error)
                     if error.is::<HandbackFailure>()
                         || error.is::<crate::player::PlaybackCancelled>() =>
@@ -310,13 +315,7 @@ impl Dac {
                     if let Some(previous) = partial_device.take() {
                         call!(previous, Release);
                     }
-                    return Ok(Held::claim(
-                        device,
-                        control,
-                        streaming,
-                        self.native,
-                        self.name.clone(),
-                    ));
+                    return Ok(Held::claim(device, control, streaming, self, polls));
                 }
                 if partial_device.is_none() && (control.is_some() || streaming.is_some()) {
                     partial_device = Some(device);
@@ -354,12 +353,24 @@ impl Drop for Dac {
     }
 }
 
+/// Immutable observations from the original successful claim, retained across reuse.
+#[derive(Clone, Copy, Debug)]
+pub struct ClaimDetails {
+    pub vendor: u16,
+    pub product: u16,
+    pub native: NativeDsd,
+    pub attempts: u32,
+    pub polls: u32,
+    pub elapsed: Duration,
+}
+
 /// Both audio interfaces of one DAC, held open so `usbaudiod` cannot take them back.
 pub struct Held {
     device: DeviceRef,
     streaming: InterfaceRef,
     pub native: NativeDsd,
     pub name: String,
+    pub details: ClaimDetails,
     owns_claim: bool,
 }
 
@@ -373,9 +384,11 @@ impl Held {
         device: DeviceRef,
         control: InterfaceRef,
         streaming: InterfaceRef,
-        native: NativeDsd,
-        name: String,
+        dac: &Dac,
+        polls: u32,
     ) -> Self {
+        let name = dac.name.clone();
+        let native = dac.native;
         // Reaching here means `race` just opened both interfaces, which the previous holder
         // must therefore have closed. So an entry still sitting here belongs to a `Held`
         // that leaked, and handing that DAC back beats dropping its refs on the floor.
@@ -391,6 +404,14 @@ impl Held {
             streaming,
             native,
             name,
+            details: ClaimDetails {
+                vendor: dac.vendor,
+                product: dac.product,
+                native,
+                attempts: 0,
+                polls,
+                elapsed: Duration::ZERO,
+            },
             owns_claim: true,
         }
     }

@@ -298,6 +298,10 @@ mod tests {
                 total_frames: 42_336_000,
             }),
             device: Some(DeviceInfo {
+                stream_id: 1,
+                output_channels: 2,
+                storage_bits: 32,
+                usb: None,
                 carrier: "DoP",
                 bits: 24,
                 name: "Topping D50".to_owned(),

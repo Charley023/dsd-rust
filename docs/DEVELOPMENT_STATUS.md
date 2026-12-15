@@ -186,3 +186,9 @@ Drag an album title to move its complete section. The insertion line follows alb
 ## Phase 4 · December 15, 2026
 
 The owner signed off Phase 3 on December 14. The approved artwork and playlist workflow remain in place. Phase 4.1 introduces reusable dark styling, a flexible cover beside the recording title and artists, details below, separate playlist and queue counts, revised controls and window frame restoration. A separate initial review copy lives under `target/gui-build/Phase-4.1`. Release build, strict signature check and Swift checks passed. The isolated macOS preview showed the long title, cover fixture, queue and playing marker after Space with simulated DSD256. No hardware playback or owner visual acceptance inferred.
+
+### Phase 4.2 · Inline signal path
+
+The existing 250 ms poll substitutes STATUS_DETAIL when expanded. The helper returns one coherent snapshot. DeviceInfo now carries stream identity, stream channels, storage width and native claim measurements. These observations do not change the render callbacks, payload, stream selection or acquisition policy. Detailed engineering readings are collapsed initially. Per-sector SACD compression, physical lock, post-release driver state and lifetime error totals are unavailable.
+
+The Swift test initially caught a changed pending-state label. Restored “Starting…” and reran successfully, including synthetic native, DoP, PCM, join, seek, error and inspector command checks. Release build, strict signing, formatting, Clippy and 177 + 4 Rust tests passed. Physical verification remains open.
