@@ -19,8 +19,19 @@ The native SwiftUI app bundles a single long-lived Rust helper. SwiftUI manages 
 | `PLAY` | Start the requested queue index on the selected device. An optional offset starts the reader at its supported seek boundary before audio is queued. |
 | `START` / `START_STATUS` | SwiftUI starts the selected track and polls for completion. The helper returns `PENDING` while the worker opens the source, acquires the output or prefills. Stop and Quit can interrupt this wait. |
 | `SEEK_AT` | Seek to an absolute timestamp in the current track. The queue index guards against a scrub targeting a track that has already advanced. |
+| `STATUS_DETAIL` | Return the twelve STATUS fields followed by DIAGNOSTICS version 1 pairs, both from a single published snapshot. Replaces the ordinary poll when the inspector is expanded. |
 | `DIAGNOSTICS` | Read a versioned key/value snapshot from the active helper. Help → Copy Playback Diagnostics copies it during playback or after a playback error. |
 | `PAUSE`, `SEEK`, `STOP`, `STATUS`, `QUIT` | Control transport and return the actual playback state. |
+
+## Window and macOS integration
+
+The one primary SwiftUI window keeps the album list on the left. The current queue occurrence takes precedence over the browsing selection for artwork and metadata. AppKit remembers the frame and SwiftUI stores the inspector preference separately from playlist JSON. The [signal path reference](SIGNAL_PATH.md) defines evidence and counter scope.
+
+The only new playback observations are a process-local stream ID, sample storage and output channel dimensions, and the original claim timing, retry and USB descriptor fields. They travel through DeviceInfo and the existing publication path. Timing starts outside the claim retry loop. Claim observations follow Held when reused. There is no additional buffer inspection, USB query or callback logging. The extended bridge is additive. Normal STATUS and command replies retain their shape.
+
+SystemPlayback follows confirmed Player state. It attaches MPRemoteCommandCenter targets to one queue occurrence and clears them and MPNowPlayingInfoCenter on Stop, failure, a new start or Quit. A release or transition can complete between polls. Media actions check identity and readiness on the main actor. Position is anchored on changes, seeks and drift, and macOS advances the clock. ArtworkView supplies the same off-thread decoded thumbnail. No second artwork request runs for Now Playing.
+
+The playback activity uses only idleSystemSleepDisabled. Pause, end, failure, Stop and Quit end the activity. Workspace sleep clears system integration and requests Stop, cancelling a pending acquisition or deferring until the current command finishes. Wake does not start playback. File and Playback menus and the Dock reuse Player. Finder file opens wait for initialization or an outstanding edit, validate explicitly supplied regular files, then use IMPORT_DETAIL. Folder import remains an explicit separate action.
 
 ## Audio path
 

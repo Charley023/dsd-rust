@@ -1,6 +1,6 @@
 <img src="macos/branding/Wordmark.png" width="600" alt="Rust in Peace — Bit-perfect. World imperfect.">
 
-**Rust in Peace** is a native macOS music player built on the `dsd-rust` command-line player.
+**Rust in Peace** is a minimalist, album-oriented native DSD music player for macOS built on the `dsd-rust` command-line player.
 It sends DSD to the DAC natively or through DSD over PCM (DoP) 1.1 and plays PCM at
 the recording's original sample rate and bit depth. Exclusive playback preserves the
 original samples without resampling, mixing or attenuation.
@@ -14,6 +14,12 @@ Build the local SwiftUI app from this checkout with `./macos/build.sh`. Open
 `target/gui-build/Rust in Peace.app` in Finder. The app bundles its own Rust helper.
 All GUI build products go under `target/gui-build`, separate from the CLI in `target/release`.
 
+For local installation, copy the whole **Rust in Peace.app** into Applications. The app is
+ad hoc signed for local use. Keep the helper and resources inside the bundle. The built app
+needs no checkout, Rust toolchain or separate command-line installation. To update, quit the
+running app, rebuild with the same command and replace only the app bundle. Run
+`tests/check-standalone.sh` after rebuilding to check a separate copy.
+
 Upgrading from DSD Player? Quit the old app before opening Rust in Peace. Both use the
 same playlists, playback preferences and diagnostic folders. The app menu includes
 **About Rust in Peace**. See [The Analogue Within](docs/BRANDING.md) for the artwork and design notes.
@@ -22,6 +28,10 @@ Use the menu beside the playlist name to create, rename, or delete a playlist. D
 from Finder into the window, or choose **Add files…**. Each import appends to the selected
 playlist. Cue sheets and SACD images expand into individual tracks. **Add folder…** imports
 supported recordings directly inside the folder you choose, in filename order.
+
+Finder → Open With → Rust in Peace adds supported files to the selected playlist without
+starting playback. The app registers as an alternate viewer. Only SACD images are supported
+among ISO files. The normal cue and disc track expansion rules apply.
 
 Select a track, Command-click for individual selections, or Shift-click for a range.
 Use the arrows beneath the list to reorder the selection. Delete and the minus button remove
@@ -49,8 +59,10 @@ Choose the DAC under **Output**, select a track, and press **Play**. Space pause
 resumes the current track. The arrows select tracks while stopped and skip tracks
 during playback. The five-second buttons seek within the current recording.
 
-**Source** describes the recording. **Transport** shows the active session's carrier,
-frame rate, and sample encoding. For example, stereo native DSD256 on a Cayin RU7
+Click the summary above the scrubber or press **⌘I** to expand the
+[signal path](docs/SIGNAL_PATH.md). It separates the recording from the active transport,
+output and DAC. Expand **Engineering diagnostics** for stream identity, buffering, joins
+and available USB measurements. For example, stereo native DSD256 on a Cayin RU7
 can show a source rate of 11.2896 MHz and a USB frame rate of 352800 Hz. Stop releases
 the output. Consecutive compatible tracks share a stream, including native DSD and DoP.
 **Help → Copy Playback Diagnostics** reports the source and carrier clocks, continuous transitions and
@@ -63,6 +75,12 @@ and open the newest `.log`. After an abrupt exit, reopen the player once to reco
 the last snapshot. A `.pending` file is normal while the player is running.
 The player keeps the latest 30 reports. Review them before sharing because they can
 contain recording names, paths and device identifiers. Nothing is uploaded.
+
+Use **Space** to play or pause, **⌘.** to stop, **⌘← / ⌘→** to step tracks and
+**⌥⌘← / ⌥⌘→** to seek five seconds. **⌘O** adds files and **⇧⌘O** adds folders.
+The Dock menu follows the player state. Media keys and system Now Playing are available
+during an active session. Playback allows display sleep. Explicit system sleep requests
+Stop and wake stays silent. See the [Phase 4 checks](docs/TESTING.md#phase-4-acceptance).
 
 The playlist groups albums and exposes whole-album actions in each section. Select a
 track to see available classical metadata and embedded or local cover art. Use **Queue**

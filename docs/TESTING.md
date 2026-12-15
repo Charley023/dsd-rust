@@ -1,6 +1,6 @@
 # Testing
 
-Keep all build and test products under `target/gui-build`.
+Keep build products under `target/gui-build`. The standalone test uses a disposable copy outside the repository.
 
 ```sh
 cargo fmt --all -- --check
@@ -8,11 +8,35 @@ CARGO_TARGET_DIR=target/gui-build cargo test --locked --offline
 CARGO_TARGET_DIR=target/gui-build cargo clippy --locked --offline --all-targets --all-features -- -D warnings -A clippy::needless_range_loop
 ./macos/build.sh
 tests/check-playlists.sh
+tests/check-standalone.sh
 codesign --verify --deep --strict 'target/gui-build/Rust in Peace.app'
 shasum -a 256 target/release/dsd-rust
 ```
 
 The existing SACD DST decoder triggers `clippy::needless_range_loop` in a strict run on Rust 1.100. Compare the baseline executable hash with the value in [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md). Use the GUI build's bundled helper when checking new behavior.
+
+## Phase 4 acceptance
+
+The automated Swift checks use a real idle helper, temporary stores and scripted playback snapshots. They cover the inspector request sequence, metadata across a simulated join, DSD and PCM displays, stale remote actions, Finder imports, sleep token lifetime, Stop and failure cleanup. The standalone script checks signature, resources, system-only dependencies and an idle helper round trip. It does not open the GUI or play audio.
+
+### Local application and usability
+
+1. Quit all copies. Copy the whole new app outside the repository, then launch from Finder. Check the icon, app name and About panel, saved playlists, queue, output and bookmark. Confirm silent idle and a disabled Stop. Use a disposable playlist for changes.
+2. Choose Finder → Open With → Rust in Peace on a DSF, FLAC or cue sheet while running, then while quit. Confirm only the requested recordings appear, with no playback or default-player change. Try a file with a multilingual name. Verify that a non-SACD ISO produces an explicit error.
+3. Check a long title, embedded cover, sidecar cover and missing cover. Zoom, restore and narrow the window. Switch quickly between albums. Check the cover beside the title, details below, scrolling and access to controls. Relaunch to check frame and inspector restoration. Type a space in a playlist name. Confirm it enters text.
+4. Drag collapsed and expanded albums, expand or collapse all, batch-select tracks and check sorting and queue actions. Double-click an album, browse a different playlist and check the playing track and independent queue remain identifiable. Test Repeat and restoring a saved position after relaunch.
+
+### Cayin RU7 and macOS controls
+
+1. With a comfortable hardware volume, confirm the RU7 remains available to another player during launch, connection and idle inspector use. Stop that player before the listening checks. Select the RU7.
+2. Play two consecutive compatible DSD256 DSF tracks. Press **⌘I** and expand **Engineering diagnostics**. Expect **11289600 Hz source**, **native DSD**, **352800 Hz word rate**, 32-bit USB packing and the acquired device. Record stream ID, joins and underrun frames. The measured claim time can vary. USB queued audio includes transfers in flight.
+3. Toggle the inspector repeatedly, scroll the playlist, resize and let the display sleep and wake. Check uninterrupted listening, a running clock, correct cover and unchanged stream ID. Let the next track begin naturally. Confirm title, elapsed and artwork advance, the ID stays and joins increase. Listen for gaps and check the RU7 panel. Use the [cue reference below](#phase-3--cayin-ru7-acceptance) for a controlled seam.
+4. Repeat with DSD64 DSF or SACD. Expect **2822400 Hz source**, **DoP**, **176400 Hz carrier** and Core Audio. Compare **Help → Copy Playback Diagnostics** with the panel. An unconfirmed mixing switch does not establish active mixing. Check FLAC at a known rate and bit depth, including a CUE if available. Expect original PCM rate and precision. Check a natural change between incompatible formats starts a new stream and updates all readings.
+5. Try Space, **⌘← / ⌘→**, **⌥⌘← / ⌥⌘→**, scrub, Dock controls, media keys and system Now Playing. Verify duration, artist, cover, position after a seek and paused state. Check media keys with another player after Stop. No idle remote command should start Rust in Peace.
+6. Inspect `pmset -g assertions` during playback, Pause and Stop. Check the player’s idle-system assertion exists only while playing. Let the display sleep during a longer listen. Request system sleep explicitly and confirm no automatic restart after wake. Test **⌘.** during startup and **⌘Q** while playing.
+7. Unplug during playback and while paused, then reconnect. Confirm the error, cleared live readings and system metadata, no automatic restart, and a fresh explicit retry. Check **×** dismisses the banner. After ordinary Stop and Quit, try Apple Music and Pine Player Pro separately. Confirm ownership returns and no new playback error appears.
+
+Record source, transport and rate, stream ID before and after, joins, underrun frames, software errors, RU7 indication and listening observations separately. Compare with [signal path definitions](SIGNAL_PATH.md). Owner sign-off follows these checks.
 
 ## Branding and upgrades
 

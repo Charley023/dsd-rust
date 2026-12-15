@@ -2,6 +2,8 @@
 
 Develop the native macOS player on the `macos-gui` branch. Read [ROADMAP.md](ROADMAP.md) and [the development status](docs/DEVELOPMENT_STATUS.md) before starting work. Follow the scope of the active session.
 
+Phase 4 is awaiting owner acceptance. Keep the [approved identity](docs/BRANDING.md) and the single primary listening window. Do not begin the Phase 5 core engine audit as part of interface work.
+
 ## Product constraints
 
 - Preserve bit-perfect audio. Keep DSD native or DoP according to the existing transport selection, and send FLAC PCM at its source rate and width. Use neither DSP nor resampling. Report unsupported formats and devices explicitly.
@@ -9,6 +11,8 @@ Develop the native macOS player on the `macos-gui` branch. Read [ROADMAP.md](ROA
 - Restore session preferences and the playback position silently. Only an explicit playback action may acquire a DAC.
 - Keep the SwiftUI frontend backed by the existing persistent Rust helper. Audio processing and device ownership belong in Rust. DriverKit and custom system extensions are outside this project.
 - Preserve the shared CLI, TUI and SwiftUI playback path. Verify compatible transitions with the per-channel payload and DoP marker tests. Keep RU7 hardware acceptance separate from software continuity results.
+- Keep the [signal path](docs/SIGNAL_PATH.md) read-only. Use the worker snapshot for active transport and ownership. Separate the selected preference, engineering invariants, test results and physical measurements.
+- Route system actions through Player. File opening, system wake and session restoration must stay silent. Preserve the bundle ID, playlist store and logs.
 
 ## Working practices
 

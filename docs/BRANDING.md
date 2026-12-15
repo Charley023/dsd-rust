@@ -24,6 +24,12 @@ Keep the restrained industrial finish of Japanese high-end audio equipment. Pres
 
 The About panel uses a darker surround (`#101214`) to separate the graphite icon from the window. The name and tagline use the macOS system font. The supporting line reads “Native DSD Player for macOS”.
 
+## Listening window and bundle
+
+Rust in Peace is a minimalist, album-oriented native DSD music player for macOS. The owner chose a cover beside the recording title, artist and album, with metadata below. The playlist stays on the left. The transport summary opens the signal path in the same window. Keep one dark layout at all sizes. `macos/Theme.swift` defines Finish for palette, type, spacing, rules, focus, hover, selection and shared controls. Keep rust accents restrained and titanium text readable.
+
+The approved icon and About design remain unchanged. The local app bundles the upstream MIT license in Contents/Resources, keeps identifier `local.dsd-rust.player` and preserves `DSDPlayer`, `dsd-rust` and the DSD Player support and log folders. See [installation and updating](../README.md#macos-desktop-player).
+
 ## Artwork and production files
 
 | File | Purpose |
