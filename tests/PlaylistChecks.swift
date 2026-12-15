@@ -144,6 +144,42 @@ struct PlaylistChecks {
         precondition(FileManager.default.fileExists(atPath: cue.path))
         await cold.shutdown()
 
+        // Distinct folders may have the same album title. Preserve manual order and duplicate occurrences.
+        let a = Recording(path: "/a/2.dsf", trackNumber: "2", title: "Second", artist: "", album: "Suite")
+        let b = Recording(path: "/a/1.dsf", trackNumber: "1", title: "First", artist: "", album: "Suite")
+        let c = Recording(path: "/b/1.dsf", trackNumber: "1", title: "First", artist: "", album: "Suite")
+        let d = Recording(path: "/c/1.dsf", trackNumber: "1", title: "First", artist: "", album: "Suite")
+        let duplicate = b.copyForQueue()
+        var collection = SavedPlaylists()
+        collection.lists[0].tracks = [a, b, duplicate, c, d]
+        try collection.save(to: store)
+        let drag = player()
+        await drag.start()
+        drag.selectTracks([b.id, c.id])
+        drag.addToQueue([c, b], next: false)
+        try await finish(drag)
+        let independent = drag.queued.map(\.id)
+        drag.moveAlbum(a.id, beforeIndex: 3)
+        try await finish(drag)
+        precondition(drag.recordings.map(\.id) == [c.id, d.id, a.id, b.id, duplicate.id])
+        precondition(drag.selectedTracks == [b.id, c.id] && drag.queued.map(\.id) == independent)
+        drag.selectTracks([])
+        drag.moveAlbum(a.id, beforeIndex: 1)
+        try await finish(drag)
+        precondition(drag.selectedTracks.isEmpty && drag.albums.map(\.id) == [c.id, a.id, d.id])
+        for index in [-1, 1, 2, 4] {
+            drag.moveAlbum(a.id, beforeIndex: index)
+            precondition(!drag.busy)
+        }
+        drag.moveAlbum(UUID(), beforeIndex: 0)
+        precondition(!drag.busy)
+        await drag.shutdown()
+        let reordered = player()
+        await reordered.start()
+        precondition(reordered.recordings.map(\.id) == [c.id, a.id, b.id, duplicate.id, d.id])
+        precondition(reordered.queued.map(\.id) == independent && !reordered.transport.active)
+        await reordered.shutdown()
+
         let clean = try FileManager.default.contentsOfDirectory(atPath: logs.path)
         precondition(clean.isEmpty)
         try await checkHelperCrash(in: folder)
@@ -212,7 +248,7 @@ struct PlaylistChecks {
         precondition(tryRead(store).current.tracks[0].metadata == nil)
 
         saved.playback = PlaybackMemory(output: "Test Output", repeatMode: .track, selection: item.id,
-                                        queue: [item], linkedPlaylist: saved.selected,
+                                        queue: saved.current.tracks, linkedPlaylist: saved.selected,
                                         bookmark: Bookmark(track: item.id, elapsed: 27.25))
         try saved.save(to: store)
         let spy = folder.appendingPathComponent("bridge-spy")
@@ -247,7 +283,11 @@ struct PlaylistChecks {
                     continue
                 fi
                 printf 'STATUS\tplaying\t0\t28.5\t120\tDSD256\tTest Output\tnative DSD\t352800\t\tinteger\t\n' ;;
-                STOP*|QUEUE*|REPEAT*) if test -e "$(dirname "$0")/handback-failed"; then
+                STOP*|QUEUE*|REPEAT*) if test -e "$(dirname "$0")/remap"; then
+                    printf 'STATUS\tplaying\t%s\t28\t120\tDSD256\tTest Output\tnative DSD\t352800\t\tinteger\t\n' "$(cat "$(dirname "$0")/remap")"
+                    continue
+                fi
+                if test -e "$(dirname "$0")/handback-failed"; then
                     last_error='Test Output: DAC handback failed'
                 fi
                 printf 'STATUS\tstopped\t0\t0\t0\t\t\t\t0\t%s\t\t\n' "$last_error" ;;
@@ -294,6 +334,20 @@ struct PlaylistChecks {
         precondition(model.transport.state == "playing" && model.transport.elapsed == 27.25)
         let played = try String(contentsOf: log, encoding: .utf8)
         precondition(played.contains("START\tTest Output\t0\t27.25\n"))
+        // Drag a playing album down and back. Only QUEUE should reach the worker.
+        let remap = folder.appendingPathComponent("remap")
+        for (destination, index) in [(2, 1), (0, 0)] {
+            try String(index).write(to: remap, atomically: true, encoding: .utf8)
+            model.moveAlbum(item.id, beforeIndex: destination)
+            for _ in 0..<100 where model.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+            precondition(model.error.isEmpty && model.playingRecording?.id == item.id)
+            precondition(model.transport.index == index && model.bookmark?.track == item.id)
+            precondition(model.queued.map(\.id) == model.recordings.map(\.id))
+        }
+        try FileManager.default.removeItem(at: remap)
+        let edits = try String(contentsOf: log, encoding: .utf8).dropFirst(played.count).split(separator: "\n")
+        precondition(edits.count == 2 && edits.allSatisfy { $0.hasPrefix("QUEUE\t") })
+        precondition(edits[0] == "QUEUE\t/music/encore.dsf\t\t3\t/music/track.dsf\t\t0\t/music/next.dsf\t\t1\t/music/finale.dsf\t\t2")
         try setOutputs(["built-in", "display"])
         try await model.updateDevices()
         precondition(model.selectedDevice == "Test Output" && model.hasOutput && !model.outputPending)

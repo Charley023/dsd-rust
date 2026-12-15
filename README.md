@@ -30,6 +30,9 @@ copy to another playlist, play next, or add to the queue. Edits save automatical
 
 The arrow button to the right of the playlist menu collapses every album in the current
 playlist. When all are collapsed, it expands them. Click a chevron for one album.
+Drag an album title and release at the insertion line to move the whole album.
+Both expanded and collapsed albums keep their track order. Hold near the top or
+bottom of the playlist to scroll. Press Escape or release outside the list to cancel.
 Double-click an album title to replace the queue with that album in playlist order
 and start its first track. This also works when the album is collapsed.
 

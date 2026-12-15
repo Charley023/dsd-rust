@@ -341,8 +341,11 @@ struct PlayerWindow: View {
             Text(album.title).font(.headline)
                 .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
                 .contentShape(Rectangle())
-                .onTapGesture(count: 2) { player.playAlbum(album) }
-                .help("Double-click to replace the queue and play this album")
+                .overlay {
+                    AlbumDragTitle(player: player, album: album, disclosure: editor.disclosure)
+                        .accessibilityHidden(true)
+                }
+                .help("Drag to reorder albums. Double-click to replace the queue and play this album.")
                 .accessibilityAddTraits(.isHeader)
                 .accessibilityAction(named: "Play album") { player.playAlbum(album) }
             Menu {

@@ -352,10 +352,10 @@ final class Player: ObservableObject {
         }
     }
 
-    private func commit(_ next: SavedPlaylists) throws {
+    private func commit(_ next: SavedPlaylists, selectFirstIfEmpty: Bool = true) throws {
         let tracks = next.current.tracks
         var remaining = selectedTracks.intersection(tracks.map(\.id))
-        if remaining.isEmpty, let first = tracks.first { remaining.insert(first.id) }
+        if selectFirstIfEmpty, remaining.isEmpty, let first = tracks.first { remaining.insert(first.id) }
         let selected = tracks.first { remaining.contains($0.id) }?.id
         var snapshot = next
         snapshot.playback = memory(selection: selected)
@@ -434,11 +434,11 @@ final class Player: ObservableObject {
         perform { try await self.replaceTracks(tracks) }
     }
 
-    private func replaceTracks(_ tracks: [Recording]) async throws {
+    private func replaceTracks(_ tracks: [Recording], selectFirstIfEmpty: Bool = true) async throws {
         var next = saved
         guard let i = next.lists.firstIndex(where: { $0.id == next.selected }) else { return }
         next.lists[i].tracks = tracks
-        try commit(next)
+        try commit(next, selectFirstIfEmpty: selectFirstIfEmpty)
         if showingQueue { try await setQueue(tracks, list: next.selected) }
     }
 
@@ -452,11 +452,20 @@ final class Player: ObservableObject {
     }
 
     func moveAlbum(_ id: UUID, by direction: Int) {
-        var groups = albums
+        let groups = albums
         guard let i = groups.firstIndex(where: { $0.id == id }), groups.indices.contains(i + direction) else { return }
-        groups.swapAt(i, i + direction)
+        moveAlbum(id, beforeIndex: direction < 0 ? i - 1 : i + 2)
+    }
+
+    // The insertion boundary is measured before the source album is removed.
+    func moveAlbum(_ id: UUID, beforeIndex destination: Int) {
+        var groups = albums
+        guard let source = groups.firstIndex(where: { $0.id == id }),
+              (0...groups.count).contains(destination),
+              destination != source, destination != source + 1 else { return }
+        groups.move(fromOffsets: IndexSet(integer: source), toOffset: destination)
         let reordered = groups.flatMap(\.tracks)
-        perform { try await self.replaceTracks(reordered) }
+        perform { try await self.replaceTracks(reordered, selectFirstIfEmpty: false) }
     }
 
     func copyTracks(_ tracks: [Recording], to playlist: UUID) {

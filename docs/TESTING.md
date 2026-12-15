@@ -55,6 +55,13 @@ Record the app revision, macOS version, DAC and file format, displayed carrier, 
 2. While a different album is playing, double-click a collapsed album title. Check that the first track starts and **Queue** contains only that section in playlist order. Repeat with an expanded title. Confirm the chevron and menu still work independently and a track double-click starts at that track.
 3. During playback check that the details pane has no diagnostics button. Choose **Help → Copy Playback Diagnostics**, paste into a text editor and check the source and carrier. Verify **Show Diagnostic Logs in Finder** is still available in Help.
 
+## Reordering albums
+
+1. In a test playlist with three or more albums, collapse one. Drag its title above the first heading, then below the last row. Verify the insertion line and the resulting order. Drop over an expanded album's tracks and check that the moved section follows the entire target album.
+2. Check that track order, multi-selection and disclosure states survive the move. Collapse all albums, reorder and expand again. No hidden tracks should become selected by the move. Relaunch and verify the saved order.
+3. On a long playlist, hold a title near the top and bottom edges to scroll. Cancel once with Escape and once by releasing outside the list. Neither should save a move. Check Finder imports, album menus, chevrons and double-click playback.
+4. Start a linked queue with Play and move the playing album. Verify the current track stays active and the queue reflects the new order. Double-click an album to create an independent queue and confirm subsequent playlist moves leave that queue unchanged.
+
 ## Playlist selection and automatic outputs
 
 1. Use a temporary playlist with several tracks from one album and two copies of one track. Right-click one copy and choose **Remove track from playlist**. Verify the other copy remains and the source file still opens.
