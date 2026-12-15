@@ -11,7 +11,7 @@ cp macos/branding/RustInPeace.icns "$app/Contents/Resources/"
 cp macos/branding/RustInPeace.iconset/icon_512x512@2x.png "$app/Contents/Resources/The-Analogue-Within.png"
 cp "$build/release/dsd-rust" "$app/Contents/Helpers/dsd-rust"
 swiftc -swift-version 5 -O -parse-as-library -target "$(uname -m)-apple-macos13.0" \
-  -module-cache-path "$build/swift-cache" macos/{Backend,Playlists,Player,Artwork,AlbumDrag,App}.swift -o "$app/Contents/MacOS/DSDPlayer"
+  -module-cache-path "$build/swift-cache" macos/{Backend,Playlists,Player,Artwork,Theme,AlbumDrag,App}.swift -o "$app/Contents/MacOS/DSDPlayer"
 codesign --force --sign - "$app/Contents/Helpers/dsd-rust"
 codesign --force --sign - "$app"
 echo "$app"

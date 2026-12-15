@@ -51,7 +51,7 @@ struct DSDPlayerApp: App {
         Window("Rust in Peace", id: "player") {
             PlayerWindow(player: delegate.player)
         }
-        .defaultSize(width: 940, height: 580)
+        .defaultSize(width: 1080, height: 700)
         .commands {
             CommandGroup(replacing: .appInfo) {
                 Button("About Rust in Peace") { delegate.showAbout() }
@@ -136,18 +136,18 @@ struct PlayerWindow: View {
                 .disabled(active)
                 Button { player.refreshDevices() } label: { Image(systemName: "arrow.clockwise") }
                     .accessibilityLabel("Refresh outputs").help("Refresh outputs").disabled(active)
-            }.padding(16).disabled(player.busy)
+            }.padding(.horizontal, Finish.inset).padding(.vertical, 12).background(Finish.panel).disabled(player.busy)
             Divider()
             HStack(spacing: 0) {
-                playlistPane
-                Divider()
+                playlistPane.background(Finish.panel)
+                Rectangle().fill(Finish.separator).frame(width: 1)
                 detailsPane
             }.disabled(player.busy)
             if !player.error.isEmpty {
                 Divider()
                 HStack {
                     Image(systemName: "exclamationmark.circle")
-                    Text(player.error).textSelection(.enabled)
+                    Text(player.error).lineLimit(3).help(player.error).textSelection(.enabled)
                     Spacer(minLength: 8)
                     Button { player.error = "" } label: {
                         Image(systemName: "xmark")
@@ -159,14 +159,14 @@ struct PlayerWindow: View {
                     .accessibilityLabel("Dismiss error")
                     .help("Dismiss error")
                 }
-                .foregroundStyle(.red).padding(.horizontal, 12).padding(.vertical, 8)
+                .foregroundStyle(Color(red: 1, green: 0.58, blue: 0.54)).padding(.horizontal, 12).padding(.vertical, 8)
             }
             Divider()
-            VStack(spacing: 10) {
+            VStack(spacing: Finish.gap) {
                 playbackScrubber
                 HStack {
                     Group {
-                        Text(player.transportLabel).foregroundStyle(.secondary)
+                        Text(player.transportLabel).font(.headline).foregroundStyle(Finish.silver)
                         if let bookmark = player.bookmark, !active {
                             Button("Resume at " + playbackTime(bookmark.elapsed)) { player.resumeSaved() }
                                 .disabled(!player.canResume)
@@ -183,7 +183,7 @@ struct PlayerWindow: View {
                             }
                         } label: { Label("Repeat: " + player.repeatMode.label, systemImage: "repeat") }
                         .fixedSize()
-                        Button { editor.showingQueue = true } label: { Label("Queue", systemImage: "list.bullet") }
+                        Button { editor.showingQueue = true } label: { Label("Queue (\(player.queued.count))", systemImage: "list.bullet") }
                         control("Back 5 seconds", "gobackward.5", disabled: !active) { player.command(["SEEK", "-5"]) }
                         control("Forward 5 seconds", "goforward.5", disabled: !active) { player.command(["SEEK", "5"]) }
                         control("Previous track", "backward.end.fill", disabled: !player.canSkip(-1)) { player.skip(-1) }
@@ -196,9 +196,14 @@ struct PlayerWindow: View {
                         .keyboardShortcut(player.starting ? .cancelAction : nil)
                     control("Next track", "forward.end.fill", disabled: player.busy || !player.canSkip(1)) { player.skip(1) }
                 }
-            }.padding(16)
+            }.padding(.horizontal, Finish.inset).padding(.vertical, 12).background(Finish.panel)
         }
-        .frame(minWidth: 650, minHeight: 380)
+        .frame(minWidth: 760, minHeight: 500)
+        .foregroundStyle(Finish.silver)
+        .background(Finish.graphite)
+        .background(WindowFrame())
+        .tint(Finish.rust)
+        .preferredColorScheme(.dark)
         .disabled(!player.ready)
         .onDrop(of: [UTType.fileURL.identifier], isTargeted: $editor.dropTarget, perform: player.acceptDrop)
         .overlay {
@@ -274,6 +279,12 @@ struct PlayerWindow: View {
                 .accessibilityLabel(action).help(action)
                 .disabled(albums.isEmpty)
             }.padding([.horizontal, .top])
+            HStack {
+                CaptionLabel("Playlist")
+                Spacer()
+                Text("\(albums.count) albums · \(player.recordings.count) tracks")
+                    .foregroundStyle(Finish.secondary).font(.caption).monospacedDigit()
+            }.padding(.horizontal, Finish.inset).padding(.top, 5)
             if player.recordings.isEmpty {
                 Text("Drop files here to add tracks.").foregroundStyle(.secondary).padding(.horizontal)
             }
@@ -290,6 +301,7 @@ struct PlayerWindow: View {
                     }
                 }
             }
+            .scrollContentBackground(.hidden)
             .onDeleteCommand { player.removeSelection() }
             .contextMenu(forSelectionType: UUID.self) { ids in
                 let tracks = player.recordings.filter { ids.contains($0.id) }
@@ -320,7 +332,7 @@ struct PlayerWindow: View {
                     Text("\(player.selectedTracks.count) selected").font(.caption).foregroundStyle(.secondary)
                 }
             }.padding([.horizontal, .bottom], 8)
-        }.frame(minWidth: 250, maxWidth: 345)
+        }.frame(minWidth: 280, idealWidth: 335, maxWidth: 370)
     }
 
     private func albumHeading(_ album: AlbumGroup, index: Int) -> some View {
@@ -338,7 +350,7 @@ struct PlayerWindow: View {
             .buttonStyle(.borderless)
             .accessibilityLabel((collapsed ? "Expand " : "Collapse ") + album.title)
             .help(collapsed ? "Expand album" : "Collapse album")
-            Text(album.title).font(.headline)
+            Text(album.title).font(.system(size: 14, weight: .semibold)).fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
                 .contentShape(Rectangle())
                 .overlay {
@@ -368,37 +380,55 @@ struct PlayerWindow: View {
             .accessibilityLabel("Album actions")
             .menuStyle(.borderlessButton).fixedSize()
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 6)
+        .modifier(RowHover())
     }
 
     private var detailsPane: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                if let recording {
-                    ArtworkView(recording: recording, backend: player.backend).id(recording.id)
-                }
-                Text(recording?.title ?? "Open a recording")
-                    .font(.system(size: 25, weight: .semibold)).textSelection(.enabled)
-                if let recording {
-                    Text([recording.artist, recording.album].filter { !$0.isEmpty }.joined(separator: " · "))
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("Choose audio files, a SACD image, or an album folder.").foregroundStyle(.secondary)
-                }
-                if active {
-                    Divider().padding(.vertical, 4)
-                    LabeledContent("Source", value: player.transport.format)
-                    LabeledContent("Transport", value: "\(player.transport.carrier) · \(player.transport.rate) Hz · \(player.transport.sampleEncoding)")
-                    LabeledContent("Device", value: player.transport.device)
-                    if !player.transport.warning.isEmpty { Text(player.transport.warning).foregroundStyle(.orange) }
-                }
-                if let details = recording?.metadata?.details, !details.isEmpty {
-                    Divider().padding(.vertical, 4)
-                    ForEach(details, id: \.0) { field, value in
-                        LabeledContent(field) { Text(value).textSelection(.enabled) }
+        GeometryReader { area in
+            let cover = min(245, max(112, area.size.width * 0.32))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    if let recording {
+                        HStack(alignment: .top, spacing: 20) {
+                            ArtworkView(recording: recording, backend: player.backend)
+                                .id(recording.id).frame(width: cover, height: cover)
+                            VStack(alignment: .leading, spacing: 9) {
+                                CaptionLabel(active ? "Now playing" : "Selected recording")
+                                Text(recording.title).font(area.size.width < 550 ? .title2.weight(.semibold) : Finish.title)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                if !recording.artist.isEmpty {
+                                    Text(recording.artist).font(.system(size: 16, weight: .medium))
+                                }
+                                if !recording.album.isEmpty {
+                                    Text(recording.album).foregroundStyle(Finish.secondary)
+                                }
+                            }.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        if active {
+                            HStack {
+                                Image(systemName: "waveform").foregroundStyle(Finish.rust)
+                                Text(player.transport.format)
+                                Spacer()
+                                Text("Queue \(player.transport.index + 1) of \(player.queued.count)").monospacedDigit()
+                            }.foregroundStyle(Finish.secondary)
+                            Text([player.transport.carrier, "\(player.transport.rate) Hz", player.transport.sampleEncoding, player.transport.device].joined(separator: " · "))
+                            if !player.transport.warning.isEmpty { Text(player.transport.warning).foregroundStyle(.orange) }
+                        }
+                        if let fields = recording.metadata?.details, !fields.isEmpty {
+                            Finish.rule
+                            CaptionLabel("Recording details")
+                            RecordingFields(rows: fields)
+                        }
+                    } else {
+                        VStack(spacing: 12) {
+                            Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 128, height: 128).accessibilityHidden(true)
+                            Text("Open a recording").font(Finish.title)
+                            Text("Add audio files, a SACD image, or an album folder.").foregroundStyle(Finish.secondary)
+                        }.frame(maxWidth: .infinity, minHeight: max(210, area.size.height - 60))
                     }
-                }
-            }.padding(22).frame(maxWidth: .infinity, alignment: .leading)
+                }.padding(area.size.width < 550 ? 18 : 26).frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
     }
 
@@ -416,13 +446,14 @@ struct PlayerWindow: View {
     }
 
     private func control(_ label: String, _ symbol: String, disabled: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) { Image(systemName: symbol).frame(width: 23, height: 18) }
+        Button(action: action) { Image(systemName: symbol) }
+            .buttonStyle(DeckButton(primary: symbol == "play.fill" || symbol == "pause.fill"))
             .disabled(disabled).help(label).accessibilityLabel(label)
     }
 
 }
 
-private func playbackTime(_ seconds: Double) -> String {
+func playbackTime(_ seconds: Double) -> String {
     let n = Int(seconds.isFinite ? min(max(0, seconds), 1_000_000_000) : 0)
     return String(format: "%d:%02d", n / 60, n % 60)
 }
@@ -497,6 +528,7 @@ private struct PlaybackSlider: NSViewRepresentable {
     func makeNSView(context: Context) -> ScrubSlider {
         let slider = ScrubSlider(frame: .zero)
         slider.isContinuous = true
+        slider.trackFillColor = NSColor(Finish.rust)
         slider.target = context.coordinator
         slider.action = #selector(Coordinator.sliderChanged(_:))
         slider.setAccessibilityLabel("Playback position")
@@ -520,6 +552,14 @@ private final class TrackRowMedia: ObservableObject {
     @Published var info: MediaInfo?
 }
 
+private struct RowHover: ViewModifier {
+    @StateObject private var hover = HoverState()
+    func body(content: Content) -> some View {
+        content.background(RoundedRectangle(cornerRadius: Finish.radius).fill(hover.active ? Finish.hover : .clear))
+            .onHover { hover.active = $0 }
+    }
+}
+
 private struct TrackRow: View {
     let track: Recording
     let playing: Bool
@@ -536,10 +576,10 @@ private struct TrackRow: View {
     var body: some View {
         HStack(alignment: .top, spacing: 6) {
             if playing {
-                Image(systemName: "speaker.wave.2").accessibilityLabel("Now playing")
+                Image(systemName: "speaker.wave.2.fill").foregroundStyle(Finish.rust).accessibilityLabel("Now playing")
             }
             VStack(alignment: .leading, spacing: 3) {
-                Text(track.title)
+                Text(track.title).font(.system(size: 13, weight: playing ? .semibold : .regular)).fixedSize(horizontal: false, vertical: true)
                 let credit = [track.metadata?.composer.nonempty, track.artist.nonempty].compactMap { $0 }
                 if !credit.isEmpty {
                     Text(credit.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
@@ -547,7 +587,9 @@ private struct TrackRow: View {
                 Text(details).font(.caption).foregroundStyle(.secondary)
                     .monospacedDigit().help("Source sample rate")
             }
-        }.padding(.vertical, 3)
+        }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 5)
+            .contentShape(Rectangle()).modifier(RowHover())
+            .listRowBackground(playing ? Finish.selection : Color.clear)
             .task(id: track.id) {
                 guard track.media?.sampleRateHz == nil, !Task.isCancelled else { return }
                 let info = await MediaInfo.read(track, through: backend)
@@ -569,7 +611,9 @@ private struct QueueView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Playback queue").font(.headline)
+            Text("Playback queue").font(.title3.bold())
+            Text(player.queuedList.flatMap { id in player.saved.lists.first { $0.id == id }?.name }.map { "Linked to " + $0 } ?? "Independent queue")
+                .foregroundStyle(Finish.secondary)
             if player.queued.isEmpty {
                 Text("Add tracks or albums from a playlist.").foregroundStyle(.secondary)
             }
@@ -594,6 +638,6 @@ private struct QueueView: View {
                 Spacer()
                 Button("Done", action: close).keyboardShortcut(.cancelAction)
             }
-        }.padding(20).frame(width: 535, height: 370)
+        }.padding(20).frame(width: 565, height: 410).background(Finish.graphite).preferredColorScheme(.dark)
     }
 }

@@ -99,7 +99,9 @@ struct ArtworkView: View {
                     .accessibilityHidden(true)
             }
         }
-        .frame(width: 116, height: 116)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Finish.steel)
+        .clipShape(RoundedRectangle(cornerRadius: Finish.radius))
         .task {
             try? await Task.sleep(nanoseconds: 120_000_000)
             guard !Task.isCancelled else { return }
