@@ -41,6 +41,9 @@ struct DSDPlayerApp: App {
         .defaultSize(width: 940, height: 580)
         .commands {
             CommandGroup(after: .help) {
+                Button("Copy Playback Diagnostics") {
+                    Task { await delegate.player.copyDiagnostics() }
+                }
                 Button("Show Diagnostic Logs in Finder") {
                     NSWorkspace.shared.open(Backend.logDirectory)
                 }
@@ -56,20 +59,7 @@ private final class PlaylistEditor: ObservableObject {
     @Published var confirmingDelete = false
     @Published var dropTarget = false
     @Published var showingQueue = false
-    @Published private var collapsedAlbumAnchors: Set<UUID> = []
-
-    func isCollapsed(_ album: AlbumGroup) -> Bool {
-        album.tracks.contains { collapsedAlbumAnchors.contains($0.id) }
-    }
-
-    func toggleAlbum(_ album: AlbumGroup) {
-        let anchors = collapsedAlbumAnchors.intersection(album.ids)
-        if anchors.isEmpty {
-            collapsedAlbumAnchors.insert(album.id)
-        } else {
-            collapsedAlbumAnchors.subtract(anchors)
-        }
-    }
+    @Published var disclosure = AlbumDisclosure()
 }
 
 private extension AlbumGroup {
@@ -198,7 +188,10 @@ struct PlayerWindow: View {
     }
 
     private var playlistPane: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let albums = player.albums
+        let expand = editor.disclosure.allCollapsed(albums)
+        let action = expand ? "Expand all albums" : "Collapse all albums"
+        return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Picker("Playlist", selection: Binding(get: { player.saved.selected }, set: player.selectPlaylist)) {
                     ForEach(player.saved.lists) { Text($0.name).tag($0.id) }
@@ -212,14 +205,27 @@ struct PlayerWindow: View {
                     Button("Delete playlist…", role: .destructive) { editor.confirmingDelete = true }
                 } label: { Image(systemName: "ellipsis.circle") }
                 .menuStyle(.borderlessButton).fixedSize().accessibilityLabel("Manage playlists")
+                Spacer(minLength: 4)
+                Button {
+                    editor.disclosure.setCollapsed(!expand, for: albums)
+                    if !expand { player.selectTracks([]) }
+                } label: {
+                    Image(systemName: expand ? "arrow.up.and.line.horizontal.and.arrow.down"
+                                             : "arrow.down.and.line.horizontal.and.arrow.up")
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(action).help(action)
+                .disabled(albums.isEmpty)
             }.padding([.horizontal, .top])
             if player.recordings.isEmpty {
                 Text("Drop files here to add tracks.").foregroundStyle(.secondary).padding(.horizontal)
             }
             List(selection: Binding(get: { player.selectedTracks }, set: player.selectTracks)) {
-                ForEach(Array(player.albums.enumerated()), id: \.element.headingID) { index, album in
+                ForEach(Array(albums.enumerated()), id: \.element.headingID) { index, album in
                     albumHeading(album, index: index)
-                    if !editor.isCollapsed(album) {
+                    if !editor.disclosure.isCollapsed(album) {
                         ForEach(album.tracks) { row in
                             TrackRow(track: row, playing: player.playingRecording?.id == row.id,
                                      backend: player.backend)
@@ -263,10 +269,10 @@ struct PlayerWindow: View {
     }
 
     private func albumHeading(_ album: AlbumGroup, index: Int) -> some View {
-        let collapsed = editor.isCollapsed(album)
+        let collapsed = editor.disclosure.isCollapsed(album)
         return HStack(spacing: 6) {
             Button {
-                editor.toggleAlbum(album)
+                editor.disclosure.setCollapsed(!collapsed, for: [album])
                 if !collapsed { player.selectTracks(player.selectedTracks.subtracting(album.ids)) }
             } label: {
                 Image(systemName: collapsed ? "chevron.right" : "chevron.down")
@@ -278,8 +284,12 @@ struct PlayerWindow: View {
             .accessibilityLabel((collapsed ? "Expand " : "Collapse ") + album.title)
             .help(collapsed ? "Expand album" : "Collapse album")
             Text(album.title).font(.headline)
+                .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture(count: 2) { player.playAlbum(album) }
+                .help("Double-click to replace the queue and play this album")
                 .accessibilityAddTraits(.isHeader)
-            Spacer(minLength: 5)
+                .accessibilityAction(named: "Play album") { player.playAlbum(album) }
             Menu {
                 Button("Play album") { player.playAlbum(album) }.disabled(!player.hasOutput)
                 Button("Play album next") { player.addToQueue(album.tracks, next: true) }
@@ -323,9 +333,6 @@ struct PlayerWindow: View {
                     LabeledContent("Transport", value: "\(player.transport.carrier) · \(player.transport.rate) Hz · \(player.transport.sampleEncoding)")
                     LabeledContent("Device", value: player.transport.device)
                     if !player.transport.warning.isEmpty { Text(player.transport.warning).foregroundStyle(.orange) }
-                }
-                if active || !player.error.isEmpty {
-                    Button("Copy playback diagnostics") { Task { await player.copyDiagnostics() } }
                 }
                 if let details = recording?.metadata?.details, !details.isEmpty {
                     Divider().padding(.vertical, 4)

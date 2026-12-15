@@ -362,8 +362,17 @@ struct PlaylistChecks {
         for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
         precondition(!restarted.transport.active && restarted.bookmark == nil)
         precondition(!restarted.canStop)
+        // Both the album heading and the menu replace an active queue in one request.
+        restarted.playAlbum(restarted.albums[1])
+        for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+        precondition(restarted.playingRecording?.id == encore.id)
         restarted.playAlbum(originalAlbum)
         for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+        precondition(restarted.queuedList == nil && restarted.playingRecording?.id == item.id)
+        precondition(restarted.queued.map(\.id) == [item.id, next.id, finale.id])
+        precondition(tryRead(store).playback?.queue.map(\.id) == restarted.queued.map(\.id))
+        let albumStart = try String(contentsOf: log, encoding: .utf8)
+        precondition(albumStart.hasSuffix("QUEUE\t/music/track.dsf\t\t\t/music/next.dsf\t\t\t/music/finale.dsf\t\t\nREPEAT\ttrack\nSTART\tTest Output\t0\t0.0\nSTART_STATUS\n"))
         try setOutputs(["built-in", "headphones"])
         try await restarted.updateDevices()
         precondition(restarted.outputPending && restarted.selectedDevice == "headphones")
@@ -431,6 +440,18 @@ struct PlaylistChecks {
         let otherEdition = Recording(path: "/library/Another Ciaccona/Prelude.dsf", trackNumber: "",
                                      title: "Prelude", artist: "Different Performer", album: "Ciaccona")
         let sections = AlbumGroup.group([prelude, adagio, otherEdition])
+        var disclosure = AlbumDisclosure()
+        let otherPlaylist = AlbumGroup.group(ordered)
+        precondition(!disclosure.allCollapsed([]) && !disclosure.allCollapsed(sections))
+        disclosure.setCollapsed(true, for: [sections[0]])
+        precondition(disclosure.isCollapsed(sections[0]) && !disclosure.isCollapsed(sections[1]))
+        precondition(!disclosure.allCollapsed(sections))
+        disclosure.setCollapsed(true, for: otherPlaylist)
+        disclosure.setCollapsed(true, for: sections)
+        precondition(disclosure.allCollapsed(sections))
+        disclosure.setCollapsed(false, for: sections)
+        precondition(!sections.contains(where: disclosure.isCollapsed))
+        precondition(disclosure.allCollapsed(otherPlaylist))
         precondition(sections.map { $0.tracks.map(\.id) } == [[prelude.id], [adagio.id], [otherEdition.id]])
         precondition(AlbumGroup.importing([prelude, otherEdition, adagio], into: []).map(\.id)
                      == [prelude.id, otherEdition.id, adagio.id])

@@ -41,6 +41,12 @@ The Rust tests exercise error reports, permissions, retention, panic capture, gr
 
 Record the app revision, macOS version, DAC and file format, displayed carrier, and result. Treat what the UI reports, what the DAC displays, and what the listener hears as separate observations.
 
+## Album controls and diagnostics
+
+1. With several albums visible, collapse one with its chevron. Click **Collapse all albums** to the right of the playlist menu. Confirm every album is closed, hidden tracks are deselected, and the playlist, queue and playback are unchanged. Click **Expand all albums**. Verify the tracks return. Check that other playlists keep their own disclosure state.
+2. While a different album is playing, double-click a collapsed album title. Check that the first track starts and **Queue** contains only that section in playlist order. Repeat with an expanded title. Confirm the chevron and menu still work independently and a track double-click starts at that track.
+3. During playback check that the details pane has no diagnostics button. Choose **Help → Copy Playback Diagnostics**, paste into a text editor and check the source and carrier. Verify **Show Diagnostic Logs in Finder** is still available in Help.
+
 ## Playlist selection and automatic outputs
 
 1. Use a temporary playlist with several tracks from one album and two copies of one track. Right-click one copy and choose **Remove track from playlist**. Verify the other copy remains and the source file still opens.
@@ -70,7 +76,7 @@ Use the release app built by `./macos/build.sh`. The preserved CLI at `target/re
    ```
 
 2. **Check idle ownership.** Connect the RU7 and play a familiar passage through it in Apple Music. Launch DSD Player with its saved queue. Refresh outputs. Apple Music should continue and DSD Player should stay stopped. Pause the other app, select the RU7 in DSD Player, and set a comfortable hardware volume.
-3. **Check native continuity.** Double-click the first cue track with Repeat Off. Let it play *naturally* across both boundaries. Expect the GUI to advance once at each index, elapsed time to restart, the RU7 to retain signal lock, and the sound to match the reference without an extra tick, mute or repeated attack. Within track 3, use **Copy playback diagnostics** in the details pane. Expect `source_hz = 11289600`, `carrier = native DSD`, `carrier_hz = 352800`, `continuous_transitions = 2` and `underrun_frames = 0`. Repeat the run three times. Record the panel indication actually visible on your RU7.
+3. **Check native continuity.** Double-click the first cue track with Repeat Off. Let it play *naturally* across both boundaries. Expect the GUI to advance once at each index, elapsed time to restart, the RU7 to retain signal lock, and the sound to match the reference without an extra tick, mute or repeated attack. Within track 3, choose **Help → Copy Playback Diagnostics**. Expect `source_hz = 11289600`, `carrier = native DSD`, `carrier_hz = 352800`, `continuous_transitions = 2` and `underrun_frames = 0`. Repeat the run three times. Record the panel indication actually visible on your RU7.
 4. **Check DoP separately.** Repeat step 3 with a DSD64 DSF and the same cue boundaries, or use consecutive movements from a DSD64 SACD image with a known continuous passage. Expect `source_hz = 2822400`, `carrier = DoP`, `carrier_hz = 176400`, an increasing transition count and zero underruns. A silence already on the recording also plays in the continuous stream.
 5. **Exercise controls.** On each transport pause for five seconds, resume, scrub backward and forward, and skip a track. Switch between Repeat Track, Repeat Queue and Off. Check a natural wrap, a duplicate queue entry, Play Next, moving a pending entry and removing the active occurrence. Check the next audible movement against the displayed title. A manual seek or skip is an intentional discontinuity. Stop and confirm that Resume is cleared.
 6. **Change format.** Queue DSD256 → DSD64 → FLAC at a known source rate → DSD256. Use the queue view to verify the order. Allow a relock on each format change. Check the source and carrier before and after each transition, clean output on both channels, and an explicit error for unsupported media. No track should play at a substituted source rate.

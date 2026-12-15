@@ -190,6 +190,29 @@ struct AlbumGroup: Identifiable {
     }
 }
 
+/// Window-local visibility follows track occurrences, even for albums with identical titles.
+struct AlbumDisclosure {
+    private var anchors: Set<UUID> = []
+
+    func isCollapsed(_ album: AlbumGroup) -> Bool {
+        album.tracks.contains { anchors.contains($0.id) }
+    }
+
+    func allCollapsed(_ albums: [AlbumGroup]) -> Bool {
+        !albums.isEmpty && albums.allSatisfy(isCollapsed)
+    }
+
+    mutating func setCollapsed(_ collapsed: Bool, for albums: [AlbumGroup]) {
+        for album in albums {
+            if collapsed {
+                anchors.insert(album.id)
+            } else {
+                anchors.subtract(album.tracks.lazy.map(\.id))
+            }
+        }
+    }
+}
+
 enum RepeatMode: String, CaseIterable, Codable {
     case off, track, queue
 

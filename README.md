@@ -24,6 +24,11 @@ Use the arrows beneath the list to reorder the selection. Delete and the minus b
 selected entries from the playlist and keep the audio files on disk. Right-click to remove,
 copy to another playlist, play next, or add to the queue. Edits save automatically.
 
+The arrow button to the right of the playlist menu collapses every album in the current
+playlist. When all are collapsed, it expands them. Click a chevron for one album.
+Double-click an album title to replace the queue with that album in playlist order
+and start its first track. This also works when the album is collapsed.
+
 Double-click a track to play from that point in the album as a separate queue. Starting
 with the transport Play button links the queue to the playlist. Removing the playing
 entry from a linked playlist stops playback. Other playlists can be edited independently.
@@ -41,7 +46,7 @@ during playback. The five-second buttons seek within the current recording.
 frame rate, and sample encoding. For example, stereo native DSD256 on a Cayin RU7
 can show a source rate of 11.2896 MHz and a USB frame rate of 352800 Hz. Stop releases
 the output. Consecutive compatible tracks share a stream, including native DSD and DoP.
-**Copy playback diagnostics** reports the source and carrier clocks, continuous transitions and
+**Help → Copy Playback Diagnostics** reports the source and carrier clocks, continuous transitions and
 buffer underruns. The [RU7 acceptance procedure](docs/TESTING.md#phase-3--cayin-ru7-acceptance)
 covers listening tests and DAC release. Quitting closes the helper's input and waits for its playback worker to finish.
 
