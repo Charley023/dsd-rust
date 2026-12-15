@@ -6,6 +6,7 @@ app="$build/Rust in Peace.app"
 # Keep the validated CLI in target/release independent of every GUI build.
 CARGO_TARGET_DIR="$build" cargo build --locked --release
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources"
+cp LICENSE "$app/Contents/Resources/LICENSE"
 cp macos/Info.plist "$app/Contents/Info.plist"
 cp macos/branding/RustInPeace.icns "$app/Contents/Resources/"
 cp macos/branding/RustInPeace.iconset/icon_512x512@2x.png "$app/Contents/Resources/The-Analogue-Within.png"

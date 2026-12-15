@@ -76,6 +76,7 @@ final class SystemPlayback: NSObject {
     private var cover: (UUID, MPMediaItemArtwork)?
     private var published: (state: String, elapsed: Double, time: TimeInterval)?
     private var sleeping = false
+    private var playlistKeys: Any?
     private struct CommandState: Equatable {
         let playing, next, previous, seek: Bool
     }
@@ -84,6 +85,16 @@ final class SystemPlayback: NSObject {
     init(player: Player) { self.player = player }
 
     func connect() {
+        // NSTableView can consume Space before the Playback menu sees it.
+        // Leave text editors, sheets, modified keys and other apps alone.
+        playlistKeys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, event.charactersIgnoringModifiers == " ",
+                  event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
+                  let window = event.window, window.sheetParent == nil, window.attachedSheet == nil,
+                  window.firstResponder is NSTableView else { return event }
+            if !event.isARepeat { self.player.togglePlayback() }
+            return nil
+        }
         player.onTransportChange = { [weak self] in self?.update() }
         player.onArtwork = { [weak self] id, image in
             guard let self else { return }
@@ -99,6 +110,8 @@ final class SystemPlayback: NSObject {
     }
 
     func disconnect() {
+        if let playlistKeys { NSEvent.removeMonitor(playlistKeys) }
+        playlistKeys = nil
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         player.onTransportChange = nil
         player.onArtwork = nil

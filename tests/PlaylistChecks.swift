@@ -430,6 +430,10 @@ struct PlaylistChecks {
         let dop = SignalPath(stream: Transport(state: "paused", carrier: "DoP", rate: 176400,
                                              detail: ["source_container": "SACD"]), cue: false)
         precondition(dop.link == "Core Audio" && dop.packing.contains("0xFA") && dop.decoding.contains("unavailable"))
+        let unknownMixing = SignalPath(stream: Transport(state: "playing", carrier: "DoP",
+            detail: ["exclusive": "true", "mixing_disabled": "false"]), cue: false)
+        precondition(unknownMixing.access.contains("unconfirmed"))
+        precondition(native.metrics.contains { $0.0 == "Ring + USB in flight" })
         let pcm = SignalPath(stream: Transport(state: "playing", carrier: "PCM", rate: 96000,
                                              detail: ["source_container": "FLAC"]), cue: true)
         precondition(pcm.stages[0].1.contains("CUE → FLAC") && pcm.decoding.contains("Lossless"))

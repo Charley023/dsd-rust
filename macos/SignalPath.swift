@@ -72,6 +72,11 @@ struct SignalPath {
               link != "Unavailable" else { return "Transmission integrity unverified" }
         return "No audio processing in the player"
     }
+    var access: String {
+        if stream.carrier == "native DSD" { return "USB interfaces held exclusively" }
+        let mixing = data["mixing_disabled"] == "true" ? "Mixing switch off" : "Mixing switch unconfirmed"
+        return "Exclusive access  " + flag("exclusive") + " · " + mixing
+    }
     var stages: [(String, String)] {
         let source = (cue ? "CUE → " : "") + value("source_container")
         let depth = value("source_bits", "-bit") + " " + value("source_encoding")
@@ -79,12 +84,11 @@ struct SignalPath {
         let normalize = data["source_encoding"] == "DSD" ? "DSD bit order normalized as needed. " : ""
         let rate = stream.rate > 0 ? "\(stream.rate) Hz" : "Rate unavailable"
         let word = value("storage_bits", "-bit") + " " + stream.sampleEncoding
-        let ownership = stream.carrier == "native DSD" ? "USB interfaces held" : "Exclusive access  " + flag("exclusive")
         return [
             ("01   Source recording", "\(source) · \(depth) · \(value("source_hz", " Hz")) · \(channels) · \(playbackTime(stream.duration))\n\(decoding)"),
             ("02   Rust playback engine", normalize + "Channels interleaved in source order. No resampling, DSD ↔ PCM conversion, DSP, software volume or downmix."),
             ("03   Transport encoding", "\(mode) · \(rate) \(stream.carrier == "native DSD" ? "word rate" : "frame rate")\n\(packing) · \(word) · \(value("output_channels", " ch"))"),
-            ("04   Output interface", "\(link) · \(ownership) · Mixing disabled  \(flag("mixing_disabled"))"),
+            ("04   Output interface", "\(link) · \(access)"),
             ("05   Hardware destination", "\(stream.device) · \(stream.carrier) · \(rate)")
         ]
     }
@@ -92,9 +96,10 @@ struct SignalPath {
     var metrics: [(String, String)] {
         var rows = [("Stream ID", value("stream_id")), ("Requested output UID", value("requested_uid")),
                     ("Track position", value("track_frames", " frames")),
-                    ("Queued / ring capacity", value("queued_frames") + " / " + value("queue_frames", " frames")),
+                    (stream.carrier == "native DSD" ? "Ring + USB in flight" : "Queued audio", value("queued_frames", " frames")),
+                    ("Ring capacity", value("queue_frames", " frames")),
                     ("Underrun silence", value("underrun_frames", " frames")),
-                    ("Joins on this stream", value("continuous_transitions"))]
+                    ("Continuous joins", value("continuous_transitions"))]
         if stream.carrier == "native DSD" {
             rows += [("USB vendor / product", value("usb_id")),
                      ("Original USB claim", value("claim_ms", " ms") + " · attempts " + value("claim_attempts") + " · final polls " + value("claim_polls")),
@@ -145,7 +150,7 @@ struct SignalPanel: View {
                             DisclosureGroup("Engineering diagnostics") {
                                 VStack(alignment: .leading, spacing: 10) {
                                     RecordingFields(rows: path.metrics)
-                                    Text("Joins count continuous track boundaries. Joins and underrun frames reset with each new stream ID. USB claim timing belongs to the original acquisition.").foregroundStyle(Finish.secondary)
+                                    Text("A join keeps the same stream. Opening a new stream changes its ID and resets both joins and underrun frames.").foregroundStyle(Finish.secondary)
                                 }.padding(.vertical, 10)
                             }
                         } else if player.starting {
@@ -156,7 +161,8 @@ struct SignalPanel: View {
                                 Text("Last playback failure  ·  " + failure).textSelection(.enabled)
                                 Text("Output release unconfirmed.").foregroundStyle(Finish.secondary)
                             } else {
-                                Text("No active stream reported by the player.").foregroundStyle(Finish.secondary)
+                                Text(player.transportLabel == "Stopped" ? "Stream closed · no release error reported." :
+                                     "The selected device has not been acquired.").foregroundStyle(Finish.secondary)
                             }
                         }
                     }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
