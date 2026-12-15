@@ -106,9 +106,11 @@ final class Player: ObservableObject {
     private var attempted = false
     @Published var devices: [OutputDevice] = []
     @Published var selectedDevice = ""
-    @Published var transport = Transport()
+    var onTransportChange: (() -> Void)?
+    var onArtwork: ((UUID, CGImage?) -> Void)?
+    @Published var transport = Transport() { didSet { onTransportChange?() } }
     @Published var error = ""
-    @Published private(set) var starting = false
+    @Published private(set) var starting = false { didSet { onTransportChange?() } }
     @Published var busy = false
     @Published var ready = false
     private var polling = false
@@ -118,6 +120,7 @@ final class Player: ObservableObject {
     func start() async {
         guard !started else { return }
         started = true
+        defer { drainFinderFiles() }
         do {
             guard try await backend.request(["HELLO", "1"]) == ["READY", "1"] else {
                 throw BridgeError.message("Incompatible playback process.")
@@ -232,7 +235,14 @@ final class Player: ObservableObject {
         busy = true
         error = ""
         self.operation = Task {
-            defer { busy = false; self.operation = nil }
+            defer {
+                busy = false
+                self.operation = nil
+                let stop = stopPending
+                stopPending = false
+                if stop && transport.active { command(["STOP"]) }
+                else { drainFinderFiles() }
+            }
             do { try await operation() }
             catch is CancellationError {}
             catch { self.error = error.localizedDescription }
@@ -265,13 +275,55 @@ final class Player: ObservableObject {
         }
     }
 
+    nonisolated static let supportedExtensions = ["dsf", "dff", "flac", "iso", "cue"]
+    private var finderFiles = [URL]()
+    private var stopPending = false
+
+    func openFiles(_ urls: [URL]) {
+        finderFiles += urls
+        drainFinderFiles()
+    }
+
+    private func drainFinderFiles() {
+        guard ready, !busy, !finderFiles.isEmpty else { return }
+        let files = finderFiles
+        finderFiles = []
+        perform {
+            let paths = try await Task.detached(priority: .userInitiated) {
+                try files.map { url -> String in
+                    guard url.isFileURL, Player.supportedExtensions.contains(url.pathExtension.lowercased()),
+                          try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                        throw BridgeError.message("Choose DSF, DFF, FLAC, CUE or SACD image files.")
+                    }
+                    return url.path
+                }
+            }.value
+            try await self.append(paths)
+        }
+    }
+
+    func stopForSleep() {
+        if starting { command(["STOP"]) }
+        else if busy { stopPending = true }
+        else if transport.active { command(["STOP"]) }
+    }
+
+    var canPlay: Bool { ready && !busy && (transport.active || (selection != nil && hasOutput)) }
+    var playLabel: String { transport.active ? (transport.state == "paused" ? "Resume" : "Pause") : "Play" }
+
+    func togglePlayback() {
+        guard canPlay else { return }
+        if transport.active { command(["PAUSE"]) }
+        else if let selection { play(selection) }
+    }
+
     func chooseMusic(folder: Bool) {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = folder
         panel.canChooseFiles = !folder
         panel.allowsMultipleSelection = true
         if !folder {
-            panel.allowedContentTypes = ["dsf", "dff", "flac", "iso", "cue"].compactMap { UTType(filenameExtension: $0) }
+            panel.allowedContentTypes = Self.supportedExtensions.compactMap { UTType(filenameExtension: $0) }
         }
         panel.prompt = "Add"
         guard panel.runModal() == .OK else { return }
@@ -541,6 +593,7 @@ final class Player: ObservableObject {
 
     private func playIndex(_ index: Int, seconds: Double = 0) async throws {
         try Task.checkCancellation()
+        guard !stopPending else { return }
         attempted = true
         starting = true
         defer { starting = false }
@@ -609,6 +662,7 @@ final class Player: ObservableObject {
         perform {
             try self.apply(await self.backend.request(["REPEAT", mode.rawValue]), source: .repeatMode)
             self.repeatMode = mode
+            self.onTransportChange?()
             self.saveProgress()
         }
     }

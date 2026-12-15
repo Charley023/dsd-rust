@@ -87,6 +87,7 @@ private final class CoverImage: ObservableObject {
 struct ArtworkView: View {
     let recording: Recording
     let backend: Backend
+    let onLoad: (UUID, CGImage?) -> Void
     @StateObject private var cover = CoverImage()
 
     var body: some View {
@@ -106,7 +107,10 @@ struct ArtworkView: View {
             try? await Task.sleep(nanoseconds: 120_000_000)
             guard !Task.isCancelled else { return }
             let image = await AlbumArtwork.load(recording, through: backend)
-            if !Task.isCancelled { cover.image = image }
+            if !Task.isCancelled {
+                cover.image = image
+                onLoad(recording.id, image)
+            }
         }
     }
 }

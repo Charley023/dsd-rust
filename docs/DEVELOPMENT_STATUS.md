@@ -192,3 +192,9 @@ The owner signed off Phase 3 on December 14. The approved artwork and playlist w
 The existing 250 ms poll substitutes STATUS_DETAIL when expanded. The helper returns one coherent snapshot. DeviceInfo now carries stream identity, stream channels, storage width and native claim measurements. These observations do not change the render callbacks, payload, stream selection or acquisition policy. Detailed engineering readings are collapsed initially. Per-sector SACD compression, physical lock, post-release driver state and lifetime error totals are unavailable.
 
 The Swift test initially caught a changed pending-state label. Restored “Starting…” and reran successfully, including synthetic native, DoP, PCM, join, seek, error and inspector command checks. Release build, strict signing, formatting, Clippy and 177 + 4 Rust tests passed. Physical verification remains open.
+
+### Phase 4.3 · macOS integration
+
+Added native File and Playback shortcuts, a Dock menu, alternate Finder file associations, media commands, Now Playing and playback-only idle system sleep prevention. Explicit sleep requests Stop. The UI passes its existing thumbnail to MediaPlayer. Only an active or paused queue occurrence accepts remote commands. No automatic Play on open, connect or wake.
+
+Release build, signature and Swift checks passed. Tests covered Finder delivery before startup and during import, directory rejection, stale and idle remote actions, pause, absolute seek, activity token lifetime and sleep Stop. The isolated macOS fixture verified Space, Command-I, diagnostics disclosure, unavailable readings, zoom/restore, Command-period, space in a playlist name and Quit with simulated DSD256. A placeholder appeared once during the first integration run. A repeat run rendered the 512-pixel fixture correctly. Recheck artwork under rapid switches. Actual media key routing, Dock, sleep/wake and external DAC checks remain manual.

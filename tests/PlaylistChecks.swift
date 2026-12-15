@@ -27,6 +27,12 @@ struct PlaylistChecks {
             throw BridgeError.message("Timed out waiting for the playlist edit.")
         }
 
+        let sleep = PlaybackActivity()
+        sleep.update(playing: true)
+        sleep.update(playing: true)
+        precondition(sleep.active)
+        sleep.update(playing: false)
+        precondition(!sleep.active)
         let model = player()
         await model.start()
         let side = folder.appendingPathComponent("100% side.dsf")
@@ -42,6 +48,17 @@ struct PlaylistChecks {
         let first = model.saved.selected
         let single = folder.appendingPathComponent("Encore.dsf")
         try Data().write(to: single)
+        let finder = Player(backend: Backend(executable: helper), storeURL: folder.appendingPathComponent("finder.json"))
+        finder.openFiles([single])
+        await finder.start()
+        finder.openFiles([cue])
+        try await finish(finder)
+        precondition(finder.recordings.map(\.trackNumber) == ["", "1", "2"] && !finder.transport.active)
+        finder.openFiles([folder])
+        for _ in 0..<100 where finder.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+        precondition(!finder.error.isEmpty && finder.recordings.count == 3 && !finder.transport.active)
+        await finder.shutdown()
+
         let providers = [cue, single].map { NSItemProvider(object: $0 as NSURL) }
         precondition(model.acceptDrop(providers))
         try await finish(model)
@@ -307,6 +324,8 @@ struct PlaylistChecks {
         try setOutputs(["display", "built-in", "Test Output"])
         let model = Player(backend: Backend(executable: spy), storeURL: store)
         await model.start()
+        MediaAction.play.dispatch(to: model, occurrence: item.id)
+        precondition(!model.busy)
         let startup = try String(contentsOf: log, encoding: .utf8)
         precondition(startup == "HELLO\t1\nOUTPUTS\n")
         precondition(model.selectedDevice == "Test Output" && model.repeatMode == .track)
@@ -429,9 +448,12 @@ struct PlaylistChecks {
         precondition(restarted.queued.map(\.id) == [finale.id])
         restarted.seek(to: 10, track: next.id)
         precondition(!restarted.busy)
-        restarted.command(["PAUSE"])
+        MediaAction.next.dispatch(to: restarted, occurrence: next.id)
+        MediaAction.play.dispatch(to: restarted, occurrence: finale.id)
+        precondition(!restarted.busy)
+        MediaAction.pause.dispatch(to: restarted, occurrence: finale.id)
         for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
-        restarted.seek(to: 45.75, track: finale.id)
+        MediaAction.seek(45.75).dispatch(to: restarted, occurrence: finale.id)
         for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
         precondition(restarted.error.isEmpty && restarted.transport.state == "paused")
         precondition(restarted.transport.elapsed == 45.75 && restarted.bookmark?.elapsed == 45.75)
@@ -485,7 +507,7 @@ struct PlaylistChecks {
         try setOutputs(["built-in", "headphones"])
         try await restarted.updateDevices()
         precondition(restarted.outputPending && restarted.selectedDevice == "headphones")
-        restarted.command(["STOP"])
+        restarted.stopForSleep()
         for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
         try await restarted.updateDevices()
         try setOutputs(["built-in", "headphones", "Test Output"])

@@ -6,6 +6,15 @@ import UniformTypeIdentifiers
 final class Delegate: NSObject, NSApplicationDelegate {
     let player = Player()
     private var quitting = false
+    private lazy var systemPlayback = SystemPlayback(player: player)
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        player.openFiles(urls)
+    }
+
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        systemPlayback.dockMenu()
+    }
     private lazy var aboutPanel: NSPanel = {
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 360, height: 432),
                             styleMask: [.titled, .closable], backing: .buffered, defer: false)
@@ -22,6 +31,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         signal(SIGPIPE, SIG_IGN)
+        systemPlayback.connect()
         NSApp.appearance = NSAppearance(named: .darkAqua)
     }
 
@@ -30,6 +40,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if !quitting {
             quitting = true
+            systemPlayback.disconnect()
             Task {
                 if let failure = await player.shutdown() {
                     let alert = NSAlert()
@@ -53,6 +64,7 @@ struct DSDPlayerApp: App {
         }
         .defaultSize(width: 1080, height: 700)
         .commands {
+            PlayerCommands(player: delegate.player)
             CommandGroup(replacing: .appInfo) {
                 Button("About Rust in Peace") { delegate.showAbout() }
             }
@@ -115,15 +127,12 @@ struct PlayerWindow: View {
     private var recording: Recording? {
         player.playingRecording ?? player.selectedIndex.map { player.recordings[$0] }
     }
-    private var canPlay: Bool { active || (player.selection != nil && player.hasOutput) }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Button { player.chooseMusic(folder: false) } label: { Label("Add files…", systemImage: "music.note") }
-                    .keyboardShortcut("o")
                 Button { player.chooseMusic(folder: true) } label: { Label("Add folder…", systemImage: "folder") }
-                    .keyboardShortcut("o", modifiers: [.command, .shift])
                 Spacer()
                 Picker(player.outputPending ? "Next output" : "Output", selection: Binding(get: { player.selectedDevice }, set: player.selectDevice)) {
                     Text("Choose a device").tag("")
@@ -187,10 +196,8 @@ struct PlayerWindow: View {
                         control("Back 5 seconds", "gobackward.5", disabled: !active) { player.command(["SEEK", "-5"]) }
                         control("Forward 5 seconds", "goforward.5", disabled: !active) { player.command(["SEEK", "5"]) }
                         control("Previous track", "backward.end.fill", disabled: !player.canSkip(-1)) { player.skip(-1) }
-                        control(playLabel, playLabel == "Pause" ? "pause.fill" : "play.fill", disabled: !canPlay) {
-                            if active { player.command(["PAUSE"]) }
-                            else if let index = player.selection { player.play(index) }
-                        }.keyboardShortcut(.space, modifiers: [])
+                        control(player.playLabel, player.playLabel == "Pause" ? "pause.fill" : "play.fill",
+                                disabled: !player.canPlay, action: player.togglePlayback)
                     }.disabled(player.busy)
                     control("Stop", "stop.fill", disabled: !player.canStop) { player.command(["STOP"]) }
                         .keyboardShortcut(player.starting ? .cancelAction : nil)
@@ -391,7 +398,9 @@ struct PlayerWindow: View {
                 VStack(alignment: .leading, spacing: 20) {
                     if let recording {
                         HStack(alignment: .top, spacing: 20) {
-                            ArtworkView(recording: recording, backend: player.backend)
+                            ArtworkView(recording: recording, backend: player.backend) { id, image in
+                                player.onArtwork?(id, image)
+                            }
                                 .id(recording.id).frame(width: cover, height: cover)
                             VStack(alignment: .leading, spacing: 9) {
                                 CaptionLabel(active ? "Now playing" : "Selected recording")
@@ -429,13 +438,6 @@ struct PlayerWindow: View {
                 }.padding(area.size.width < 550 ? 18 : 26).frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-    }
-
-    private var playLabel: String {
-        if active {
-            return player.transport.state == "paused" ? "Resume" : "Pause"
-        }
-        return "Play"
     }
 
     private func editName(create: Bool) {
