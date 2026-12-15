@@ -103,8 +103,21 @@ struct PlayerWindow: View {
             }.disabled(player.busy)
             if !player.error.isEmpty {
                 Divider()
-                HStack { Image(systemName: "exclamationmark.circle"); Text(player.error).textSelection(.enabled); Spacer() }
-                    .foregroundStyle(.red).padding(12)
+                HStack {
+                    Image(systemName: "exclamationmark.circle")
+                    Text(player.error).textSelection(.enabled)
+                    Spacer(minLength: 8)
+                    Button { player.error = "" } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.semibold))
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss error")
+                    .help("Dismiss error")
+                }
+                .foregroundStyle(.red).padding(.horizontal, 12).padding(.vertical, 8)
             }
             Divider()
             VStack(spacing: 10) {
