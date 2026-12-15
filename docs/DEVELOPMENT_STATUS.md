@@ -227,3 +227,11 @@ The current album heading shows a rust speaker and subtle highlight even when co
 An isolated macOS window with simulated playback verified the expanded, collapsed, paused and stopped heading states. Swift checks included identical titles, duplicate tracks, copied entries, ambiguous sections and distinct cue movements. The staged release build, final Swift suite, signature and standalone tests passed. Only the signed frontend executable changed in the main bundle. Its Rust helper and the baseline CLI retained their previous hashes. Relaunch after listening to load the new UI.
 
 The listener's 22:32:42 JST report recorded native stereo DSD256 DSF on the Cayin RU7 at 352800 Hz. Output scheduling returned kIOReturnIsoTooOld before any recorded completion, with 176400 frames queued and zero underrun frames. The post-failure frame numbers were 14 frames apart with the planned frame ahead. The report cannot establish the underlying timing cause. The 128 ms steady-state scheduling window had not been established. Subsequent live snapshots showed the same helper advancing on native DSD256. No changes to USB scheduling or new physical playback tests in this increment.
+
+### Phase 4 · GitHub checkpoint · December 15, 2026
+
+The owner approved the current build through the album indicator in `0eefa74` for publication on `macos-gui`. This checkpoint records that decision without changing playback or claiming additional manual tests. The Phase 5 audit has not started.
+
+Pre-push checks passed for 177 Rust unit tests, four integration tests, formatting, Clippy with the documented SACD exception, the Swift regression suite, strict code signing and the standalone helper check. The baseline CLI checksum was unchanged.
+
+For the isolated native DSD256 startup failure above, system logs showed Pine Player Pro exiting normally about 60 seconds before the USB controller error. A causal connection remains unproven. Leave the scheduling window unchanged and compare startup timing if the failure recurs.

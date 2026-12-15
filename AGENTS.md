@@ -2,7 +2,7 @@
 
 Develop the native macOS player on the `macos-gui` branch. Read [ROADMAP.md](ROADMAP.md) and [the development status](docs/DEVELOPMENT_STATUS.md) before starting work. Follow the scope of the active session.
 
-Phase 4 is awaiting owner acceptance. Keep the [approved identity](docs/BRANDING.md) and the single primary listening window. Do not begin the Phase 5 core engine audit as part of interface work.
+The owner approved the Phase 4 build for GitHub on December 15, 2026. Keep the [approved identity](docs/BRANDING.md) and the single primary listening window. Do not begin the Phase 5 core engine audit as part of interface work.
 
 ## Product constraints
 
