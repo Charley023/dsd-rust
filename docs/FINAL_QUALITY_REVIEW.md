@@ -1,6 +1,8 @@
 # Rust in Peace · Final quality review
 
-**16 December 2026 · Phase 5 · macos-gui · Awaiting owner approval**
+**16 December 2026 · Phase 5 · macos-gui · First pass approved and implemented**
+
+[First-pass verification](#first-pass-verification) covers A1–A3 and R1. The original findings below describe the preserved Phase 4 build. Continue to hold final sign-off pending the outstanding findings and desktop and hardware checks.
 
 **Recommendation — hold final sign-off.** Keep the accepted Phase 4 build intact. Three malformed inputs produced incorrect audio in memory. A rejected playlist edit also left the player ready to start the wrong recording. These are the first fixes I would authorize. No evidence here implicates the normal native or DoP packers. Avoid playing damaged or suspect files on this build.
 
@@ -197,10 +199,31 @@ Rust 1.100.1, Swift 6.4.4 in Swift 5 mode, Xcode 27.3 (27C47), SDK 27.3. Offline
 | Isolated rebuilt frontend | `20277932b0d3fea96f0c7b046036ec2f685ccccc2803b284791f60093f25b482` |
 | Cargo.lock | `52cc30ec6b3b24434793e374c0f1f64e718e6f60c684e6547cdfa897718bd929` |
 
-## Approval requested
+## Remediation plan at review time
 
 1. **First pass — A1–A3 and R1.** Add failing regressions before each narrow fix. Require zero invalid samples from the affected block, exact valid payloads and the requested occurrence after a rejected edit. Gate DST changes on a trusted compressed reference.
 2. **Second pass — A4–A5 and R2–R4.** Correct movement and seek boundaries. Reproduce remaining lifecycle risks with test doubles before altering cleanup. Keep device acquisition unchanged.
 3. **Separate follow-up — A6, R5, I1 and B1.** Align counts, error handling, snapshot validation and build checks. Trial artwork improvements only if their measured cost warrants the regression risk.
 
 Rerun both Rust profiles, Swift, packaging and the deterministic comparisons after any approved work. Record desktop verification and physical listening separately by recording format, DAC and transport. This review authorizes no implementation or publication.
+
+## First-pass verification
+
+The owner approved A1–A3 and R1 after the review checkpoint \`ca85990\`. The changes are confined to the three readers, queue synchronization, tests and documentation. The Phase 4 build remains available unchanged. Findings A4–A6, R2–R5, I1, B1 and the proposed performance work remain open.
+
+| Finding | Regression evidence and outcome |
+| --- | --- |
+| A1 · DST | The original decoder accepted a two-byte compressed header and a short uncoded body. The revised reader requires real header and seed bits, complete uncoded planes and at most one 12-bit code word of terminal lookahead. The synthetic SACD image now fails at track 1, frame 0 with zero payload words. A packet shortened by one byte also fails the sequence test. |
+| A2 · DSF | The original ID3 fixture now reports incomplete audio and returns zero codes. The first valid block of a later-truncated file survives. Each block is constrained by the data chunk, nonzero file size and tag offsets, and physical EOF. Both bit orders and the valid 77-sample tail pass. |
+| A3 · FLAC | The four original metadata mutations now return zero codes with specific errors. The reader checks decoded channels, block size, remaining samples, precision, rate and reconstructed values before widening. Tests cover a larger channel declaration, an invalid second block after 64 good frames and a CRC-valid out-of-range right channel. |
+| R1 · Queue | Before the change, a rejected deletion led directly to another START at the old index. Now the saved edit detaches the last acknowledged queue and retains its bookmark. A further rejection sends no START. An explicit successful retry sends a complete queue and starts the requested occurrence. Failed writes leave memory and helper unchanged. Reversed duplicate occurrences on relaunch invalidate the link. |
+
+### Evidence and limits
+
+- Both independently encoded stereo DSD64 frames matched the original signals in an offline FFmpeg comparison. Rust recovered all 150,528 channel bits exactly. The [fixture notes](TESTING.md#phase-5-first-pass-regressions) describe the independent signals and tests. The lookahead bound detects exhaustion beyond a code word. It cannot detect every possible damaged or shortened bitstream. Real-world compressed album coverage remains limited.
+- Both DSD payload widths matched their reference on 2,049 mixed DSF/DSDIFF joins each. The raw SACD control and its seek matched. Stereo 96 kHz, 24-bit FLAC matched all 192,034 source codes. All five PCM layouts reproduced 192,034 frames each across a repeated track. The separate A6 count discrepancy still reproduces.
+- Across six runs per binary in alternating order, median CPU time for 19,203,400 cached FLAC frames increased from 0.409 to 0.420 seconds, about 2.7%. Median peak RSS was 4.48 and 4.46 MiB respectively. This measures the offline decoder and sequence harness. Live playback overhead remains unmeasured.
+- Debug and release each passed 186 unit and four bridge tests with zero failures or ignored tests. Formatting, all-target checking, documented Clippy, release build, Swift tests, strict signature verification, standalone packaging and the CLI smoke check passed. Strict Clippy still reports the inherited \`needless_range_loop\` in the DST tap table. No lint suppression was added.
+- Three idle Player and signed-helper cycles retained the disposable playlist, occurrence, repeat mode and bookmark through shutdown. No GUI window, physical DAC or audible output was tested. The tests used no USB acquisition. No live playlist, preference, approved app, baseline CLI, dependency or system configuration changed.
+
+The candidate app is isolated in \`target/final-qa/target/gui-build/Rust in Peace.app\` relative to the primary checkout. The documentation checkpoint and the accepted Phase 4 bundle remain separate. No publication was performed.

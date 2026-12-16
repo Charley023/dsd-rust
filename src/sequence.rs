@@ -755,6 +755,51 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_bad_dst_packet_cannot_escape_as_payload() {
+        // One stereo track with a single audio sector. Check the valid packet
+        // first so a broken miniature TOC cannot masquerade as decoder failure.
+        let dir = crate::test_dir::tempdir().unwrap();
+        let path = dir.path().join("one.iso");
+        let mut image = vec![0u8; 524 * 2048];
+        let mut put = |sector: usize, offset: usize, data: &[u8]| {
+            let start = sector * 2048 + offset;
+            image[start..start + data.len()].copy_from_slice(data);
+        };
+        put(510, 0, b"SACDMTOC");
+        put(510, 64, &520u32.to_be_bytes());
+        put(510, 84, &3u16.to_be_bytes());
+        put(520, 0, b"TWOCHTOC");
+        put(520, 20, &[4]);
+        put(520, 32, &[2]);
+        put(520, 69, &[1]);
+        put(521, 0, b"SACDTRL1");
+        put(521, 8, &523u32.to_be_bytes());
+        put(521, 1028, &1u32.to_be_bytes());
+        put(522, 0, b"SACDTRL2");
+        put(522, 1030, &[1]);
+        let frame = include_bytes!("../tests/fixtures/stereo-predictor.dst");
+        put(523, 0, &[0x25, 0x90, frame.len() as u8, 0, 0, 0, 4]);
+        put(523, 7, frame);
+        for len in [frame.len(), 2, frame.len() - 1] {
+            image[523 * 2048 + 2] = len as u8;
+            fs::write(&path, &image).unwrap();
+            let track = TrackRef::of_disc(path.clone(), 1);
+            let run = Sequence::new(&[track], 0, Repeat::Off);
+            let mut src = run.source(16).unwrap();
+            let mut out = Vec::new();
+            if len == frame.len() {
+                while src.read(&mut out).unwrap() > 0 {}
+                assert_eq!(out.len(), 4704);
+                assert_eq!(out[..2], [0xaaaa, 0xaaaa]);
+            } else {
+                let error = src.read(&mut out).unwrap_err();
+                assert!(format!("{error:#}").contains("truncated DST"));
+                assert!(out.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn truncated_declared_payload_reports_failure() {
         let dir = crate::test_dir::tempdir().unwrap();
         let (a, _) = fixture(dir.path(), "short.dsf", 256, 2_822_400, 1);

@@ -260,6 +260,74 @@ struct PlaylistChecks {
         precondition(legacy.fileType == "DSF" && legacy.sampleRateHz == nil)
     }
 
+    @MainActor private static func checkRejectedQueue(in folder: URL, spy: URL, log: URL,
+                                                       saved: SavedPlaylists) async throws {
+        let store = folder.appendingPathComponent("rejection.json")
+        let reject = folder.appendingPathComponent("reject-queue")
+        var initial = saved
+        let a = saved.current.tracks[0], b = saved.current.tracks[1], duplicate = b.copyForQueue()
+        initial.lists[0].tracks = [a, b, duplicate]
+        initial.playback?.queue = [a, b, duplicate]
+        try initial.save(to: store)
+        let player = Player(backend: Backend(executable: spy), storeURL: store)
+        await player.start()
+        func settle() async throws {
+            for _ in 0..<200 where player.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+            precondition(!player.busy)
+        }
+        player.play(a.id)
+        try await settle()
+        precondition(player.playingRecording?.id == a.id && player.showingQueue)
+
+        // A failed atomic save must leave both the playlist and worker untouched.
+        let before = try Data(contentsOf: log)
+        try FileManager.default.removeItem(at: store)
+        try FileManager.default.createDirectory(at: store, withIntermediateDirectories: false)
+        player.removeTracks([a.id])
+        try await settle()
+        let after = try Data(contentsOf: log)
+        precondition(!player.error.isEmpty && player.showingQueue && player.recordings.first?.id == a.id && before == after)
+        try FileManager.default.removeItem(at: store)
+        try initial.save(to: store)
+
+        try Data().write(to: reject)
+        player.removeTracks([a.id])
+        try await settle()
+        precondition(player.error.contains("rejected queue"))
+        let detached = !player.showingQueue && player.queued.first?.id == a.id
+        // Inspect the bytes before the legacy reader can repair a stale link.
+        var snapshot = try JSONDecoder().decode(SavedPlaylists.self, from: Data(contentsOf: store))
+        player.play(b.id)
+        try await settle()
+        let rejected = try String(contentsOf: log, encoding: .utf8)
+        precondition(player.error.contains("rejected queue") && rejected.split(separator: "\n").last?.hasPrefix("QUEUE\t") == true)
+        try FileManager.default.removeItem(at: reject)
+        player.play(b.id)
+        try await settle()
+        let commands = try String(contentsOf: log, encoding: .utf8)
+        let queues = commands.split(separator: "\n").filter { $0.hasPrefix("QUEUE\t") }
+        precondition(queues.count == 4 && queues.last == "QUEUE\t/music/next.dsf\t\t\t/music/next.dsf\t\t")
+        precondition(commands.hasSuffix("REPEAT\ttrack\nSTART\tTest Output\t0\t0.0\nSTART_STATUS\n"))
+        precondition(player.playingRecording?.id == b.id)
+        precondition(detached && snapshot.playback?.linkedPlaylist == nil)
+        precondition(snapshot.current.tracks.map(\.id) == [b.id, duplicate.id])
+        precondition(snapshot.playback?.queue.first?.id == a.id && snapshot.playback?.bookmark?.track == a.id)
+        precondition(player.showingQueue && tryRead(store).playback?.linkedPlaylist == initial.selected)
+        await player.shutdown()
+
+        // A legacy link can be stale even when every path still matches.
+        snapshot.playback?.queue = [duplicate, b]
+        snapshot.playback?.linkedPlaylist = snapshot.selected
+        try snapshot.save(to: store)
+        let restored = Player(backend: Backend(executable: spy), storeURL: store)
+        await restored.start()
+        precondition(!restored.showingQueue && restored.queued.first?.id == duplicate.id)
+        restored.play(b.id)
+        for _ in 0..<200 where restored.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+        precondition(restored.showingQueue && restored.playingRecording?.id == b.id)
+        await restored.shutdown()
+    }
+
     @MainActor private static func checkColdResume(in folder: URL) async throws {
         let store = folder.appendingPathComponent("legacy.json")
         var saved = SavedPlaylists()
@@ -315,7 +383,12 @@ struct PlaylistChecks {
                     continue
                 fi
                 printf 'STATUS\tplaying\t0\t28.5\t120\tDSD256\tTest Output\tnative DSD\t352800\t\tinteger\t\n' ;;
-                STOP*|QUEUE*|REPEAT*) if test -e "$(dirname "$0")/remap"; then
+                STOP*|QUEUE*|REPEAT*)
+                if test -e "$(dirname "$0")/reject-queue" && test "$line" != "${line#QUEUE}"; then
+                    printf 'ERROR\trejected queue\n'
+                    continue
+                fi
+                if test -e "$(dirname "$0")/remap"; then
                     printf 'STATUS\tplaying\t%s\t28\t120\tDSD256\tTest Output\tnative DSD\t352800\t\tinteger\t\n' "$(cat "$(dirname "$0")/remap")"
                     continue
                 fi
@@ -327,6 +400,8 @@ struct PlaylistChecks {
         done
         """#.write(to: spy, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: spy.path)
+        try await checkRejectedQueue(in: folder, spy: spy, log: log, saved: saved)
+        try FileManager.default.removeItem(at: log)
         let outputs = folder.appendingPathComponent("outputs")
         func setOutputs(_ ids: [String], defaultUID: String = "built-in") throws {
             let fields = ["OUTPUTS", defaultUID] + ids.flatMap { [$0, "Output"] }

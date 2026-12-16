@@ -10,8 +10,6 @@
 
 use anyhow::{Result, bail, ensure};
 
-use crate::dsd::DSD_SILENCE_BYTE;
-
 pub const MAX_CHANNELS: usize = 6;
 /// A frame maps channels onto filters and probability tables, and may give each channel its
 /// own of either.
@@ -21,15 +19,15 @@ const TAPS: usize = 16;
 const MAX_COEFFICIENTS: usize = 128;
 /// The arithmetic coder renormalises whenever its range falls below half of 4096.
 const RANGE_FLOOR: u32 = 2048;
+const CODE_BITS: u32 = 12;
 
 /// Coefficients for predicting a filter coefficient from the ones before it, by method.
 const FILTER_PREDICTORS: [[i32; 3]; 3] = [[-8, 0, 0], [-16, 8, 0], [-9, -5, 6]];
 /// The same, for the probability tables.
 const PROBABILITY_PREDICTORS: [[i32; 3]; 3] = [[-8, 0, 0], [-16, 8, 0], [-24, 24, -8]];
 
-/// A bit reader over one frame. Reads past the end come back as zero: the arithmetic coder
-/// keeps pulling bits to renormalise after it has consumed the last real one, and the bits
-/// it takes then never reach the output.
+/// Renormalization can shift zeros into the final code word. The decoder
+/// checks that the header and seed are real and bounds this lookahead per frame.
 struct Bits<'a> {
     data: &'a [u8],
     position: usize,
@@ -95,7 +93,7 @@ impl Coder {
     fn new(bits: &mut Bits) -> Self {
         Self {
             range: 4095,
-            code: bits.take(12),
+            code: bits.take(CODE_BITS),
         }
     }
 
@@ -308,13 +306,24 @@ impl Decoder {
             return self.copy_uncoded(frame, planes);
         }
         self.read_header(&mut bits)?;
+        let end = frame.len() * 8;
+        ensure!(
+            bits.position + CODE_BITS as usize <= end,
+            "truncated DST header or arithmetic seed"
+        );
         self.build_taps()?;
         self.run(&mut bits, planes);
+        // At most one code word of lookahead may lie beyond the packet.
+        // Callers discard the scratch planes on failure.
+        ensure!(
+            bits.position <= end + CODE_BITS as usize,
+            "truncated DST arithmetic data"
+        );
         Ok(())
     }
 
     /// A frame the encoder could not compress carries plain DSD, one byte per channel in
-    /// turn. A short one is padded with DSD silence rather than zero, which would be a click.
+    /// turn. All channels must be present before any bytes are copied.
     fn copy_uncoded(&self, frame: &[u8], planes: &mut [Box<[u8]>]) -> Result<()> {
         ensure!(
             frame[0] & 0x3F == 0,
@@ -322,12 +331,13 @@ impl Decoder {
         );
         let bytes = self.frame_bytes();
         let body = &frame[1..];
+        ensure!(
+            body.len() >= bytes * self.channels,
+            "truncated uncoded DST frame"
+        );
         for (channel, plane) in planes.iter_mut().enumerate().take(self.channels) {
             for index in 0..bytes {
-                plane[index] = body
-                    .get(index * self.channels + channel)
-                    .copied()
-                    .unwrap_or(DSD_SILENCE_BYTE);
+                plane[index] = body[index * self.channels + channel];
             }
         }
         Ok(())
@@ -442,7 +452,6 @@ fn half_byte_probability(coefficient: i32) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use crate::dsd::DSD_SILENCE_BYTE;
     use crate::reader::sacd::dst::{Bits, Decoder, half_byte_probability};
 
     fn planes(count: usize, bytes: usize) -> Vec<Box<[u8]>> {
@@ -489,16 +498,61 @@ mod tests {
     }
 
     #[test]
-    fn an_uncoded_frame_that_runs_short_is_padded_with_dsd_silence() {
-        let mut decoder = Decoder::new(2, 16).expect("two channels");
+    fn short_uncoded_frames_are_rejected() {
+        let mut decoder = Decoder::new(2, 16).unwrap();
         let mut planes = planes(2, 2);
+        for len in 1..5 {
+            assert!(
+                decoder
+                    .decode(&[0, 0x12, 0xab, 0x34, 0xcd][..len], &mut planes)
+                    .is_err()
+            );
+        }
+    }
 
-        decoder
-            .decode(&[0x00, 0x12, 0xAB], &mut planes)
-            .expect("decodes");
+    const COMPRESSED: &[(&[u8], [usize; 2])] = &[
+        (
+            include_bytes!("../../../tests/fixtures/stereo-predictor.dst"),
+            [1009, 2017],
+        ),
+        (
+            include_bytes!("../../../tests/fixtures/stereo-predictor-2.dst"),
+            [137, 331],
+        ),
+    ];
 
-        assert_eq!(&planes[0][..2], [0x12, DSD_SILENCE_BYTE]);
-        assert_eq!(&planes[1][..2], [0xAB, DSD_SILENCE_BYTE]);
+    #[test]
+    fn compressed_frames_recover_every_original_channel_bit() {
+        let mut decoder = Decoder::new(2, 37_632).unwrap();
+        let mut planes = planes(2, 4704);
+        for &(frame, periods) in COMPRESSED {
+            decoder.decode(frame, &mut planes).unwrap();
+            for (plane, period) in planes.iter().zip(periods) {
+                // Each source toggles from zero except on every period-th sample.
+                for i in 0..37_632 {
+                    let expected = ((i + 1 - (i + 1) / period) & 1) as u8;
+                    assert_eq!(
+                        (plane[i / 8] >> (7 - i % 8)) & 1,
+                        expected,
+                        "sample {i}, period {period}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_compressed_headers_and_bodies_are_rejected() {
+        let mut decoder = Decoder::new(2, 37_632).unwrap();
+        let mut planes = planes(2, 4704);
+        for &(frame, _) in COMPRESSED {
+            for len in [2, 4, 6, 7, frame.len() / 2, frame.len() - 1] {
+                assert!(
+                    decoder.decode(&frame[..len], &mut planes).is_err(),
+                    "accepted {len} bytes"
+                );
+            }
+        }
     }
 
     #[test]

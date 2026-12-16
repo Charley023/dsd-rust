@@ -3,8 +3,8 @@ use std::io::{Read, Seek, SeekFrom};
 use anyhow::{Result, bail, ensure};
 
 use crate::dsd::{BitOrder, DsdFormat, DsdRate};
+use crate::reader::DsdSource;
 use crate::reader::tags::{TrackTags, read_id3v2};
-use crate::reader::{DsdSource, read_available};
 
 const DSD_CHUNK_LEN: usize = 28;
 const FMT_CHUNK_LEN: usize = 52;
@@ -21,6 +21,7 @@ pub struct DsfReader<R> {
     sample_count: u64,
     /// Where the audio starts, so a seek can address the blocks from it.
     data_start: u64,
+    data_end: u64,
     emitted: u64,
     scratch: Vec<u8>,
     tags: TrackTags,
@@ -53,6 +54,13 @@ pub(super) fn artwork(file: &mut std::fs::File) -> Result<Option<Vec<u8>>> {
 }
 
 impl<R: Read + Seek + Send + 'static> DsfReader<R> {
+    fn block_offset(&self, bytes_per_channel: u64) -> Result<u64> {
+        bytes_per_channel
+            .checked_mul(u64::from(self.format.channels))
+            .and_then(|n| self.data_start.checked_add(n))
+            .ok_or_else(|| anyhow::anyhow!("DSF block offset overflows"))
+    }
+
     pub fn new(mut inner: R) -> Result<Self> {
         let mut header = [0_u8; DSD_CHUNK_LEN];
         inner.read_exact(&mut header)?;
@@ -99,25 +107,32 @@ impl<R: Read + Seek + Send + 'static> DsfReader<R> {
         let mut data = [0_u8; DATA_HEADER_LEN];
         inner.read_exact(&mut data)?;
         ensure!(&data[0..4] == b"data", "missing data chunk");
-        let data_bytes = u64_at(&data, 4).saturating_sub(DATA_HEADER_LEN as u64);
-
-        let audio_bytes_per_channel = sample_count
-            .div_ceil(8)
-            .min(data_bytes / u64::from(channels));
-        ensure!(audio_bytes_per_channel > 0, "no audio in data chunk");
-
+        let data_bytes = u64_at(&data, 4)
+            .checked_sub(DATA_HEADER_LEN as u64)
+            .ok_or_else(|| anyhow::anyhow!("bad DSF data chunk size"))?;
+        let audio_bytes_per_channel = sample_count.div_ceil(8);
         let data_start = inner.stream_position()?;
-        // The DSD chunk points at an ID3v2 tag past the audio, or at nothing when the file
-        // carries none. Reading it moves the cursor, so the audio position is set back after.
+        let mut data_end = data_start
+            .checked_add(data_bytes)
+            .ok_or_else(|| anyhow::anyhow!("DSF data chunk end overflows"))?
+            .min(inner.seek(SeekFrom::End(0))?);
+        let file_size = u64_at(&header, 12);
         let metadata_start = u64_at(&header, 20);
-        let tags = match metadata_start {
-            0 => TrackTags::default(),
-            offset => {
-                let tags = read_id3v2(&mut inner, offset)?;
-                inner.seek(SeekFrom::Start(data_start))?;
-                tags
+        for bound in [file_size, metadata_start] {
+            if bound != 0 {
+                data_end = data_end.min(bound);
             }
+        }
+        ensure!(
+            audio_bytes_per_channel > 0 && data_end > data_start,
+            "no audio in data chunk"
+        );
+        let tags = if metadata_start == 0 {
+            TrackTags::default()
+        } else {
+            read_id3v2(&mut inner, metadata_start)?
         };
+        inner.seek(SeekFrom::Start(data_start))?;
 
         let channels = u16::try_from(channels).expect("channel count fits u16");
         Ok(Self {
@@ -131,6 +146,7 @@ impl<R: Read + Seek + Send + 'static> DsfReader<R> {
             audio_bytes_per_channel,
             sample_count,
             data_start,
+            data_end,
             emitted: 0,
             scratch: vec![0; block_bytes * channels as usize],
             tags,
@@ -170,15 +186,17 @@ impl<R: Read + Seek + Send + 'static> DsdSource for DsfReader<R> {
         }
 
         let channels = self.format.channels as usize;
-        let filled = read_available(&mut self.inner, &mut self.scratch)?;
-        let last_channel_start = (channels - 1) * self.block_bytes;
-        let available = filled
-            .saturating_sub(last_channel_start)
-            .min(self.block_bytes);
-        let count = available.min(remaining as usize);
-        if count == 0 {
-            return Ok(0);
-        }
+        // Each plane begins on a block boundary, even in the final group.
+        // Only padding after the last channel can be absent.
+        let count = remaining.min(self.block_bytes as u64) as usize;
+        let needed = (channels - 1) * self.block_bytes + count;
+        let offset = self.block_offset(self.emitted)?;
+        ensure!(
+            self.data_end.saturating_sub(offset) >= needed as u64,
+            "DSF audio ended after {} complete bytes per channel",
+            self.emitted
+        );
+        self.inner.read_exact(&mut self.scratch[..needed])?;
 
         for (channel, plane) in planes.iter_mut().enumerate().take(channels) {
             let start = channel * self.block_bytes;
@@ -194,10 +212,9 @@ impl<R: Read + Seek + Send + 'static> DsdSource for DsfReader<R> {
     fn seek(&mut self, bytes_per_channel: u64) -> Result<u64> {
         let block_bytes = self.block_bytes as u64;
         let block = bytes_per_channel.min(self.audio_bytes_per_channel) / block_bytes;
-        let channels = u64::from(self.format.channels);
-        self.inner.seek(SeekFrom::Start(
-            self.data_start + block * block_bytes * channels,
-        ))?;
+        let offset = self.block_offset(block * block_bytes)?;
+        ensure!(offset <= self.data_end, "seek past DSF audio data");
+        self.inner.seek(SeekFrom::Start(offset))?;
         self.emitted = block * block_bytes;
         Ok(self.emitted)
     }
@@ -328,10 +345,65 @@ pub(crate) mod tests {
         let mut file = dsf_file(8, 160, 2);
         file.truncate(file.len() - BLOCK - 3);
 
-        let planes = drain(&mut DsfReader::new(Cursor::new(file)).expect("parses"));
+        let mut reader = DsfReader::new(Cursor::new(file)).unwrap();
+        let mut planes = vec![vec![0; BLOCK].into_boxed_slice(); 2];
+        assert_eq!(reader.read(&mut planes).unwrap(), BLOCK);
+        assert_eq!(planes[0].as_ref(), &[0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(planes[1][0], 0x40);
+        assert!(reader.read(&mut planes).is_err());
+    }
 
-        assert_eq!(planes[0].len(), BLOCK);
-        assert_eq!(planes[1].len(), BLOCK);
+    #[test]
+    fn missing_right_plane_cannot_use_tags_or_trailing_bytes() {
+        for boundary in ["data", "tag", "file", "eof"] {
+            let mut file = dsf_file(8, 16, 1);
+            file[72..76].copy_from_slice(&4u32.to_le_bytes());
+            file.truncate(92);
+            file.extend([0x12, 0x34, 0xab, 0xcd]);
+            match boundary {
+                "data" => file[84..92].copy_from_slice(&16u64.to_le_bytes()),
+                "tag" => file[20..28].copy_from_slice(&96u64.to_le_bytes()),
+                "file" => file[12..20].copy_from_slice(&96u64.to_le_bytes()),
+                _ => {}
+            }
+            if boundary != "eof" {
+                file.extend_from_slice(b"ID3\x03\0\0\0\0\0\0");
+            }
+            let mut reader = DsfReader::new(Cursor::new(file)).unwrap();
+            let mut planes = vec![vec![0xee; 4].into_boxed_slice(); 2];
+            assert!(reader.read(&mut planes).is_err(), "{boundary}");
+            assert!(planes.iter().all(|p| p.as_ref() == [0xee; 4]));
+        }
+    }
+
+    #[test]
+    fn seek_to_partial_final_byte_needs_audio_but_no_padding_after_it() {
+        for order in [1, 8] {
+            let mut file = dsf_file(order, 77, 2);
+            file.truncate(92 + 16 + BLOCK + 2);
+            file[84..92].copy_from_slice(&38u64.to_le_bytes());
+            let mut reader = DsfReader::new(Cursor::new(file.clone())).unwrap();
+            assert_eq!(reader.sample_count(), 77);
+            assert_eq!(reader.seek(9).unwrap(), 8);
+            let mut planes = vec![vec![0; BLOCK].into_boxed_slice(); 2];
+            assert_eq!(reader.read(&mut planes).unwrap(), 2);
+            for (ch, plane) in planes.iter().enumerate() {
+                let raw = [8u8, 9].map(|v| v | ((ch as u8) << 6));
+                assert_eq!(
+                    plane[..2],
+                    if order == 1 {
+                        raw.map(u8::reverse_bits)
+                    } else {
+                        raw
+                    }
+                );
+            }
+            assert_eq!(reader.read(&mut planes).unwrap(), 0);
+            file.pop();
+            let mut reader = DsfReader::new(Cursor::new(file)).unwrap();
+            reader.seek(9).unwrap();
+            assert!(reader.read(&mut planes).is_err());
+        }
     }
 
     #[test]

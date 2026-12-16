@@ -4,7 +4,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 use claxon::frame::FrameReader;
-use claxon::input::BufferedReader;
+use claxon::input::{BufferedReader, ReadBytes};
 
 use crate::audio::{CARRIER_BITS, PcmFormat};
 use crate::reader::PcmSource;
@@ -88,11 +88,98 @@ struct Metadata {
     audio_start: u64,
 }
 
+/// Claxon checks the frame CRCs but does not expose the frame rate or
+/// precision on Block. Keep the header as it passes through the decoder,
+/// without a second read or a seek. The longest FLAC header is 16 bytes.
+struct FrameInput<'a> {
+    inner: &'a mut BufferedReader<File>,
+    header: [u8; 16],
+    captured: usize,
+}
+
+impl FrameInput<'_> {
+    fn capture(&mut self, byte: u8) {
+        if self.captured < self.header.len() {
+            self.header[self.captured] = byte;
+            self.captured += 1;
+        }
+    }
+
+    // Called only after Claxon has parsed and verified a complete frame.
+    fn check_format(&self, format: PcmFormat) -> Result<()> {
+        let h = &self.header;
+        let bits = [0, 8, 12, 0, 16, 20, 24, 32][usize::from((h[3] >> 1) & 7)];
+        ensure!(
+            bits == format.bits,
+            "FLAC frame precision disagrees with STREAMINFO"
+        );
+
+        // Explicit rates follow the variable-length frame/sample number
+        // and optional block size. Rate code zero inherits STREAMINFO.
+        let number_bytes = h[4].leading_ones().max(1) as usize;
+        let block_bytes = match h[2] >> 4 {
+            6 => 1,
+            7 => 2,
+            _ => 0,
+        };
+        let start = 4 + number_bytes + block_bytes;
+        let extended = || u32::from(u16::from_be_bytes([h[start], h[start + 1]]));
+        let rate = match h[2] & 15 {
+            0 => format.rate,
+            code @ 1..=11 => [
+                88_200, 176_400, 192_000, 8_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000,
+                96_000,
+            ][usize::from(code - 1)],
+            12 => u32::from(h[start]) * 1000,
+            13 => extended(),
+            14 => extended() * 10,
+            _ => bail!("reserved FLAC sample rate"),
+        };
+        ensure!(
+            rate == format.rate,
+            "FLAC frame sample rate disagrees with STREAMINFO"
+        );
+        Ok(())
+    }
+}
+
+impl ReadBytes for FrameInput<'_> {
+    fn read_u8(&mut self) -> std::io::Result<u8> {
+        let byte = self.inner.read_u8()?;
+        self.capture(byte);
+        Ok(byte)
+    }
+
+    fn read_u8_or_eof(&mut self) -> std::io::Result<Option<u8>> {
+        let byte = self.inner.read_u8_or_eof()?;
+        if let Some(value) = byte {
+            self.capture(value);
+        }
+        Ok(byte)
+    }
+
+    fn read_into(&mut self, buffer: &mut [u8]) -> std::io::Result<()> {
+        self.inner.read_into(buffer)?;
+        for &byte in buffer.iter().take(self.header.len() - self.captured) {
+            self.capture(byte);
+        }
+        Ok(())
+    }
+
+    fn skip(&mut self, mut amount: u32) -> std::io::Result<()> {
+        while amount > 0 && self.captured < self.header.len() {
+            self.read_u8()?;
+            amount -= 1;
+        }
+        self.inner.skip(amount)
+    }
+}
+
 /// Reader for FLAC: claxon decodes the frames, and the metadata ahead of them is read here
 /// because the seek table is what makes a jump cost one read instead of a whole decode.
 pub struct FlacReader {
     /// Taken and rebuilt by a seek, which has to reposition the file underneath it.
-    frames: Option<FrameReader<BufferedReader<File>>>,
+    frames: Option<BufferedReader<File>>,
     format: PcmFormat,
     total_frames: u64,
     seek_points: Vec<SeekPoint>,
@@ -115,7 +202,7 @@ impl FlacReader {
         let metadata = read_metadata(&mut file)?;
         file.seek(SeekFrom::Start(metadata.audio_start))?;
         Ok(Self {
-            frames: Some(FrameReader::new(BufferedReader::new(file))),
+            frames: Some(BufferedReader::new(file)),
             format: metadata.format,
             total_frames: metadata.total_frames,
             seek_points: metadata.seek_points,
@@ -135,16 +222,41 @@ impl FlacReader {
             .as_mut()
             .expect("the frame reader is only taken by a seek");
         let scratch = std::mem::take(&mut self.scratch);
-        let Some(block) = reader.read_next_or_eof(scratch)? else {
+        let mut input = FrameInput {
+            inner: reader,
+            header: [0; 16],
+            captured: 0,
+        };
+        let Some(block) = FrameReader::new(&mut input).read_next_or_eof(scratch)? else {
             return Ok(false);
         };
         // The seek table gives the absolute sample at the block's byte offset. Keep
         // counting from there: a short final fixed block has the usual block number
         // but a smaller duration, so block.time() can understate its start.
         let channels = u32::from(self.format.channels);
+        input.check_format(self.format)?;
+        ensure!(
+            block.channels() == channels,
+            "FLAC frame channel count disagrees with STREAMINFO"
+        );
+        ensure!(
+            block.duration() as usize <= self.max_block_frames,
+            "FLAC frame exceeds STREAMINFO block size"
+        );
+        ensure!(
+            u64::from(block.duration()) <= self.total_frames.saturating_sub(self.position),
+            "FLAC frame exceeds declared sample count"
+        );
         let planes: Vec<&[i32]> = (0..channels)
             .map(|channel| block.channel(channel))
             .collect();
+        let limit = 1_i32 << (self.format.bits - 1);
+        ensure!(
+            planes
+                .iter()
+                .all(|plane| plane.iter().all(|code| (-limit..limit).contains(code))),
+            "FLAC sample exceeds declared precision"
+        );
         self.pending.reserve(block.len() as usize);
         // Claxon decodes a block channel by channel; the queue wants the frames interleaved.
         for index in 0..block.duration() as usize {
@@ -162,9 +274,9 @@ impl FlacReader {
             .frames
             .take()
             .expect("the frame reader is put back below");
-        let mut file = reader.into_inner().into_inner();
+        let mut file = reader.into_inner();
         file.seek(SeekFrom::Start(offset))?;
-        self.frames = Some(FrameReader::new(BufferedReader::new(file)));
+        self.frames = Some(BufferedReader::new(file));
         self.pending.clear();
         Ok(())
     }
@@ -398,6 +510,111 @@ fn take_field(body: &[u8]) -> Option<(&[u8], &[u8])> {
 pub(crate) mod tests {
     use crate::reader::flac::{parse_streaminfo, parse_vorbis_comment};
     use crate::reader::tags::TrackTags;
+
+    use crate::reader::PcmSource;
+
+    // Build a CRC-valid 16-bit left/side frame with constant subframes. A
+    // valid 17-bit side value can still reconstruct an invalid right channel.
+    fn left_side(rate: u32, code: u8, extra: &[u8], side: i32) -> Vec<u8> {
+        fn crc(bytes: &[u8], polynomial: u16) -> u16 {
+            let mut value = 0u16;
+            for &byte in bytes {
+                value ^= u16::from(byte) << 8;
+                for _ in 0..8 {
+                    value = (value << 1) ^ if value & 0x8000 != 0 { polynomial } else { 0 };
+                }
+            }
+            value
+        }
+        let mut file = b"fLaC\x80\0\0\x22".to_vec();
+        file.extend(streaminfo(rate, 16, 2, 16));
+        let mut frame = vec![0xff, 0xf8, 0x60 | code, 0x88, 0, 15];
+        frame.extend_from_slice(extra);
+        frame.push((crc(&frame, 0x0700) >> 8) as u8);
+        frame.extend([0, 0x80, 0, 0]);
+        frame.extend_from_slice(&(side << 7).to_be_bytes()[1..]);
+        frame.extend(crc(&frame, 0x8005).to_be_bytes());
+        file.extend(frame);
+        file
+    }
+
+    #[test]
+    fn inherited_and_explicit_rates_preserve_signed_extrema() {
+        let dir = crate::test_dir::tempdir().unwrap();
+        let path = dir.path().join("rate.flac");
+        for (code, extra) in [
+            (0, &[][..]),
+            (10, &[]),
+            (12, &[48]),
+            (13, &[0xbb, 0x80]),
+            (14, &[0x12, 0xc0]),
+        ] {
+            std::fs::write(&path, left_side(48_000, code, extra, -65535)).unwrap();
+            let mut out = Vec::new();
+            let mut reader = super::FlacReader::open(&path).unwrap();
+            assert_eq!(reader.read(&mut out).unwrap(), 16);
+            assert_eq!(out, [-8388608, 8388352].repeat(16));
+            if code != 0 {
+                std::fs::write(&path, left_side(44_100, code, extra, -65535)).unwrap();
+                let mut reader = super::FlacReader::open(&path).unwrap();
+                assert!(reader.read(&mut out).is_err());
+                assert_eq!(out.len(), 32);
+            }
+        }
+    }
+
+    #[test]
+    fn reconstructed_codes_outside_source_precision_are_rejected() {
+        let dir = crate::test_dir::tempdir().unwrap();
+        let path = dir.path().join("side.flac");
+        std::fs::write(&path, left_side(44_100, 9, &[], 1)).unwrap();
+        let mut reader = super::FlacReader::open(&path).unwrap();
+        let mut out = Vec::new();
+        assert!(reader.read(&mut out).is_err());
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn contradictory_streaminfo_never_publishes_a_block() {
+        let dir = crate::test_dir::tempdir().unwrap();
+        let path = dir.path().join("bad.flac");
+        for (rate, bits, channels, frames, max_block) in [
+            (44_100, 16, 1, 64, 64u16),
+            (44_100, 16, 3, 64, 64),
+            (44_100, 8, 2, 64, 64),
+            (44_100, 24, 2, 64, 64),
+            (96_000, 16, 2, 64, 64),
+            (44_100, 16, 2, 32, 64),
+            (44_100, 16, 2, 64, 32),
+        ] {
+            let mut file = *include_bytes!("../../tests/fixtures/stereo-ramp.flac");
+            file[18..26].copy_from_slice(&streaminfo(rate, bits, channels, frames)[10..18]);
+            file[10..12].copy_from_slice(&max_block.to_be_bytes());
+            std::fs::write(&path, file).unwrap();
+            let mut reader = super::FlacReader::open(&path).unwrap();
+            let mut out = vec![123];
+            assert!(
+                reader.read(&mut out).is_err(),
+                "{rate} Hz, {bits} bits, {channels} ch, {frames} frames, max {max_block}"
+            );
+            assert_eq!(out, [123]);
+        }
+    }
+
+    #[test]
+    fn overlong_final_frame_leaves_the_valid_prefix_intact() {
+        let dir = crate::test_dir::tempdir().unwrap();
+        let path = dir.path().join("short.flac");
+        let mut file = *include_bytes!("../../tests/fixtures/stereo-ramp-seek.flac");
+        file[25] = 80;
+        std::fs::write(&path, file).unwrap();
+        let mut reader = super::FlacReader::open(&path).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(reader.read(&mut out).unwrap(), 64);
+        let prefix = out.clone();
+        assert!(reader.read(&mut out).is_err());
+        assert_eq!(out, prefix);
+    }
 
     #[test]
     fn picture_block_rejects_truncated_payloads_and_linked_images() {

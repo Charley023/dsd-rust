@@ -276,6 +276,16 @@ struct SavedPlaylists: Codable {
 
     var current: Playlist { lists.first { $0.id == selected }! }
 
+    // The helper addresses queue positions. Equal paths alone cannot identify
+    // repeated occurrences of the same movement.
+    func matchingPlaylist(_ id: UUID?, for queue: [Recording]) -> UUID? {
+        guard let id, let playlist = lists.first(where: { $0.id == id }),
+              playlist.tracks.elementsEqual(queue, by: {
+                  $0.id == $1.id && $0.path == $1.path && $0.trackNumber == $1.trackNumber
+              }) else { return nil }
+        return id
+    }
+
     static func read(from url: URL) throws -> Self {
         let data: Data
         do { data = try Data(contentsOf: url) }
@@ -287,8 +297,12 @@ struct SavedPlaylists: Codable {
             throw BridgeError.message("The saved playlists contain invalid entries.")
         }
         var validated = saved
-        if let queue = saved.playback?.queue, Set(queue.map(\.id)).count != queue.count {
-            validated.playback = nil
+        if let memory = saved.playback {
+            if Set(memory.queue.map(\.id)).count != memory.queue.count {
+                validated.playback = nil
+            } else {
+                validated.playback?.linkedPlaylist = saved.matchingPlaylist(memory.linkedPlaylist, for: memory.queue)
+            }
         }
         return validated
     }

@@ -5,6 +5,7 @@ Keep build products under `target/gui-build`. The standalone test uses a disposa
 ```sh
 cargo fmt --all -- --check
 CARGO_TARGET_DIR=target/gui-build cargo test --locked --offline
+CARGO_TARGET_DIR=target/gui-build cargo test --locked --offline --release
 CARGO_TARGET_DIR=target/gui-build cargo clippy --locked --offline --all-targets --all-features -- -D warnings -A clippy::needless_range_loop
 ./macos/build.sh
 tests/check-playlists.sh
@@ -125,3 +126,19 @@ Use the release app built by `./macos/build.sh`. The preserved CLI at `target/re
 10. **Check a long FLAC cue.** If available, choose a stereo FLAC album without a seek table and a cue boundary late in the file. Start playback in the preceding movement, let it advance naturally, and compare the sound to the passage in the unsplit file. Check the original sample rate, an incremented transition count and zero underrun frames.
 
 Record revision, macOS version, connection path, source file and format, queue action, copied diagnostics, RU7 panel reading, audible result and whether each other app could play. Mark subjective listening, host counters and any independent digital capture separately. Only a digital capture with payload comparison can extend the automated bit-level result to the physical output.
+
+## Phase 5 first-pass regressions
+
+Run the commands above in an isolated checkout to keep the accepted app in place. The new tests use synthetic recordings, temporary playlist stores and a scripted helper. Never route a damaged fixture to an output device.
+
+- **DST** — \`tests/fixtures/stereo-predictor.dst\` and \`stereo-predictor-2.dst\` each contain one compressed stereo DSD64 frame. They were produced with a separate integer interval encoder. The predictor has one coefficient of −1, the channels share a table with two equal probabilities, and the initial coded bit is one. For one-based sample number *n*, each channel's original bit is the parity of *n − floor(n / period)*. The Rust test calculates that value directly for every bit. The two files exercise five and eleven trailing lookahead bits. The one-sector audio test in \`src/sequence.rs\` checks a full packet, a two-byte prefix and a packet missing its final byte.
+- **DSF** — Missing planes at the declared data end, ID3 offset, declared file end and physical EOF must fail before copying a block. Seek to a 77-sample tail in both bit orders and distinguish omitted padding from a missing byte.
+- **FLAC** — Mutate only STREAMINFO on the existing ramps. The decoder must preserve any valid prefix and publish none of the conflicting block. Generated CRC-valid left/side frames also check signed extrema, inherited and explicit sample rates and reconstructed samples beyond source precision.
+- **Queue** — The Swift checks force a write failure, reject a deletion and a subsequent play request, then permit a retry. Inspect the persisted link before validation, the full queue command, the start index, the selected occurrence and a stale relaunch with duplicate paths.
+
+| DST fixture | Left period | Right period | Zero probability | Bytes |
+| --- | ---: | ---: | ---: | ---: |
+| \`stereo-predictor.dst\` | 1,009 | 2,017 | 1/256 | 114 |
+| \`stereo-predictor-2.dst\` | 137 | 331 | 3/256 | 474 |
+
+As an independent fixture check, decode each compressed packet with FFmpeg's DST decoder and decode the byte-interleaved MSB-first original with its DSD decoder. Compare the resulting stereo float samples in the same order. This comparison was performed offline during fixture creation. The permanent tests require no FFmpeg installation and compare the Rust decoder's DSD bits directly.

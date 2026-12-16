@@ -131,7 +131,7 @@ final class Player: ObservableObject {
                 selectedDevice = memory.output
                 repeatMode = memory.repeatMode
                 queued = memory.queue
-                queuedList = saved.lists.contains { $0.id == memory.linkedPlaylist } ? memory.linkedPlaylist : nil
+                queuedList = memory.linkedPlaylist
                 if let resume = memory.bookmark, resume.elapsed.isFinite, resume.elapsed >= 0,
                    queued.contains(where: { $0.id == resume.track }) { bookmark = resume }
                 selection = recordings.first { $0.id == memory.selection }?.id
@@ -420,7 +420,12 @@ final class Player: ObservableObject {
         let selected = tracks.first { remaining.contains($0.id) }?.id
         var snapshot = next
         snapshot.playback = memory(selection: selected)
+        // Persist the last acknowledged queue independently while an edit is
+        // pending. Only a successful QUEUE response can establish the new link.
+        let link = next.matchingPlaylist(queuedList, for: queued)
+        snapshot.playback?.linkedPlaylist = link
         try snapshot.save(to: storeURL)
+        queuedList = link
         saved = snapshot
         selectedTracks = remaining
     }
@@ -498,9 +503,10 @@ final class Player: ObservableObject {
     private func replaceTracks(_ tracks: [Recording], selectFirstIfEmpty: Bool = true) async throws {
         var next = saved
         guard let i = next.lists.firstIndex(where: { $0.id == next.selected }) else { return }
+        let wasLinked = showingQueue
         next.lists[i].tracks = tracks
         try commit(next, selectFirstIfEmpty: selectFirstIfEmpty)
-        if showingQueue { try await setQueue(tracks, list: next.selected) }
+        if wasLinked { try await setQueue(tracks, list: next.selected) }
     }
 
     func sortAlbum(_ id: UUID) {
@@ -538,8 +544,9 @@ final class Player: ObservableObject {
             var next = self.saved
             guard let i = next.lists.firstIndex(where: { $0.id == playlist }) else { return }
             next.lists[i].tracks.append(contentsOf: tracks.map { $0.copyForQueue() })
+            let wasLinked = self.queuedList == playlist
             try self.commit(next)
-            if self.queuedList == playlist { try await self.setQueue(next.lists[i].tracks, list: playlist) }
+            if wasLinked { try await self.setQueue(next.lists[i].tracks, list: playlist) }
         }
     }
 
@@ -548,23 +555,24 @@ final class Player: ObservableObject {
         let old = Dictionary(uniqueKeysWithValues: previous.enumerated().map { ($0.element.id, String($0.offset)) })
         let fields = ["QUEUE"] + tracks.flatMap { [$0.path, $0.trackNumber, old[$0.id] ?? ""] }
         let oldPlaying = playingRecording?.id
+        // A lost acknowledgement makes the helper's indices uncertain.
+        // The next explicit play must install a complete queue in that case.
+        queueInstalled = false
         let status = try await backend.request(fields)
-        queued = tracks
-        queuedList = list
-        queueInstalled = true
-        if let bookmark, !queued.contains(where: { $0.id == bookmark.track }) { self.bookmark = nil }
-        try apply(status, source: .queue)
+        try apply(status, source: .queue(tracks, list))
         if showingQueue, selectedTracks.count <= 1, let playing = playingRecording?.id, playing != oldPlaying { selection = playing }
         saveProgress()
     }
 
     func play(_ id: UUID) {
-        guard let index = recordings.firstIndex(where: { $0.id == id }), hasOutput else { return }
+        guard recordings.contains(where: { $0.id == id }), hasOutput else { return }
         selection = id
         perform {
-            if !self.showingQueue || !self.queueInstalled {
+            if !self.queueInstalled || !self.showingQueue ||
+                self.saved.matchingPlaylist(self.queuedList, for: self.queued) == nil {
                 try await self.setQueue(self.recordings, list: self.saved.selected)
             }
+            guard let index = self.queued.firstIndex(where: { $0.id == id }) else { throw self.invalidReply }
             try await self.playIndex(index)
         }
     }
@@ -741,14 +749,19 @@ final class Player: ObservableObject {
         }
     }
 
-    private enum StatusSource { case transport, queue, repeatMode }
+    private enum StatusSource { case transport, queue([Recording], UUID?), repeatMode }
 
     private func apply(_ fields: [String], source: StatusSource = .transport) throws {
         guard fields.count >= 12, fields[0] == "STATUS", let index = Int(fields[2]),
               let elapsed = Double(fields[3]), let duration = Double(fields[4]), let rate = Int(fields[8]) else {
             throw invalidReply
         }
-        if source != .queue, showingQueue, selectedTracks.count <= 1, fields[1] != "stopped", queued.indices.contains(index),
+        if case let .queue(tracks, list) = source {
+            queued = tracks
+            queuedList = list
+            queueInstalled = true
+            if let bookmark, !tracks.contains(where: { $0.id == bookmark.track }) { self.bookmark = nil }
+        } else if showingQueue, selectedTracks.count <= 1, fields[1] != "stopped", queued.indices.contains(index),
            (!transport.active || transport.index != index) {
             selection = queued[index].id
         }
@@ -768,7 +781,12 @@ final class Player: ObservableObject {
         else if wasActive && fields[9].isEmpty { bookmark = nil }
         // Idle QUEUE and REPEAT snapshots retain the previous attempt's error.
         // A fresh start or an edit that stops live playback can report a new one.
-        if !fields[9].isEmpty, source == .transport || wasActive || transport.active {
+        let reportError: Bool
+        switch source {
+        case .transport: reportError = true
+        case .queue, .repeatMode: reportError = wasActive || transport.active
+        }
+        if !fields[9].isEmpty && reportError {
             error = fields[9]
             lastFailure = error
         } else if transport.active || wasActive {
