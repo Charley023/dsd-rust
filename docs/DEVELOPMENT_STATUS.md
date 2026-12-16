@@ -235,3 +235,11 @@ The owner approved the current build through the album indicator in `0eefa74` fo
 Pre-push checks passed for 177 Rust unit tests, four integration tests, formatting, Clippy with the documented SACD exception, the Swift regression suite, strict code signing and the standalone helper check. The baseline CLI checksum was unchanged.
 
 For the isolated native DSD256 startup failure above, system logs showed Pine Player Pro exiting normally about 60 seconds before the USB controller error. A causal connection remains unproven. Leave the scheduling window unchanged and compare startup timing if the failure recurs.
+
+## Phase 5 · Final software quality review · December 16, 2026
+
+[Final quality review](FINAL_QUALITY_REVIEW.md) is ready for owner approval. The review used a fresh local clone of the approved Phase 4 bundle at `181bb78`. Only documentation changed. The accepted checkpoint, original bundle, app, CLI, user data and visual design remain intact. USB acquisition was excluded. No changes were published.
+
+Debug and optimized Rust each passed 177 unit and four integration tests. Formatting, all-target check, Clippy with the documented exception, release build, Swift checks, strict signing, standalone copy and CLI smoke passed. Strict Clippy still flags the DST table loop. Additional in-memory checks passed 2,049 mixed DSD joins, raw SACD channel and seek checks on the control image and five PCM output layouts. Damaged DST, DSF and FLAC inputs produced incorrect payloads. A scripted queue rejection reproduced a wrong-track start. See the review for boundary cases, measurements, regression risks and proposed order of work.
+
+Three isolated model and signed-helper launch and Quit cycles passed. The separate window fixture aborted during macOS application registration before player startup. Desktop integration and physical playback remain unverified in this session. No DAC was used. Hold final sign-off and wait for owner approval before remediation. The documentation checkpoint is on `macos-gui` in `target/final-qa`, with a separate local bundle at `local-checkpoints/final-quality-review.bundle`.
