@@ -184,12 +184,12 @@ impl Claim {
     }
 
     /// The interfaces to stream on, taking them from `usbaudiod` if they are not held yet.
-    fn hold(self, stop: &AtomicBool) -> Result<Held> {
+    fn hold(self, stop: &AtomicBool, dsd_rate: u32) -> Result<Held> {
         match self {
             Self::Held(held) => Ok(held),
             Self::Free(dac) => {
                 let name = dac.name.clone();
-                dac.acquire(stop)
+                dac.acquire(stop, dsd_rate)
                     .with_context(|| format!("{name} cannot be claimed for native DSD"))
             }
         }
@@ -285,7 +285,7 @@ impl NativeSession {
         }
         let name = claim.name().to_owned();
 
-        let held = claim.hold(stop)?;
+        let held = claim.hold(stop, dsd_rate)?;
         let usb = held.details;
         target.dac = Some(held);
         crate::player::check_cancelled(stop)?;

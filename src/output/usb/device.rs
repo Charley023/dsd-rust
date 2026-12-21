@@ -1,16 +1,9 @@
-//! Taking a USB DAC away from `usbaudiod` and configuring its native DSD path.
+//! Native USB ownership during an explicit playback request.
 //!
-//! macOS runs USB audio in a userspace daemon, not a kernel driver, so the audio interfaces
-//! are held by another process rather than owned by the kernel. Nothing can seize them while
-//! that daemon holds them, but the daemon has to re-acquire them after the device
-//! re-enumerates, and that leaves a window of roughly 20 ms. This module forces a
-//! re-enumeration, wins that race, and then simply never lets go: the interfaces stay open
-//! for as long as anything holds the `Held`, which keeps the daemon out.
-//!
-//! Winning is not guaranteed on the first go. Handing a DAC back re-enumerates it too, so a
-//! claim that follows one closely finds its own request swallowed by a re-enumeration
-//! already in flight and races a window that has been and gone. `acquire` therefore forces
-//! several re-enumerations rather than polling one that will not come.
+//! After re-enumeration either audio interface may become available first.
+//! Publication wakes the worker, which checks the selected physical port and
+//! descriptor roles. A successful half belongs to one registry generation.
+//! The interval in which both interfaces can be claimed varies by attachment.
 
 use std::ffi::{CString, c_void};
 use std::ptr;
@@ -24,7 +17,7 @@ use anyhow::{Context, Result, bail};
 use tracing::debug;
 
 use crate::output::usb::descriptors::{NativeDsd, find_native_dsd};
-use crate::output::usb::sys;
+use crate::output::usb::{events::Publications, sys, timing::Timing};
 
 type DeviceRef = *mut *mut sys::IOUSBDeviceInterface500;
 type InterfaceRef = *mut *mut sys::IOUSBInterfaceInterface500;
@@ -201,17 +194,51 @@ impl Dac {
     /// the DAC back -- swallows the request, and `usbaudiod` then takes the interfaces during
     /// a window this process never saw. Polling harder does not help, because nothing will
     /// open that window again, so a race that comes up empty forces another re-enumeration.
-    pub fn acquire(self, stop: &AtomicBool) -> Result<Held> {
+    pub fn acquire(self, stop: &AtomicBool, dsd_rate: u32) -> Result<Held> {
+        crate::player::check_cancelled(stop)?;
         let started = Instant::now();
+        let location =
+            location_id(self.service).context("cannot identify USB port for native DSD")?;
+        let mut trace = Timing::new(started);
+        let result = self.claim_at(location, stop, started, &mut trace);
+        let status = match &result {
+            Ok(_) => "acquired",
+            Err(e) if e.is::<crate::player::PlaybackCancelled>() => "cancelled",
+            Err(e) if e.is::<HandbackFailure>() => "handback_failed",
+            Err(_) => "failed",
+        };
+        let header = format!(
+            "USB events v1 vid={:04x} pid={:04x} location=0x{location:08x} dsd_hz={dsd_rate} channels={} control={} streaming={}\n",
+            self.vendor,
+            self.product,
+            self.native.channels,
+            self.native.control_interface,
+            self.native.streaming_interface
+        );
+        crate::diagnostics::native_trace(header + &trace.report(status), result.is_ok());
+        result
+    }
+
+    fn claim_at(
+        &self,
+        location: u32,
+        stop: &AtomicBool,
+        started: Instant,
+        trace: &mut Timing,
+    ) -> Result<Held> {
         let mut last = None;
         for attempt in 1..=RACE_ATTEMPTS {
-            if !self.force_reenumeration(stop)? {
+            crate::player::check_cancelled(stop)?;
+            trace.begin(attempt);
+            let watch = Publications::arm();
+            trace.device("watch_armed", i32::from(watch.is_some()));
+            if !self.force_reenumeration(stop, location, trace)? {
                 debug!(
                     "{}: cannot re-enumerate; racing on the current device",
                     self.name
                 );
             }
-            match self.race(stop) {
+            match self.race(stop, location, watch.as_ref(), trace) {
                 Ok(mut held) => {
                     held.details.attempts = attempt;
                     held.details.elapsed = started.elapsed();
@@ -245,7 +272,12 @@ impl Dac {
     ///
     /// `Ok(false)` when it is there but would not re-enumerate, which leaves the race to run
     /// on the device as it stands.
-    fn force_reenumeration(&self, stop: &AtomicBool) -> Result<bool> {
+    fn force_reenumeration(
+        &self,
+        stop: &AtomicBool,
+        location: u32,
+        trace: &mut Timing,
+    ) -> Result<bool> {
         let deadline = Instant::now() + ATTACH_TIMEOUT;
         loop {
             crate::player::check_cancelled(stop)?;
@@ -253,11 +285,18 @@ impl Dac {
             // Opening the device itself is allowed even while usbaudiod holds the interfaces,
             // and that is enough to ask for a re-enumeration.
             let asked = unsafe {
-                find_device_interface(self.vendor, self.product).map(|device| {
-                    let result = reenumerate(device);
-                    call!(device, Release);
-                    result
-                })
+                find_parent(self.vendor, self.product, location)
+                    .and_then(|p| device_interface(p.service))
+                    .map(|device| {
+                        trace.device("reset_begin", 0);
+                        let result = reenumerate(device);
+                        match result {
+                            Some(code) => trace.device("reset_return", code),
+                            None => trace.device("reset_skipped", 0),
+                        }
+                        call!(device, Release);
+                        result
+                    })
             };
             match asked {
                 Some(Some(result)) => return ok(result, "USBDeviceReEnumerate").map(|()| true),
@@ -270,66 +309,90 @@ impl Dac {
         }
     }
 
-    /// Poll for the interfaces and open them the instant they appear.
-    fn race(&self, stop: &AtomicBool) -> Result<Held> {
-        let deadline = Instant::now() + RACE_TIMEOUT;
-        let mut pair: InterfacePair<InterfaceRef> = InterfacePair::new(
+    /// Notifications wake this worker early. Timed scans cover publication
+    /// before registration, coalesced notifications and partial claims.
+    fn race(
+        &self,
+        stop: &AtomicBool,
+        location: u32,
+        watch: Option<&Publications>,
+        trace: &mut Timing,
+    ) -> Result<Held> {
+        let started = Instant::now();
+        let mut polls = 0;
+        let mut pair = InterfacePair::new(
             self.native.control_interface,
             self.native.streaming_interface,
         );
+        let mut active: Option<(u64, DeviceRef)> = None;
         let mut iterator_error = None;
-        let mut partial_device: Option<DeviceRef> = None;
-        let started = Instant::now();
-        let mut polls = 0_u32;
-
-        while Instant::now() < deadline && !stop.load(Ordering::Acquire) {
-            polls += 1;
-            // SAFETY: interfaces are released below on every exit path.
-            unsafe {
-                let Some(device) = find_device_interface(self.vendor, self.product) else {
-                    // A partial claim belongs to the attachment that disappeared. Never
-                    // pair it with the other interface of a subsequently attached DAC.
-                    for interface in pair.take_open() {
-                        call!(interface, USBInterfaceClose);
-                        call!(interface, Release);
+        while started.elapsed() < RACE_TIMEOUT && !stop.load(Ordering::Acquire) {
+            if polls != 0 {
+                if let Some(watch) = watch {
+                    if watch.wait(RACE_POLL) {
+                        trace.device("publication_wake", 0);
                     }
-                    if let Some(previous) = partial_device.take() {
-                        call!(previous, Release);
-                    }
+                } else {
                     std::thread::sleep(RACE_POLL);
-                    continue;
-                };
-                iterator_error = open_interfaces(device, &mut pair).err();
-                if let [Some(control), Some(streaming)] = pair.open {
-                    debug!(
-                        "{}: won the race in {polls} polls over {:.1} ms",
-                        self.name,
-                        started.elapsed().as_secs_f64() * 1000.0
-                    );
-                    if let Some(previous) = partial_device.take() {
-                        call!(previous, Release);
+                }
+                if stop.load(Ordering::Acquire) || started.elapsed() >= RACE_TIMEOUT {
+                    break;
+                }
+            }
+            polls += 1;
+            let Some(parent) = find_parent(self.vendor, self.product, location) else {
+                trace.device("no_parent", 0);
+                continue;
+            };
+            trace.device("parent", 0);
+            // SAFETY: active owns a device interface for exactly one registry
+            // generation. Keep it for handback even if a lookup temporarily fails.
+            unsafe {
+                if let Some((id, device)) = active {
+                    if id != parent.id {
+                        trace.device("replacement", 0);
+                        close_partial(&mut pair);
+                        call!(device, Release);
+                        active = None;
+                        pair.last = [None, None];
                     }
+                }
+                let device = match active {
+                    Some((_, device)) => device,
+                    None => {
+                        let Some(device) = device_interface(parent.service) else {
+                            trace.device("parent_plugin_failed", 0);
+                            continue;
+                        };
+                        active = Some((parent.id, device));
+                        trace.device("parent_ready", 0);
+                        device
+                    }
+                };
+                // Allow a slow or incomplete registry publication to fall back
+                // to the original USB iterator within the same claim window.
+                let direct = use_registry(started.elapsed(), &pair.last);
+                iterator_error =
+                    open_interfaces(device, parent.service, direct, &mut pair, trace, stop).err();
+                if let [Some(control), Some(streaming)] = pair.open {
+                    trace.device("both_open", 0);
                     return Ok(Held::claim(device, control, streaming, self, polls));
                 }
-                if partial_device.is_none() && pair.open.iter().any(Option::is_some) {
-                    partial_device = Some(device);
-                } else {
-                    call!(device, Release);
-                }
             }
-            std::thread::sleep(RACE_POLL);
         }
 
-        // SAFETY: close whatever half we won so the daemon can have the device back.
-        unsafe {
-            for interface in pair.take_open() {
-                call!(interface, USBInterfaceClose);
-                call!(interface, Release);
-            }
-            if let Some(device) = partial_device {
-                let result = reenumerate(device);
+        if let Some((_, device)) = active {
+            // SAFETY: no claim was transferred to Held. Restore only if we
+            // opened an interface. A failed handback takes priority over retry.
+            unsafe {
+                let partial = pair.open.iter().any(Option::is_some);
+                close_partial(&mut pair);
+                let result = partial.then(|| reenumerate(device));
                 call!(device, Release);
-                handback_result(&self.name, result)?;
+                if let Some(result) = result {
+                    trace.device("partial_handback", result.unwrap_or(-1));
+                    handback_result(&self.name, result)?;
+                }
             }
         }
         crate::player::check_cancelled(stop)?;
@@ -718,10 +781,7 @@ unsafe fn matching_device(vendor: u16, product: u16) -> sys::CFMutableDictionary
         if matching.is_null() {
             return matching;
         }
-        for (name, value) in [("idVendor", vendor), ("idProduct", product)] {
-            let Ok(name) = CString::new(name) else {
-                continue;
-            };
+        for (name, value) in [(c"idVendor", vendor), (c"idProduct", product)] {
             let key = sys::CFStringCreateWithCString(
                 sys::kCFAllocatorDefault,
                 name.as_ptr(),
@@ -738,38 +798,103 @@ unsafe fn matching_device(vendor: u16, product: u16) -> sys::CFMutableDictionary
             if !number.is_null() {
                 sys::CFRelease(number.cast());
             }
+            if key.is_null() || number.is_null() {
+                sys::CFRelease(matching.cast());
+                return ptr::null_mut();
+            }
         }
         matching
     }
 }
 
-/// Find a device by vendor and product id, returning an opened device interface.
-unsafe fn find_device_interface(vendor: u16, product: u16) -> Option<DeviceRef> {
-    // SAFETY: the matching dictionary is consumed; every service is released.
+/// Read only numeric properties. USB location IDs may occupy all 32 bits.
+fn registry_number(service: sys::io_service_t, name: &std::ffi::CStr) -> Option<i64> {
+    // SAFETY: the caller's service is borrowed. Both Create calls transfer
+    // ownership here, and only a CFNumber is passed to CFNumberGetValue.
+    unsafe {
+        let key = sys::CFStringCreateWithCString(
+            sys::kCFAllocatorDefault,
+            name.as_ptr(),
+            sys::kCFStringEncodingUTF8,
+        );
+        if key.is_null() {
+            return None;
+        }
+        let value = sys::IORegistryEntryCreateCFProperty(service, key, sys::kCFAllocatorDefault, 0);
+        sys::CFRelease(key.cast());
+        if value.is_null() {
+            return None;
+        }
+        let mut number = 0i64;
+        let valid = sys::CFGetTypeID(value) == sys::CFNumberGetTypeID()
+            && sys::CFNumberGetValue(
+                value.cast(),
+                sys::kCFNumberSInt64Type as sys::CFNumberType,
+                (&raw mut number).cast(),
+            ) != 0;
+        sys::CFRelease(value);
+        valid.then_some(number)
+    }
+}
+
+fn location_id(service: sys::io_service_t) -> Option<u32> {
+    registry_number(service, c"locationID").map(|id| id as u32)
+}
+
+struct Parent {
+    service: sys::io_service_t,
+    id: u64,
+}
+impl Drop for Parent {
+    fn drop(&mut self) {
+        // SAFETY: adopted exactly once from IOIteratorNext.
+        unsafe {
+            sys::IOObjectRelease(self.service);
+        }
+    }
+}
+
+fn find_parent(vendor: u16, product: u16, location: u32) -> Option<Parent> {
+    // SAFETY: only the matching service escapes into Parent. Release every
+    // other result and the iterator. Matching consumes the dictionary.
     unsafe {
         let matching = matching_device(vendor, product);
         if matching.is_null() {
             return None;
         }
-        let mut iterator: sys::io_iterator_t = 0;
-        if sys::IOServiceGetMatchingServices(0, matching, &raw mut iterator)
-            != sys::kIOReturnSuccess as sys::IOReturn
-        {
+        let mut iterator = 0;
+        if sys::IOServiceGetMatchingServices(0, matching, &raw mut iterator) != 0 {
             return None;
         }
-        let mut result = None;
-        loop {
+        let result = loop {
             let service = sys::IOIteratorNext(iterator);
             if service == 0 {
-                break;
+                break None;
             }
-            if result.is_none() {
-                result = device_interface(service);
+            let mut id = 0;
+            if location_id(service) == Some(location)
+                && sys::IORegistryEntryGetRegistryEntryID(service, &raw mut id) == 0
+            {
+                break Some(Parent { service, id });
             }
             sys::IOObjectRelease(service);
-        }
+        };
         sys::IOObjectRelease(iterator);
         result
+    }
+}
+
+fn use_registry(elapsed: Duration, last: &[Option<sys::IOReturn>; 2]) -> bool {
+    elapsed < Duration::from_millis(100) || last.iter().all(Option::is_some)
+}
+
+unsafe fn close_partial(pair: &mut InterfacePair<InterfaceRef>) {
+    // SAFETY: every retained slot is an open interface owned by this worker.
+    unsafe {
+        for interface in pair.take_open() {
+            call!(interface, USBInterfaceClose);
+            call!(interface, Release);
+        }
     }
 }
 
@@ -828,52 +953,118 @@ impl<T> InterfacePair<T> {
 /// interface number when GetInterfaceNumber fails.
 unsafe fn open_interfaces(
     device: DeviceRef,
+    service: sys::io_service_t,
+    direct: bool,
     pair: &mut InterfacePair<InterfaceRef>,
+    trace: &mut Timing,
+    stop: &AtomicBool,
 ) -> Result<(), sys::IOReturn> {
-    let mut request = sys::IOUSBFindInterfaceRequest {
-        bInterfaceClass: sys::kIOUSBFindInterfaceDontCare as u16,
-        bInterfaceSubClass: sys::kIOUSBFindInterfaceDontCare as u16,
-        bInterfaceProtocol: sys::kIOUSBFindInterfaceDontCare as u16,
-        bAlternateSetting: sys::kIOUSBFindInterfaceDontCare as u16,
-    };
-    // SAFETY: each node and the iterator are released here. Only successfully
-    // opened interfaces transfer to the pair for handback or use by Held.
+    // SAFETY: both enumeration paths refer to the same verified parent.
+    // Only successful opens transfer into the pair. Release all node and iterator refs.
     unsafe {
-        let mut iterator: sys::io_iterator_t = 0;
-        let status = call!(
-            device,
-            CreateInterfaceIterator,
-            &raw mut request,
-            &raw mut iterator
+        let mut iterator = 0;
+        let status = if direct {
+            trace.device("children_begin", 0);
+            sys::IORegistryEntryGetChildIterator(
+                service,
+                sys::kIOServicePlane.as_ptr().cast(),
+                &raw mut iterator,
+            )
+        } else {
+            trace.device("fallback_begin", 0);
+            let mut request = sys::IOUSBFindInterfaceRequest {
+                bInterfaceClass: sys::kIOUSBFindInterfaceDontCare as u16,
+                bInterfaceSubClass: sys::kIOUSBFindInterfaceDontCare as u16,
+                bInterfaceProtocol: sys::kIOUSBFindInterfaceDontCare as u16,
+                bAlternateSetting: sys::kIOUSBFindInterfaceDontCare as u16,
+            };
+            call!(
+                device,
+                CreateInterfaceIterator,
+                &raw mut request,
+                &raw mut iterator
+            )
+        };
+        trace.device(
+            if direct {
+                "children_ready"
+            } else {
+                "fallback_ready"
+            },
+            status,
         );
-        if status != sys::kIOReturnSuccess as sys::IOReturn {
+        if status != 0 {
             return Err(status);
         }
-        while pair.open.iter().any(Option::is_none) {
+        while pair.open.iter().any(Option::is_none) && !stop.load(Ordering::Acquire) {
             let node = sys::IOIteratorNext(iterator);
             if node == 0 {
                 break;
             }
-            if let Some(interface) = interface_interface(node) {
-                let mut number = 0_u8;
-                let status = call!(interface, GetInterfaceNumber, &raw mut number);
-                let kept = status == sys::kIOReturnSuccess as sys::IOReturn
-                    && pair.try_open(number, interface, || {
-                        let result = call!(interface, USBInterfaceOpen);
-                        if result == sys::kIOReturnSuccess as sys::IOReturn {
-                            result
-                        } else {
-                            call!(interface, USBInterfaceOpenSeize)
-                        }
-                    });
-                if !kept {
-                    call!(interface, Release);
-                }
+            if !direct || sys::IOObjectConformsTo(node, c"IOUSBHostInterface".as_ptr()) != 0 {
+                try_node(node, pair, trace);
             }
             sys::IOObjectRelease(node);
         }
         sys::IOObjectRelease(iterator);
         Ok(())
+    }
+}
+
+unsafe fn try_node(
+    node: sys::io_service_t,
+    pair: &mut InterfacePair<InterfaceRef>,
+    trace: &mut Timing,
+) {
+    // An early registry entry may still lack a number. In that case consult
+    // the plug-in. Only its confirmed descriptor number can authorize an open.
+    let reported = registry_number(node, c"bInterfaceNumber").and_then(|v| u8::try_from(v).ok());
+    if let Some(number) = reported {
+        let Some(slot) = pair.numbers.iter().position(|&n| n == number) else {
+            return;
+        };
+        if pair.open[slot].is_some() {
+            return;
+        }
+        trace.mark(["control", "streaming"][slot], "visible", number.into());
+    }
+    // SAFETY: node is held by the caller. Release the plugin reference on all
+    // paths except a successful transfer into an empty matching slot.
+    unsafe {
+        let Some(interface) = interface_interface(node) else {
+            trace.device("interface_plugin_failed", 0);
+            return;
+        };
+        let mut number = 0_u8;
+        let status = call!(interface, GetInterfaceNumber, &raw mut number);
+        if status != 0 {
+            trace.device("number_failed", status);
+        }
+        let confirmed = status == 0 && reported.is_none_or(|n| n == number);
+        if status == 0 && !confirmed {
+            trace.device("number_mismatch", number.into());
+        }
+        let control = pair.numbers[0];
+        let kept = confirmed
+            && pair.try_open(number, interface, || {
+                let lane = if number == control {
+                    "control"
+                } else {
+                    "streaming"
+                };
+                trace.mark(lane, "open_begin", number.into());
+                let result = call!(interface, USBInterfaceOpen);
+                trace.mark(lane, "open", result);
+                if result == 0 {
+                    return result;
+                }
+                let result = call!(interface, USBInterfaceOpenSeize);
+                trace.mark(lane, "open_seize", result);
+                result
+            });
+        if !kept {
+            call!(interface, Release);
+        }
     }
 }
 
@@ -1015,6 +1206,18 @@ fn parse_clock_ranges(report: &[u8]) -> Vec<u32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fall_back_when_registry_scan_cannot_reach_a_role() {
+        use super::{Duration, use_registry};
+        let early = Duration::from_millis(99);
+        let later = Duration::from_millis(100);
+        assert!(use_registry(early, &[None, None]));
+        assert!(!use_registry(later, &[None, None]));
+        assert!(!use_registry(later, &[None, Some(0)]));
+        assert!(!use_registry(later, &[Some(-1), None]));
+        assert!(use_registry(later, &[Some(0), Some(-1)]));
+    }
+
     #[test]
     fn native_roles_are_selected_by_descriptor_in_either_order() {
         for order in [[7, 2], [2, 7]] {
