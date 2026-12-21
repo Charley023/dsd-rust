@@ -273,3 +273,9 @@ All installed files matched the candidate. Strict signing, standalone copy, idle
 The owner reports that initial playback and Stop then Play work on the DC-Elite while a direct double-click during playback can fail. [DC-Elite playback investigation](DC_ELITE_PLAYBACK.md) records the four existing opening errors, the Core Audio status 35 path and an isolated reproduction using stereo DSD256 over simulated 705,600 Hz DoP.
 
 The worker closed and reopened the stream in all 30 timed manual switches. Automatic compatible advancement retained stream 1. A brief injected start refusal recovered. An injected failure that persisted after rapid reacquisition produced the same error through all four setup attempts. The actual DAC's readiness interval and cause remain unmeasured. Compare the physical device's release and start results before changing the retry policy. No installed app, production source, playlist, preference, USB acquisition or hardware changes were made.
+
+## DC-Elite timing follow-up · December 21, 2026
+
+The owner reports normal DSD256 automatic advancement with repeat off and about 30 seconds on Starting after a direct switch. A fifth local failure report confirms the same opening error. [Timing investigation](DC_ELITE_PLAYBACK.md#timing-probe-verification) records two distinct injected delays that both yielded about 29 seconds and the same error. No physical cause has been assigned.
+
+The separate diagnostic app at `target/DC-Elite-Trace.app` retains limited worker and bridge timing information for the next user-initiated playback test. It passed the 190 Rust checks, Swift checks, standalone copy and signature verification. Its separate diagnostic checkpoint is `33ee7b4`. No changes were deployed to the normal player. No system setting or USB code changed. Physical trace pending.

@@ -53,3 +53,28 @@ Before changing playback behavior, capture monotonic times and results for the l
 If rapid reacquisition is confirmed, first trial a bounded, cancellable readiness check for manual restarts on the same Core Audio output. Verify Stop, Quit, paused switches, identical and changed rates, and clean release on failure. Keep automatic gapless transitions and native USB untouched. A global delay or more blind retries would add latency without resolving the cause. Reusing a live stream for manual changes would need separate validation of buffered samples, marker continuity and occurrence identity.
 
 No production changes, deployment, system changes or new physical playback occurred. The isolated trace files and harness are local scratch data under `target/dc-switch-probe/lab`.
+
+## Follow-up · 30 seconds on Starting and successful automatic advance
+
+The listener confirmed that repeat-off automatic advancement between DSD256 tracks works on the DC-Elite. A manual switch can stay on Starting for about 30 seconds before the error. A fifth local report at 10:10:21 JST on December 21 records the same failure opening the DSD256 Sarabande at queue index zero. It contains a completion timestamp only. The interface label in the log is expected because the display alias leaves the raw diagnostic name intact.
+
+A successful automatic transition supports investigating the manual restart path first. It does not identify which operation is slow. For a playlist double-click, Swift sets Starting in `playIndex` after the replacement QUEUE reply. Teardown during that QUEUE precedes the indicator. A retained occurrence can instead finish inside START. Failed setup cleanup is included in both paths. Each two-second deadline is checked after a synchronous start call returns. Opening the reader, setting formats, prefilling, system call time beyond the deadline, and cleanup can all add time. The four retry windows and three 300 ms pauses alone account for only 8.9 seconds.
+
+### Timing probe verification
+
+The separate diagnostic copy records monotonic timestamps in memory on the command and worker threads. It measures the original operations and makes no new device requests. The last 1,024 events are available with the usual local failure report and in a separate private `DC-timing-*.log` on orderly Quit after Core Audio setup. The standalone timing file contains no track paths, device UID or audio payload. The ordinary failure report still includes the track label.
+
+Two deliberately injected cases produced the same final error on the isolated mock. Each began with a successful DSD256 DoP stream and a direct switch. The intervals below run from START receipt to the completed START_STATUS reply.
+
+| Injected delay | Observed time | Measured difference |
+| --- | ---: | --- |
+| Seven seconds per refused start call | 29.002 s | Four refusals, longest call 7.005 s |
+| Five seconds per failed setup's exclusive release | 29.106 s | 156 refusals, longest start 105 µs, four releases around 5 s |
+
+These are controlled examples. Neither timing was observed on the physical device. A fixed delay or timeout change remains premature.
+
+### One physical trace
+
+Quit the normal player first. Open `target/DC-Elite-Trace.app`, which uses the same playlists and preferences. Select the DC-Elite, start a DSD256 track and double-click a second one while the first is playing. Let the error or successful switch complete and quit normally. Check the newest `DC-timing-*.log` in the player's existing log folder. Compare the two START sequences, including the last successful release, setup attempts, start-call durations, status values and time spent restoring the output. Return to the normal app after this check.
+
+The timing-only source is saved separately at `33ee7b4` in `local-checkpoints/dc-elite-trace.bundle`. The diagnostic build passed 186 Rust unit and four bridge tests, the Swift suite, packaging and strict signing. The everyday app, production source, USB acquisition and baseline executable remain unchanged.
