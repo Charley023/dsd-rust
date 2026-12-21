@@ -64,11 +64,17 @@ struct Recording: Identifiable, Codable {
 struct MediaInfo: Codable {
     let fileType: String
     let sampleRateHz: UInt32?
+    let durationSeconds: Double?
 
-    init?(fileType: String, rate: String) {
+    init?(fileType: String, rate: String, duration: String = "") {
         guard !fileType.isEmpty, let sampleRateHz = UInt32(rate), sampleRateHz > 0 else { return nil }
         self.fileType = fileType
         self.sampleRateHz = sampleRateHz
+        durationSeconds = Double(duration).flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+    }
+
+    var durationLabel: String? {
+        durationSeconds.map(playbackTime)
     }
 
     var sampleRateLabel: String? {
@@ -82,9 +88,9 @@ struct MediaInfo: Codable {
     }
 
     static func read(_ track: Recording, through backend: Backend) async -> Self? {
-        guard let reply = try? await backend.request(["MEDIA_RATE", track.path, track.trackNumber]),
-              reply.count == 3, reply[0] == "MEDIA_RATE" else { return nil }
-        return Self(fileType: reply[1], rate: reply[2])
+        guard let reply = try? await backend.request(["MEDIA_INFO", track.path, track.trackNumber]),
+              reply.count == 4, reply[0] == "MEDIA_INFO" else { return nil }
+        return Self(fileType: reply[1], rate: reply[2], duration: reply[3])
     }
 }
 

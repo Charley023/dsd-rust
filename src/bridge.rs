@@ -150,6 +150,18 @@ fn media_fields(source: &reader::Source) -> [String; 2] {
     [source.container().into(), rate.to_string()]
 }
 
+// Use the source track's exact length, independent of USB packing or carrier padding.
+fn duration_field(source: &reader::Source) -> String {
+    let (samples, rate) = match source {
+        reader::Source::Dsd { source, .. } => (source.sample_count(), source.format().rate.hz()),
+        reader::Source::Pcm(source) => (source.total_frames(), source.format().rate),
+    };
+    if samples == 0 || rate == 0 {
+        return String::new();
+    }
+    (samples as f64 / f64::from(rate)).to_string()
+}
+
 fn parse_track(path: &str, number: &str) -> Result<TrackRef> {
     Ok(TrackRef {
         path: path.into(),
@@ -208,13 +220,17 @@ impl Bridge {
                 }
                 Ok(reply)
             }
-            [action @ ("OPEN" | "IMPORT" | "IMPORT_DETAIL"), paths @ ..] if !paths.is_empty() => {
+            [
+                action @ ("OPEN" | "IMPORT" | "IMPORT_DETAIL" | "IMPORT_MEDIA"),
+                paths @ ..,
+            ] if !paths.is_empty() => {
                 let importing = *action != "OPEN";
-                let detailed = *action == "IMPORT_DETAIL";
+                let detailed = matches!(*action, "IMPORT_DETAIL" | "IMPORT_MEDIA");
                 let tracks = import(paths)?;
                 let mut reply = vec![
                     match *action {
                         "IMPORT_DETAIL" => "RATE_DETAIL",
+                        "IMPORT_MEDIA" => "MEDIA_DETAIL",
                         "IMPORT" => "ENTRIES",
                         _ => "TRACKS",
                     }
@@ -223,6 +239,9 @@ impl Bridge {
                 for track in &tracks {
                     let source = reader::open(track).ok();
                     append_details(&mut reply, track, source.as_ref(), importing, detailed)?;
+                    if *action == "IMPORT_MEDIA" {
+                        reply.push(source.as_ref().map(duration_field).unwrap_or_default());
+                    }
                 }
                 if !importing {
                     self.shutdown()?;
@@ -230,21 +249,28 @@ impl Bridge {
                 }
                 Ok(reply)
             }
-            ["DETAILS", entries @ ..] if entries.len() % 2 == 0 => {
-                let mut reply = vec!["RATE_DETAIL".into()];
+            [action @ ("DETAILS" | "DETAILS_MEDIA"), entries @ ..] if entries.len() % 2 == 0 => {
+                let timed = *action == "DETAILS_MEDIA";
+                let mut reply = vec![if timed { "MEDIA_DETAIL" } else { "RATE_DETAIL" }.into()];
                 for entry in entries.chunks_exact(2) {
                     let track = parse_track(entry[0], entry[1])?;
                     let source =
                         reader::open(&track).with_context(|| format!("reading {track}"))?;
                     append_details(&mut reply, &track, Some(&source), true, true)?;
+                    if timed {
+                        reply.push(duration_field(&source));
+                    }
                 }
                 Ok(reply)
             }
-            ["MEDIA_RATE", path, number] => {
+            [action @ ("MEDIA_RATE" | "MEDIA_INFO"), path, number] => {
                 let track = parse_track(path, number)?;
                 let source = reader::open(&track).with_context(|| format!("reading {track}"))?;
-                let mut reply = vec!["MEDIA_RATE".into()];
+                let mut reply = vec![(*action).into()];
                 reply.extend(media_fields(&source));
+                if *action == "MEDIA_INFO" {
+                    reply.push(duration_field(&source));
+                }
                 Ok(reply)
             }
             ["SOURCE", path, number] => {
@@ -605,6 +631,9 @@ pub fn run() -> Result<()> {
                     | "IMPORT_DETAIL"
                     | "DETAILS"
                     | "MEDIA_RATE"
+                    | "IMPORT_MEDIA"
+                    | "DETAILS_MEDIA"
+                    | "MEDIA_INFO"
                     | "SOURCE"
                     | "ARTWORK"
                     | "QUEUE"
@@ -691,7 +720,45 @@ mod tests {
                 bridge.request(&["MEDIA_RATE", path, ""]).unwrap(),
                 ["MEDIA_RATE", kind, rate]
             );
+            let duration = if kind == "DSF" {
+                64.0 / rate.parse::<f64>().unwrap()
+            } else {
+                1.0
+            };
+            let expected = duration.to_string();
+            let details = bridge.request(&["IMPORT_MEDIA", path]).unwrap();
+            assert_eq!(details[0], "MEDIA_DETAIL");
+            assert_eq!(details.len(), 21);
+            assert_eq!(&details[18..], &[kind, rate, &expected]);
+            assert_eq!(
+                bridge.request(&["DETAILS_MEDIA", &details[1], ""]).unwrap(),
+                details
+            );
+            assert_eq!(
+                bridge.request(&["MEDIA_INFO", path, ""]).unwrap(),
+                ["MEDIA_INFO", kind, rate, &expected]
+            );
         }
+    }
+
+    #[test]
+    fn playlist_durations_are_per_cue_track() {
+        let folder = crate::test_dir::tempdir().unwrap();
+        let cue = folder.path().join("side.cue");
+        let samples = 3 * 2_822_400 / 75;
+        let side = reader::dsf::tests::dsf_file(8, samples, (samples / 64) as usize);
+        std::fs::write(folder.path().join("side.dsf"), side).unwrap();
+        std::fs::write(&cue, "FILE \"side.dsf\" WAVE\nTRACK 01 AUDIO\n INDEX 01 00:00:00\nTRACK 02 AUDIO\n INDEX 01 00:00:01\n").unwrap();
+        let mut bridge = Bridge::default();
+        let path = cue.to_str().unwrap();
+        let reply = bridge.request(&["IMPORT_MEDIA", path]).unwrap();
+        assert_eq!(reply.len(), 41);
+        assert_eq!(reply[20], (1.0_f64 / 75.0).to_string());
+        assert_eq!(reply[40], (2.0_f64 / 75.0).to_string());
+        assert_eq!(
+            bridge.request(&["MEDIA_INFO", path, "2"]).unwrap()[3],
+            reply[40]
+        );
     }
 
     #[test]

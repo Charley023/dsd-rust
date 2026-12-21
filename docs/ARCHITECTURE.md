@@ -9,8 +9,8 @@ The native SwiftUI app bundles a single long-lived Rust helper. SwiftUI manages 
 | Request | Responsibility |
 | --- | --- |
 | `DEVICES` / `OUTPUTS` | List Core Audio outputs by UID and name. `OUTPUTS` also returns the default output UID, or an empty field while unavailable. Both queries are passive. |
-| `IMPORT_DETAIL` / `DETAILS` | Resolve a deliberate import or reread metadata for exact track references. Return tags, media type, and source sample rate. |
-| `MEDIA_RATE` | Read media type and source sample rate when an older playlist entry lacks them. |
+| `IMPORT_MEDIA` / `DETAILS_MEDIA` | Import tracks or refresh exact track references. Each `MEDIA_DETAIL` record has 20 fields including media type, source rate and optional duration in seconds. |
+| `MEDIA_INFO` | Read the container, source rate and duration for a single path and track number. Older clients can still use `IMPORT_DETAIL`, `DETAILS` and `MEDIA_RATE` without the new field. |
 | `SOURCE` | Resolve the playlist entry to its media file for Finder, following the FILE reference of a cue track. |
 | `ARTWORK` | Read the selected recording's embedded cover on demand and return hex-encoded bytes and the path of the underlying audio file for a cue entry. |
 | `QUEUE` | Replace the ordered queue. Each entry contains its path, optional source track number, and optional index of a surviving occurrence in the previous queue. |
@@ -32,7 +32,7 @@ The only new playback observations are a process-local stream ID, sample storage
 
 SystemPlayback follows confirmed Player state. It attaches MPRemoteCommandCenter targets to one queue occurrence and clears them and MPNowPlayingInfoCenter on Stop, failure, a new start or Quit. A release or transition can complete between polls. Media actions check identity and readiness on the main actor. Position is anchored on changes, seeks and drift, and macOS advances the clock. ArtworkView supplies the same off-thread decoded thumbnail. No second artwork request runs for Now Playing.
 
-The playback activity uses only idleSystemSleepDisabled. Pause, end, failure, Stop and Quit end the activity. Workspace sleep clears system integration and requests Stop, cancelling a pending acquisition or deferring until the current command finishes. Wake does not start playback. File and Playback menus and the Dock reuse Player. Finder file opens wait for initialization or an outstanding edit, validate explicitly supplied regular files, then use IMPORT_DETAIL. Folder import remains an explicit separate action.
+The playback activity uses only idleSystemSleepDisabled. Pause, end, failure, Stop and Quit end the activity. Workspace sleep clears system integration and requests Stop, cancelling a pending acquisition or deferring until the current command finishes. Wake does not start playback. File and Playback menus and the Dock reuse Player. Finder file opens wait for initialization or an outstanding edit, validate explicitly supplied regular files, then use IMPORT_MEDIA. Folder import remains an explicit separate action.
 
 ## Audio path
 
@@ -82,7 +82,7 @@ Album headings are regular scrolling rows. The chevron on the left hides or show
 
 The title overlay in `macos/AlbumDrag.swift` tracks local mouse movement using the enclosing AppKit table. It maps visible rows to album boundaries using disclosure state. Only a release inside the list commits the move. Dragging and the album menu share the same playlist edit path. The source is identified by its first track occurrence, and moves retain track order and selection. The separate Finder file drop handler remains on the window.
 
-Playlist rows show the same disc and track numbers used for sorting, plus media type and source sample rate. DSD rows use MHz, with 11.2 MHz for DSD256 and 2.8 MHz for DSD64. PCM rows use kHz. When a saved row lacks the sample rate, the app reads it on demand from the referenced file.
+Playlist rows show the same disc and track numbers used for sorting, plus media type and source sample rate. DSD rows use MHz, with 11.2 MHz for DSD256 and 2.8 MHz for DSD64. PCM rows use kHz. The playlist and queue show total duration at the end of the metadata line, using the same clock format as the transport. Rust divides per-channel DSD samples or PCM frames by the source rate for that track. Older entries load missing times as their rows appear. Unavailable times stay blank. Import and Refresh playlist metadata save durations for offline display.
 
 Double-clicking a playlist track replaces the queue with the clicked track and the tracks below it in that album section, then starts at the clicked track. Double-clicking the album heading or choosing Play album in its menu replaces the queue with the entire section and starts at index zero. These actions create an independent queue. The disclosure button and menu are outside the double-click target. Starting a track with the transport Play button or the track's **Play track** menu action uses the full playlist as a linked queue. The worker resolves edits to a linked queue against the occurrence that is actually playing. Removing that occurrence ends playback and releases the DAC.
 

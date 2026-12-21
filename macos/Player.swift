@@ -417,26 +417,27 @@ final class Player: ObservableObject {
     }
 
     private func append(_ paths: [String]) async throws {
-        let fields = try await backend.request(["IMPORT_DETAIL"] + paths)
+        let fields = try await backend.request(["IMPORT_MEDIA"] + paths)
         let additions = try decodeRecordings(fields)
         try await replaceTracks(AlbumGroup.importing(additions, into: recordings))
     }
 
     private func decodeRecordings(_ fields: [String]) throws -> [Recording] {
-        let width = 19
-        guard fields.first == "RATE_DETAIL", (fields.count - 1).isMultiple(of: width) else { throw invalidReply }
+        let width = 20
+        guard fields.first == "MEDIA_DETAIL", (fields.count - 1).isMultiple(of: width) else { throw invalidReply }
         return stride(from: 1, to: fields.count, by: width).map {
             Recording(path: fields[$0], trackNumber: fields[$0 + 1], title: fields[$0 + 2],
                       artist: fields[$0 + 3], album: fields[$0 + 4],
                       metadata: ClassicalMetadata(fields[($0 + 5)..<($0 + 17)]),
-                      media: MediaInfo(fileType: fields[$0 + 17], rate: fields[$0 + 18]))
+                      media: MediaInfo(fileType: fields[$0 + 17], rate: fields[$0 + 18],
+                                       duration: fields[$0 + 19]))
         }
     }
 
     func refreshPlaylistMetadata() {
         perform {
             let tracks = self.recordings
-            let fields = ["DETAILS"] + tracks.flatMap { [$0.path, $0.trackNumber] }
+            let fields = ["DETAILS_MEDIA"] + tracks.flatMap { [$0.path, $0.trackNumber] }
             var refreshed = try self.decodeRecordings(await self.backend.request(fields))
             guard refreshed.count == tracks.count else { throw self.invalidReply }
             for i in tracks.indices {

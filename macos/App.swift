@@ -586,8 +586,11 @@ private struct TrackRow: View {
     let backend: Backend
     @StateObject private var loaded = TrackRowMedia()
 
+    private var media: MediaInfo? {
+        track.media?.durationSeconds == nil ? loaded.info ?? track.media : track.media
+    }
+
     private var details: String {
-        let media = track.media?.sampleRateHz == nil ? loaded.info ?? track.media : track.media
         return ["Disc \(track.discIndex)", track.trackIndex.map { "Track \($0)" },
                 media?.fileType ?? track.fallbackFileType, media?.sampleRateLabel]
             .compactMap { $0 }.joined(separator: " · ")
@@ -604,14 +607,20 @@ private struct TrackRow: View {
                 if !credit.isEmpty {
                     Text(credit.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
                 }
-                Text(details).font(.caption).foregroundStyle(.secondary)
-                    .monospacedDigit().help("Source sample rate")
+                HStack(spacing: 6) {
+                    Text(details).help("Source sample rate")
+                    Spacer(minLength: 0)
+                    if let duration = media?.durationLabel {
+                        Text(duration).fixedSize().help("Track duration")
+                            .accessibilityLabel("Duration \(duration)")
+                    }
+                }.font(.caption).foregroundStyle(.secondary).monospacedDigit()
             }
         }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 5)
             .contentShape(Rectangle()).modifier(RowHover())
             .listRowBackground(playing ? Finish.selection : Color.clear)
             .task(id: track.id) {
-                guard track.media?.sampleRateHz == nil, !Task.isCancelled else { return }
+                guard track.media?.durationSeconds == nil, loaded.info == nil, !Task.isCancelled else { return }
                 let info = await MediaInfo.read(track, through: backend)
                 if !Task.isCancelled { loaded.info = info }
             }

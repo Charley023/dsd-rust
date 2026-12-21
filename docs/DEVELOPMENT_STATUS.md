@@ -1,5 +1,15 @@
 # Development status
 
+## Rust in Peace 0.1.1 · December 22, 2026
+
+Playlist and queue rows show the total track duration beside the source details. The optional field keeps older playlists readable. Visible rows can retrieve missing times when the media is available. To store durations for an older playlist before ejecting a drive, connect its sources and choose **Refresh playlist metadata**. No playback, USB or playlist location changes.
+
+Formatting, Clippy with the documented exception, 198 unit and four integration tests per profile (debug and release), the macOS build, Swift regression checks and standalone verification passed. Coverage includes unequal cue tracks, old saved entries, missing durations, metadata refresh and offline restoration. The DSD512 header and helper both reported 195 seconds for track 13 of *Shaping Chopin*. This was a metadata check without playback or DAC acquisition.
+
+Finder mounted `target/gui-build/Rust-in-Peace-0.1.1-arm64.dmg`. Checks passed for the checksum, Applications link, exact bundle contents, strict ad hoc signature and standalone copy from the volume. The installer is local and has no Apple notarization. Quit the old app, drag the new app to Applications and choose Replace. The published 0.1.0 image and baseline CLI remain intact.
+
+DMG SHA-256 `c7abf8e4a52f38afb120836dc14fd89734dc851c601707d29fdc5ccc723663b8`.
+
 ## Rust in Peace 0.1.0 disk image · December 21, 2026
 
 `target/gui-build/Rust-in-Peace-0.1.0-arm64.dmg` contains the existing signed Apple silicon build for macOS 13 or later and an Applications link. Quit any running copy, open the image, drag Rust in Peace to Applications, and eject the volume. This is a local ad hoc build without Apple notarization. The owner approved distribution of the verified DMG as a GitHub Release asset for `v0.1.0` on `macos-gui`. The README includes the direct download, installation steps, signing status and checksum. The disk image stays outside Git history.

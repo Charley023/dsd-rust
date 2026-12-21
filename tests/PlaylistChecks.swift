@@ -220,6 +220,30 @@ struct PlaylistChecks {
         checkOutputNames()
         checkUnderrunDismissal(player())
         try checkSampleRateLabels()
+        let timed = Player(backend: Backend(executable: helper), storeURL: folder.appendingPathComponent("duration.json"))
+        await timed.start()
+        let flac = folder.appendingPathComponent("Moderato.flac")
+        // FLAC STREAMINFO with 195.5 seconds of stereo 24-bit audio at 96 kHz.
+        var header = Data([0x66, 0x4c, 0x61, 0x43, 0x80, 0, 0, 34, 16, 0, 16, 0, 0, 0, 0, 0, 0, 0])
+        let packed: UInt64 = (96_000 << 44) | (1 << 41) | (23 << 36) | 18_768_000
+        header.append(contentsOf: withUnsafeBytes(of: packed.bigEndian, Array.init))
+        header.append(Data(count: 16))
+        try header.write(to: flac)
+        timed.openFiles([flac])
+        try await finish(timed)
+        let imported = timed.recordings[0]
+        precondition(imported.media?.durationLabel == "3:15")
+        let read = await MediaInfo.read(imported, through: timed.backend)
+        precondition(read?.durationSeconds == 195.5)
+        timed.refreshPlaylistMetadata()
+        try await finish(timed)
+        precondition(timed.recordings[0].id == imported.id && timed.recordings[0].media?.durationSeconds == 195.5)
+        await timed.shutdown()
+        try FileManager.default.removeItem(at: flac)
+        let offline = Player(backend: Backend(executable: helper), storeURL: folder.appendingPathComponent("duration.json"))
+        await offline.start()
+        precondition(offline.recordings[0].media?.durationLabel == "3:15" && !offline.transport.active)
+        await offline.shutdown()
         print("Playlist, artwork, playback-state and crash log checks passed")
     }
 
@@ -334,7 +358,13 @@ struct PlaylistChecks {
         precondition(MediaInfo(fileType: "FLAC", rate: "96000")?.sampleRateLabel == "96 kHz")
         let old = Data(#"{"fileType":"DSF","bitsPerSecond":22579200}"#.utf8)
         let legacy = try JSONDecoder().decode(MediaInfo.self, from: old)
-        precondition(legacy.fileType == "DSF" && legacy.sampleRateHz == nil)
+        precondition(legacy.fileType == "DSF" && legacy.sampleRateHz == nil && legacy.durationLabel == nil)
+        let previous = Data(#"{"fileType":"DSF","sampleRateHz":22579200}"#.utf8)
+        let saved = try JSONDecoder().decode(MediaInfo.self, from: previous)
+        precondition(saved.sampleRateHz == 22_579_200 && saved.durationLabel == nil)
+        for unknown in ["", "0", "-1", "inf", "NaN"] {
+            precondition(MediaInfo(fileType: "DSF", rate: "22579200", duration: unknown)?.durationLabel == nil)
+        }
     }
 
     @MainActor private static func checkRejectedQueue(in folder: URL, spy: URL, log: URL,
