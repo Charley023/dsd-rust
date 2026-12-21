@@ -10,6 +10,14 @@ The listener reported 333,394 carrier frames of silence on the DC-Elite during n
 
 Swift regression checks cover dismissal, unchanged polls with and without details, pause, gapless advance, additional underruns, stream replacement, Stop, simultaneous volume and error messages, and retained diagnostic counts. Packaging, idle helper lifecycle, strict signing, formatting, checking, Clippy with the existing exception and 197 Rust unit plus four integration tests in each profile passed. No deliberate dropout was induced on hardware.
 
+### Pause and resume follow-up
+
+The listener recalled pausing before the DC-Elite native DSD512 incident. The macOS playback assertion ended at 21:04:05 JST. Its successor ended at 21:11:11 after 5:41, placing resume around 21:05:30, the second of the first underrun report. This is an inference from second-resolution system records. Track 12 was 158.944 s into a 262.2 s DSF on Arion. The incident began well before the track boundary.
+
+A disposable offline test called the native Engine::fill with a full 352,800-frame stereo ring at 705,600 Hz. Simulating 85 seconds paused left the queue intact and the counter at zero. A second of regular refill and another 500 ms without refill delivered the expected bytes. Extending the refill interruption to one second counted 352,800 missing frames. The test simulated a delay and did not reproduce the underlying hardware conditions. No player or system settings changed.
+
+If this recurs, compare the same passage after a similar pause from internal storage and Arion. Check the queue before resume and the underrun count afterward. The existing logs do not measure read latency or reader scheduling, so neither drive wake-up nor a delayed reader is established.
+
 ## USB Events promotion · December 21, 2026
 
 The owner approved the USB Events build for daily use on both DACs. Launch `target/gui-build/Rust in Peace.app`. The installed bundle contains the exact tested executables from `098f569` and retains the previous app directory, bundle identifier, playlist store and preferences. The matching code is in the main project. Restore the combined macos-gui source history from `local-checkpoints/rust-in-peace.bundle`. Paths to previous test apps and temporary checkouts in the session notes below are historical.
