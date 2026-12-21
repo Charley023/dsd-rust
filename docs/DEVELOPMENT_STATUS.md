@@ -261,3 +261,9 @@ The owner reports the RU7 works. Four DC-Elite failures on December 20–21 occu
 Debug Rust passed 186 unit and four integration tests. Swift checks, standalone copy, idle worker round trip and strict signing passed. An isolated helper simulation using the observed UID confirmed the original START target, active device label during a simulated RU7 attachment and raw details. The sandbox returned no live Core Audio outputs. The USB registry, the saved output UID and the player's failure logs provided device identification. No real playback, new USB claim or system change was made. The label change does not resolve the startup failure.
 
 The isolated candidate is based on the first Phase 5 checkpoint at 9e1dcb6. Its working copy is under target/dc-elite. The separate checkpoint is local-checkpoints/dc-elite-label.bundle. The original Phase 4 app, first-pass candidate and baseline CLI remain intact. Nothing was published.
+
+## Local app update · December 21, 2026
+
+The recent-app entry pointed to the original `target/gui-build/Rust in Peace.app`. The separate DC-Elite build had left this copy on Phase 4. After the owner requested an in-place update, the signed bundle contents were replaced with the tested build at `f3b0f8e`, including the approved Phase 5 first pass. The original app directory and bundle identifier were retained. The full Phase 4 bundle is archived in `local-checkpoints/Rust-in-Peace-Phase-4-original.zip`. Its extracted files and signature were verified before replacement.
+
+All installed files matched the candidate. Strict signing, standalone copy, idle helper and Swift checks passed against the updated local copy. The playlist store, preferences and baseline executable retained their previous checksums. No player restart or physical playback was performed. The DC-Elite Core Audio startup issue remains open.
