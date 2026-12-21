@@ -148,3 +148,20 @@ The diagnostic copy at `target/Native-USB-Trace.app` was built from the isolated
 Quit other player copies and use the diagnostic app for one explicit attempt with the same DC-Elite and DSD512 DSF recording. Let the result appear and quit normally. If available, compare with the RU7 using a previously successful native DSD256 DSF recording in a separate run. The diagnostic app uses the usual playlists and preferences. The player writes private `Native-USB-*.log` files under its usual log folder. A successful acquisition may remain in memory until Stop or Quit. No need to send the music files. The header identifies the device, source rate and location without a serial number or track path. Normal application error reports remain separate.
 
 Pending hardware evidence, compare the number of actual re-enumeration calls, matching-service availability, time to first open for each interface, exact status codes and whether the player ever holds either interface. The trace does not identify the owner of a refused interface. A successful claim by itself does not demonstrate successful native streaming or bit-perfect output.
+
+### Physical native trace · 11:20:53 JST, December 21
+
+The v1 trace and failure report share helper PID 74655 and were written 11 ms apart. The listener selected the Grande Valse Brillante from Shaping Chopin, stereo DSF at 22,579,200 Hz on the iBasso DC-Elite. The native candidate reported control 0, streaming 1, alternate setting 4 and a 776-byte maximum packet. Discovery recorded VID/PID 2fc6:f0b5 at location 0x03120000. That location maps to the VIA Labs USB 2.0 hub in the observed registry. This test does not isolate the hub as a cause or establish the route used for the earlier direct test.
+
+All four device opens and re-enumeration requests returned success. The claim lasted 6.212681 seconds with zero dropped observations. The following times are milliseconds from the return of each re-enumeration request. Device ready means the player obtained an IOKit device reference. It says nothing about exclusive access. The two open columns indicate the start of the first open call for each interface.
+
+| Attempt | Device ready | Control open | Streaming open | Polls with both interfaces found |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 7.707 | 29.695 | 32.371 | 737 |
+| 2 | 11.948 | 34.976 | 39.828 | 678 |
+| 3 | 24.820 | 36.073 | 39.029 | 718 |
+| 4 | 24.312 | 38.106 | 40.834 | 691 |
+
+Of 2,840 polls, 16 found no matching device service. In all remaining 2,824 polls, both USBInterfaceOpen and USBInterfaceOpenSeize on each interface returned 0xe00002c5, or 11,296 exclusive-access refusals. The held mask was always zero. The local macOS SDK headers IOReturn.h and IOUSBLib.h identify kIOReturnExclusiveAccess. The registry showed usbaudiod on both interfaces afterward. The trace cannot assign ownership during the attempts. Clock programming, alternate-setting selection and audio transfer never began.
+
+**Next decision.** The first control open started 11.253–23.028 ms after the device reference became available. The current evidence cannot separate IOKit blocking from application work in that interval or establish when either interface was free. Longer retry windows are unsupported by the trace. The separate v2 diagnostic copy at the same path (checkpoint 9ef4874) records ordered setup steps during the first polls. Compare a direct DC-Elite DSD512 run with a known-good RU7 native DSD256 run on the same port if available. Select each output explicitly. Quit normally after each test. No production change proposed until these timings narrow the cause.
