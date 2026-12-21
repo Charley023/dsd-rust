@@ -1,6 +1,6 @@
 # DC-Elite playback investigation
 
-21 December 2026 · Restart trial deployed locally · Physical retest pending
+21 December 2026 · DSD256 restart confirmed by listener · DSD512 native switching under investigation
 
 **Physical finding** — A direct DSD256 switch spent 29.498 of 31.873 seconds in four synchronous Core Audio start calls. All four returned status 35. The trace confirms where the time went. It leaves open why the second stream failed to start.
 
@@ -165,3 +165,26 @@ All four device opens and re-enumeration requests returned success. The claim la
 Of 2,840 polls, 16 found no matching device service. In all remaining 2,824 polls, both USBInterfaceOpen and USBInterfaceOpenSeize on each interface returned 0xe00002c5, or 11,296 exclusive-access refusals. The held mask was always zero. The local macOS SDK headers IOReturn.h and IOUSBLib.h identify kIOReturnExclusiveAccess. The registry showed usbaudiod on both interfaces afterward. The trace cannot assign ownership during the attempts. Clock programming, alternate-setting selection and audio transfer never began.
 
 **Next decision.** The first control open started 11.253–23.028 ms after the device reference became available. The current evidence cannot separate IOKit blocking from application work in that interval or establish when either interface was free. Longer retry windows are unsupported by the trace. The separate v2 diagnostic copy at the same path (checkpoint 9ef4874) records ordered setup steps during the first polls. Compare a direct DC-Elite DSD512 run with a known-good RU7 native DSD256 run on the same port if available. Select each output explicitly. Quit normally after each test. No production change proposed until these timings narrow the cause.
+
+## Native DSD512 switching · December 21, 11:28–11:29 JST
+
+The listener reported audible playback after starting fresh and failure after double-clicking another track. The v2 traces cover the same DC-Elite at location 0x03120000, stereo DSF at 22,579,200 Hz and the native USB path. The location corresponds to the previously observed VIA Labs hub path. No RU7 run was required to observe the successful acquisition.
+
+| Helper and trace | Acquisition | Evidence |
+| --- | --- | --- |
+| 77118, 0 | Success in 108.249 ms | Poll 7 opened streaming while control was unavailable. Poll 9 opened control, 15.711 ms after streaming opened. |
+| 77118, 1 | Failure in 6.206 s | The Nocturne, queue index 0. Four unsuccessful attempts. |
+| 77118, 2 | Failure in 6.208 s | Grande Valse Brillante, queue index 0. Four unsuccessful attempts. |
+| 77199, 0 | Failure in 6.213 s | First recorded claim by a new helper. Same Grande Valse Brillante. |
+
+Successful trace files can be flushed at Stop or on error, so their file timestamps do not give playback duration. Across the three failed claims, all 12 re-enumeration requests succeeded. In 9,074 of 9,120 polls the device was available. Both interfaces rejected every normal and fallback open with exclusive-access status 0xe00002c5. No trace rows were dropped. The first control iterator took 32.995 ms in the successful run and 8.762–23.969 ms across the failed attempts. The slower successful case weakens the idea that reducing iterator time alone would guarantee a claim. A fresh app process cannot guarantee success.
+
+### Why playlist and queue double-clicks differ
+
+The Swift playAlbum action replaces the queue with the selected movement and the rest of its album. If that removes the active occurrence, the Rust EditQueue command calls stop_playback, which releases the USB claim. START arrives separately. The requested track must acquire the DAC again. The playback logs record that renewed claim, but do not record the gesture itself. Double-clicking within the active Queue or using Next calls playIndex without replacing the queue. The worker can pass the held DAC from the previous native session to its successor via start_at. The stream restarts and manual changes have no gapless guarantee.
+
+An isolated harness under target/dc-native-switch ran the existing Swift Player, Rust bridge and worker, synthetic stereo DSD512 DSF files and the native feeder. Simulated output accepted the first claim and refused a second. In three trials per action, playlist double-click and explicit Stop followed by another selection released and retried, producing the injected error. Queue double-click and Next started the requested second stream with one claim, then released at shutdown. These are software checks of control flow. No audio was sent and the simulation cannot measure real acquisition reliability.
+
+### Proposed correction
+
+For a manual album switch during native playback on the same output, submit the replacement queue and requested start together via the worker's existing load operation. Preserve queue order and occurrence identity. Keep ordinary queue removal, Stop, Quit, errors and changed outputs on the release path. Verify cancellation, duplicate recordings, failed opens, paused switches, repeat and transitions to Core Audio. This avoids an unnecessary second claim without changing how the first claim works. Initial acquisition failures remain a separate issue.
