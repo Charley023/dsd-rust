@@ -235,3 +235,11 @@ The owner approved the current build through the album indicator in `0eefa74` fo
 Pre-push checks passed for 177 Rust unit tests, four integration tests, formatting, Clippy with the documented SACD exception, the Swift regression suite, strict code signing and the standalone helper check. The baseline CLI checksum was unchanged.
 
 For the isolated native DSD256 startup failure above, system logs showed Pine Player Pro exiting normally about 60 seconds before the USB controller error. A causal connection remains unproven. Leave the scheduling window unchanged and compare startup timing if the failure recurs.
+
+### Native DSD512 underrun near resume · December 21, 2026
+
+**Playback observation.** A later local build played a stereo DSF from external storage through an iBasso DC-Elite using native DSD512 at 705,600 carrier frames per second. The listener paused for about 85 seconds. macOS activity records place resume around 21:05:30 JST, the same second as the first underrun report. The report recorded 3,157 missing frames at 158.944 seconds into track 12, which lasts 262.2 seconds. By track 13 the same stream had accumulated 333,394 frames of inserted silence, about 472.5 ms. The counter spans track changes and cannot distinguish a single gap from several shorter ones.
+
+**Offline check.** A simulation of the native output routine retained all 352,800 queued frames during an 85-second pause and counted no underrun. After resume, normal refills preserved the expected bytes. When refills stopped, the full queue sustained 500 ms of playback. A one-second refill interruption produced 352,800 missing frames.
+
+**Open question.** The simulation demonstrates the effect of a delayed refill. The logs do not establish what delayed playback on the Mac. If it recurs, compare the same passage and pause duration on internal and external storage. Record queue depth before resume and the change in the underrun count afterward. No playback or USB changes were made for this investigation.
