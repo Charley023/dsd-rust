@@ -1,5 +1,13 @@
 # Development status
 
+## Local disk image · December 21, 2026
+
+`target/gui-build/Rust-in-Peace-0.1.0-arm64.dmg` contains the existing signed Apple silicon build for macOS 13 or later and an Applications link. Quit any running copy, open the image, drag Rust in Peace to Applications, and eject the volume. This is a local ad hoc build without Apple notarization. No binaries were published or installed.
+
+The compressed read-only HFS+ image was created from a staged copy. The first image failed strict verification because the image builder added default Finder icon coordinates to files inside the app. Those coordinates were cleared from the staged image catalog before final compression. Finder opened the corrected image. The checksum, Applications link, mounted file comparison, strict code signing and standalone tests on a copy from the mounted volume passed. Both executables retain the recorded release hashes. No DAC playback was initiated.
+
+DMG SHA-256 `be4f3a388ba0491669d4e42be20c4b434d824a8bcced8118d4d5c66f46feda6a`.
+
 ## README refresh · December 21, 2026
 
 The [README](../README.md) now starts with the macOS listening workflow and credits A.L. and the upstream dsd-rust project. It covers installation, albums and queues, playback formats, carrier rates, hardware limits, diagnostics, and terminal access. The standalone check passed after a fresh build. CLI help matched the documented commands, and the bundled MIT license matched the upstream file at `1701fd0`. Documentation only. No hardware playback test or publication was performed for this revision.
