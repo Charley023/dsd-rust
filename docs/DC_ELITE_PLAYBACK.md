@@ -208,3 +208,27 @@ A scripted helper recorded the same commands and arguments from the pre-handoff 
 The v2 traces also expose repeated work. In the first poll with interfaces on each attempt, the control search encountered streaming interface 1 after failing to open control 0. It discarded that reference and enumerated again to open streaming. From the first GetInterfaceNumber result for 1 until its first open, the interval was 0.463 ms on the successful attempt and 1.042–2.408 ms across the 12 failures. These are intervals within the earlier diagnostic runs. The success and failures do not prove a timing threshold. The slower lookups may themselves reflect contention.
 
 A controlled experiment could try each required interface as it is encountered in a single enumeration on the DC-Elite. Compare initial claim outcomes and times against the v2 baseline. Verify partial handback, cancellation, failure cleanup, changes of output, repeated starts and shutdown before considering deployment. Do not increase the retry count or change device ownership outside an explicit playback request.
+
+## Universal test results · December 21, 19:14–19:16 JST
+
+The listener reports working DSD256 DoP on the iBasso DC-Elite. The screenshot shows a different recording selected for native DSD512. These paths both use 705,600 frames per second for the tested source rates, but DoP carries 16 DSD bits per channel per frame through Core Audio and native carries 32 over directly claimed USB interfaces. DSD512 DoP would require 1,411,200 frames per second. No conversion or transport override is indicated.
+
+The installed test helper matches f0df86e's recorded SHA-256. Five failure reports from the single-pass implementation show two stereo DSF tracks from Shaping Chopin at 22,579,200 Hz. Each ended during opening after four attempts. Both interface roles last reported exclusive access denied (0xe00002c5) in the final window.
+
+| Local time | Helper | Recording | Final window polls |
+| --- | --- | --- | ---: |
+| 19:14:21 | 22310 | Grande Valse Brillante | 759 |
+| 19:14:41 | 22310 | Grande Valse Brillante | 735 |
+| 19:14:49 | 22310 | Nocturne | 735 |
+| 19:14:57 | 22310 | Grande Valse Brillante, screenshot match | 649 |
+| 19:16:43 | 22462 | Grande Valse Brillante | 726 |
+
+These reports record failures only. They do not establish the total number of playback requests, the number of actual device resets, the result of every open or the owner at failure. Clock configuration and native stream startup cannot proceed without both interfaces. Keep the test build separate. No RU7 result or new verification of track switching follows from these reports.
+
+### Read-only follow-up
+
+The current I/O Registry shows the DC-Elite at 0x03120000 below a USB 2.0 hub. All five earlier detailed USB traces, including the successful run, recorded that same location. The new ordinary failure reports have no location field. The later snapshot shows usbaudiod associated with both audio interfaces. This is insufficient to assign the failures to the hub or a specific client. The macOS unified log was unavailable in the sandbox.
+
+A local read-only IOKit probe in target/universal-dac/target/review/failed-claim in the parent workspace enumerated IOUSBHostInterface children of the existing device using IORegistryEntryGetChildIterator. All 100 reads identified audio interfaces 0 and 1 and separate HID interface 2. Median lookup time was 69.6 microseconds, with a 95th percentile of 87.5 microseconds. No device was opened or reset. This measures an already attached device. It cannot predict visibility or access during re-enumeration. In the earlier v2 traces, the first streaming open began 41.505 ms after re-enumeration returned for the successful claim and 31.033–42.307 ms for failures. Elapsed time alone does not separate outcomes.
+
+For a controlled comparison, quit both players, connect the DC-Elite directly to the Mac if possible, and use the same Universal-DAC-Test.app and first Chopin waltz. Select the output again if the UID changed. Record three independent starts, pressing Stop between successes. Record a direct track switch separately once playing. If direct starts still fail, investigate interface publication relative to the first open during re-enumeration before changing retry limits or deploying another build.
