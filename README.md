@@ -12,22 +12,34 @@ and shares its playback engine with the command-line and terminal interfaces.
 
 ## macOS desktop player
 
-The desktop app lives on the **`macos-gui` branch**. To build it, use a Mac with
-Xcode, the macOS SDK, and a current stable Rust toolchain with Cargo.
-The app targets macOS 13 or later and builds for the architecture of your Mac.
+**[Download Rust in Peace 0.1.0 for Apple silicon](https://github.com/Charley023/dsd-rust/releases/download/v0.1.0/Rust-in-Peace-0.1.0-arm64.dmg)**
+
+macOS 13 or later · 2.1 MB · [Release notes](https://github.com/Charley023/dsd-rust/releases/tag/v0.1.0)
+
+1. Quit any running copy of Rust in Peace or DSD Player.
+2. Open the DMG and drag **Rust in Peace** onto **Applications**.
+3. Eject the disk image and launch **Rust in Peace** from Applications.
+
+The app includes its Rust helper. No separate installation of Rust or Xcode
+is needed. When updating, replace the app in Applications. Your playlists and
+preferences are stored separately.
+
+**Signing.** This personal build is ad hoc signed and has no Apple notarization.
+macOS may block it on first launch. You can also [build from source](#build-from-source).
+
+<details>
+<summary>Verify the download with SHA-256</summary>
+
+If you saved the DMG in Downloads, run this command in Terminal and compare the
+result with the checksum below.
 
 ```sh
-git clone --branch macos-gui https://github.com/Charley023/dsd-rust.git
-cd dsd-rust
-./macos/build.sh
-open "target/gui-build/Rust in Peace.app"
+shasum -a 256 "$HOME/Downloads/Rust-in-Peace-0.1.0-arm64.dmg"
 ```
 
-For everyday use, copy **Rust in Peace.app** to Applications. The build is ad hoc
-signed for local use. The complete app contains its Rust helper, artwork, and
-license, so it runs independently of the source checkout and build tools.
-To update, quit the app and replace the bundle. Playlists and preferences live
-outside it. Earlier **DSD Player** installations use the same saved data.
+`be4f3a388ba0491669d4e42be20c4b434d824a8bcced8118d4d5c66f46feda6a`
+
+</details>
 
 ### Play your first album
 
@@ -146,6 +158,21 @@ They can contain filenames, paths, and device identifiers.
 The Dock menu, media keys, and macOS Now Playing controls follow the active
 session. The display can sleep during playback. System sleep stops playback,
 and waking the Mac leaves it stopped.
+
+## Build from source
+
+The desktop app lives on the **`macos-gui` branch**. To build it, use a Mac with
+Xcode, the macOS SDK, and a current stable Rust toolchain with Cargo.
+The app targets macOS 13 or later and builds for the architecture of your Mac.
+
+```sh
+git clone --branch macos-gui https://github.com/Charley023/dsd-rust.git
+cd dsd-rust
+./macos/build.sh
+open "target/gui-build/Rust in Peace.app"
+```
+
+Copy the built app to Applications to run it independently of the checkout.
 
 ## Command line and terminal player
 

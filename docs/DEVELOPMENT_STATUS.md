@@ -1,8 +1,8 @@
 # Development status
 
-## Local disk image · December 21, 2026
+## Rust in Peace 0.1.0 disk image · December 21, 2026
 
-`target/gui-build/Rust-in-Peace-0.1.0-arm64.dmg` contains the existing signed Apple silicon build for macOS 13 or later and an Applications link. Quit any running copy, open the image, drag Rust in Peace to Applications, and eject the volume. This is a local ad hoc build without Apple notarization. No binaries were published or installed.
+`target/gui-build/Rust-in-Peace-0.1.0-arm64.dmg` contains the existing signed Apple silicon build for macOS 13 or later and an Applications link. Quit any running copy, open the image, drag Rust in Peace to Applications, and eject the volume. This is a local ad hoc build without Apple notarization. The owner approved distribution of the verified DMG as a GitHub Release asset for `v0.1.0` on `macos-gui`. The README includes the direct download, installation steps, signing status and checksum. The disk image stays outside Git history.
 
 The compressed read-only HFS+ image was created from a staged copy. The first image failed strict verification because the image builder added default Finder icon coordinates to files inside the app. Those coordinates were cleared from the staged image catalog before final compression. Finder opened the corrected image. The checksum, Applications link, mounted file comparison, strict code signing and standalone tests on a copy from the mounted volume passed. Both executables retain the recorded release hashes. No DAC playback was initiated.
 
