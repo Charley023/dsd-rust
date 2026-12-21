@@ -132,3 +132,19 @@ These are controlled examples. Neither timing was observed on the physical devic
 Quit the normal player first. Open `target/DC-Elite-Trace.app`, which uses the same playlists and preferences. Select the DC-Elite, start a DSD256 track and double-click a second one while the first is playing. Let the error or successful switch complete and quit normally. Check the newest `DC-timing-*.log` in the player's existing log folder. Compare the two START sequences, including the last successful release, setup attempts, start-call durations, status values and time spent restoring the output. Return to the normal app after this check.
 
 The timing-only source is saved separately at `33ee7b4` in `local-checkpoints/dc-elite-trace.bundle`. The diagnostic build passed 186 Rust unit and four bridge tests, the Swift suite, packaging and strict signing. The everyday app, production source, USB acquisition and baseline executable remain unchanged.
+
+## DSD512 native USB investigation · December 21, 2026
+
+The listener confirmed the direct DSD256 switch now works on the DC-Elite. DSD512 uses a separate transport. The two affected Chopin DSF headers describe stereo DSD at 22,579,200 bits/s per channel. DoP would require 1,411,200 frames/s. The player selected native USB, which would carry 32 bits per channel at 705,600 frames/s.
+
+Five local reports from 10:55 through 11:05 JST across four helper processes show the player identified the DC-Elite, passed the native descriptor channel and packet-capacity checks, then failed to acquire both required interfaces before native clock setup or streaming. The latest report at 11:05:27 matches the screenshot, with 675 polls in the last 1.5-second window. This count describes the final attempt only. It does not count actual interface opens. The snapshot taken afterward still showed a VIA Labs USB hub and the macOS USB audio service on both interfaces. That snapshot cannot establish the connection topology or ownership at the instant of failure.
+
+The summary about losing four re-enumerations to another process is more specific than the recorded evidence. A failed device open can skip the re-enumeration request, and a timeout can mean no matching service, interface discovery failure, incomplete ownership or refused opens. The old messages collapse those cases. Increasing a timeout or changing acquisition behavior is premature.
+
+### Separate native diagnostic build
+
+The diagnostic copy at `target/Native-USB-Trace.app` was built from the isolated local checkpoint `7eac317` based on `ff5ae66`. It records the USB location at discovery, raw return values, control and streaming results separately, and monotonic first and last observation times per attempt. These additions can affect timing. It preserves the existing acquisition decisions, retry limits, release path and audio data. The old Core Audio timing copy does not collect these details.
+
+Quit other player copies and use the diagnostic app for one explicit attempt with the same DC-Elite and DSD512 DSF recording. Let the result appear and quit normally. If available, compare with the RU7 using a previously successful native DSD256 DSF recording in a separate run. The diagnostic app uses the usual playlists and preferences. The player writes private `Native-USB-*.log` files under its usual log folder. A successful acquisition may remain in memory until Stop or Quit. No need to send the music files. The header identifies the device, source rate and location without a serial number or track path. Normal application error reports remain separate.
+
+Pending hardware evidence, compare the number of actual re-enumeration calls, matching-service availability, time to first open for each interface, exact status codes and whether the player ever holds either interface. The trace does not identify the owner of a refused interface. A successful claim by itself does not demonstrate successful native streaming or bit-perfect output.
