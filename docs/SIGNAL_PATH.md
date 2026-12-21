@@ -8,6 +8,10 @@ The helper owns transport decisions. The summary uses its published state, sourc
 
 While open, the normal active/paused 250 ms status poll asks for `STATUS_DETAIL` instead of `STATUS`. One helper snapshot supplies the twelve legacy fields and a `DIAGNOSTICS 1` key/value suffix. No new timer, synchronous UI read, media reread, DAC probe or audio callback work is involved. Operations invalidate older poll replies. A normal command reply has no extended fields. They can briefly show as unavailable until the next poll. The UI checks version, state, occurrence index, carrier, device and rate before accepting detailed values. Missing values carry no numeric meaning. A short-lived event can occur between snapshots.
 
+### Dismissing a buffer underrun
+
+Click **×** beside the orange warning in Now Playing to hide the current total. It stays hidden through pause, resume and compatible track changes on that stream. Additional underrun frames or a new stream can show a warning again. Dismissal leaves volume warnings, error messages, the inspector and logs intact. To estimate total silence in seconds, divide the underrun frame count by the carrier rate in Hz.
+
 ## Five stages
 
 1. **Source recording.** The worker's current segment supplies `source_container`, `source_encoding`, `source_bits`, `source_hz`, `channels` and duration. A CUE label comes from the current queue occurrence. The associated file determines the container. DSF and supported DSDIFF contain raw DSD. SACD carries raw DSD or lossless DST, and the worker does not expose each sector's compression flag. FLAC decompresses losslessly to PCM.

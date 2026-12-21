@@ -218,6 +218,7 @@ struct PlaylistChecks {
         try await checkColdResume(in: folder)
         try checkArtworkAndAlbumOrder(in: folder)
         checkOutputNames()
+        checkUnderrunDismissal(player())
         try checkSampleRateLabels()
         print("Playlist, artwork, playback-state and crash log checks passed")
     }
@@ -247,6 +248,49 @@ struct PlaylistChecks {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         throw BridgeError.message("The terminated helper did not leave a report.")
+    }
+
+    @MainActor
+    private static func checkUnderrunDismissal(_ player: Player) {
+        let volume = "Device volume is 80%. Software volume may alter the stream."
+        let message = "Buffer underrun: 333394 carrier frames of silence during this stream."
+        var stream = Transport(state: "playing", index: 11, device: "DAC", carrier: "native DSD",
+                               rate: 705600, warning: message,
+                               detail: ["stream_id": "7", "underrun_frames": "333394"])
+        player.transport = stream
+        player.error = "Independent error"
+        precondition(player.visibleUnderrun == message)
+        player.dismissUnderrun()
+        precondition(player.visibleUnderrun == nil && player.error == "Independent error")
+        let signal = SignalPath(stream: player.transport, cue: false)
+        precondition(signal.stream.warning == message && signal.integrity == "Transmission integrity unverified")
+        precondition(signal.metrics.contains { $0.0 == "Underrun silence" && $0.1 == "333394 frames" })
+
+        // Ordinary polls omit details. A join or pause keeps the stream.
+        stream.detail = [:]
+        stream.index = 12
+        stream.state = "paused"
+        stream.warning = volume + " " + message
+        player.transport = stream
+        precondition(player.visibleUnderrun == nil && player.transport.warnings.other == volume)
+        stream.state = "playing"
+        stream.detail = ["stream_id": "7"]
+        player.transport = stream
+        precondition(player.visibleUnderrun == nil)
+        stream.detail = ["stream_id": "8"]
+        player.transport = stream
+        precondition(player.visibleUnderrun == message)
+        player.dismissUnderrun()
+        stream.warning = message.replacingOccurrences(of: "333394", with: "333395")
+        player.transport = stream
+        precondition(player.visibleUnderrun == stream.warning)
+        player.dismissUnderrun()
+        player.transport = Transport()
+        player.transport = stream
+        precondition(player.visibleUnderrun == stream.warning)
+        stream.warning = volume
+        player.transport = stream
+        precondition(player.visibleUnderrun == nil && player.transport.warnings.other == volume)
     }
 
     private static func checkOutputNames() {

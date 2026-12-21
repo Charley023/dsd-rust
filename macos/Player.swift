@@ -38,6 +38,14 @@ struct Transport {
     var warning = ""
     var detail = [String: String]()
     var active: Bool { state != "stopped" }
+
+    // STATUS combines the volume warning and a trailing underrun message.
+    // Keep the full worker text intact for Signal Path and integrity checks.
+    var warnings: (other: String, underrun: String?) {
+        guard let marker = warning.range(of: "Buffer underrun: ") else { return (warning, nil) }
+        let other = warning[..<marker.lowerBound].trimmingCharacters(in: .whitespaces)
+        return (other, String(warning[marker.lowerBound...]))
+    }
 }
 
 @MainActor
@@ -125,7 +133,32 @@ final class Player: ObservableObject {
     @Published var selectedDevice = ""
     var onTransportChange: (() -> Void)?
     var onArtwork: ((UUID, CGImage?) -> Void)?
-    @Published var transport = Transport() { didSet { onTransportChange?() } }
+    private var lastStreamID: String?
+    @Published private var dismissedUnderrun: String?
+    @Published var transport = Transport() {
+        didSet {
+            // Ordinary polls omit the ID. Keep it across those polls and gapless joins.
+            let id = transport.detail["stream_id"]
+            let newStream = !transport.active || starting || transport.outputUID != oldValue.outputUID
+                || transport.carrier != oldValue.carrier || transport.rate != oldValue.rate
+                || (id != nil && lastStreamID != nil && id != lastStreamID)
+            if newStream || id != nil { lastStreamID = id }
+            if let dismissedUnderrun, newStream || transport.warnings.underrun != dismissedUnderrun {
+                self.dismissedUnderrun = nil
+            }
+            onTransportChange?()
+        }
+    }
+
+    var visibleUnderrun: String? {
+        guard transport.active, dismissedUnderrun == nil else { return nil }
+        return transport.warnings.underrun
+    }
+
+    func dismissUnderrun() {
+        if let visibleUnderrun { dismissedUnderrun = visibleUnderrun }
+    }
+
     @Published var error = ""
     @Published private(set) var starting = false { didSet { onTransportChange?() } }
     @Published var busy = false

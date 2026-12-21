@@ -124,6 +124,18 @@ struct PlayerWindow: View {
     @ObservedObject var player: Player
     private var active: Bool { player.transport.active }
     @StateObject private var editor = PlaylistEditor()
+    private func dismissButton(_ label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: "xmark")
+                .font(.caption.weight(.semibold))
+                .frame(width: 24, height: 24)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .help(label)
+    }
+
     private var recording: Recording? {
         player.playingRecording ?? player.selectedIndex.map { player.recordings[$0] }
     }
@@ -158,15 +170,7 @@ struct PlayerWindow: View {
                     Image(systemName: "exclamationmark.circle")
                     Text(player.error).lineLimit(3).help(player.error).textSelection(.enabled)
                     Spacer(minLength: 8)
-                    Button { player.error = "" } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption.weight(.semibold))
-                            .frame(width: 24, height: 24)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Dismiss error")
-                    .help("Dismiss error")
+                    dismissButton("Dismiss error") { player.error = "" }
                 }
                 .foregroundStyle(Color(red: 1, green: 0.58, blue: 0.54)).padding(.horizontal, 12).padding(.vertical, 8)
             }
@@ -432,7 +436,16 @@ struct PlayerWindow: View {
                                 Spacer()
                                 Text("Queue \(player.transport.index + 1) of \(player.queued.count)").monospacedDigit()
                             }.foregroundStyle(Finish.secondary)
-                            if !player.transport.warning.isEmpty { Text(player.transport.warning).foregroundStyle(.orange) }
+                            let other = player.transport.warnings.other
+                            if !other.isEmpty { Text(other).foregroundStyle(.orange) }
+                            if let underrun = player.visibleUnderrun {
+                                HStack(alignment: .firstTextBaseline) {
+                                    Text(underrun)
+                                    Spacer(minLength: 8)
+                                    dismissButton("Dismiss buffer underrun warning") { player.dismissUnderrun() }
+                                }
+                                .foregroundStyle(.orange)
+                            }
                         }
                         if let fields = recording.metadata?.details, !fields.isEmpty {
                             Finish.rule

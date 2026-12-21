@@ -2,6 +2,16 @@
 
 ## Current local release · December 21, 2026
 
+The Now Playing buffer underrun warning has the same accessible × button as the error banner. Dismissal is local to the displayed total on the current stream. The next increment or new stream can warn again. Normal polls, pause and gapless joins retain the dismissal. The separate volume warning, error banner, original worker status, [signal path](SIGNAL_PATH.md) and logs remain intact. The existing helper sends a combined warning in STATUS. The Swift view recognizes the trailing English underrun prefix, which must stay in sync with the bridge.
+
+Launch `target/gui-build/Rust in Peace.app` again to load the Swift update. The release retains the signed Rust helper from 551eb14 byte for byte. Swift executable SHA-256 `bf3ce423c5e20b9b5f14f9ecbcade748e22d776aab6245eb26154a615fd0cc15`. The current source history is in `local-checkpoints/rust-in-peace.bundle`.
+
+The listener reported 333,394 carrier frames of silence on the DC-Elite during native stereo DSD512 DSF playback at 705,600 Hz. The first report at 21:05:30 JST recorded 3,157 frames near 2:39 of track 12. The later snapshot of track 13 showed the cumulative total, approximately 472.5 ms. These observations do not identify the cause of the delay or distinguish one continuous gap from multiple shorter gaps. No buffering, USB or playback settings changed.
+
+Swift regression checks cover dismissal, unchanged polls with and without details, pause, gapless advance, additional underruns, stream replacement, Stop, simultaneous volume and error messages, and retained diagnostic counts. Packaging, idle helper lifecycle, strict signing, formatting, checking, Clippy with the existing exception and 197 Rust unit plus four integration tests in each profile passed. No deliberate dropout was induced on hardware.
+
+## USB Events promotion · December 21, 2026
+
 The owner approved the USB Events build for daily use on both DACs. Launch `target/gui-build/Rust in Peace.app`. The installed bundle contains the exact tested executables from `098f569` and retains the previous app directory, bundle identifier, playlist store and preferences. The matching code is in the main project. Restore the combined macos-gui source history from `local-checkpoints/rust-in-peace.bundle`. Paths to previous test apps and temporary checkouts in the session notes below are historical.
 
 - Swift executable SHA-256 `7260404851ca3f9b453fbf3d681341b638b7a14687953ce10542499c932ae8b8`.
