@@ -200,7 +200,16 @@ const EAGAIN: OSStatus = 35;
 /// The device is mid-reconfiguration; the same request usually succeeds a moment later.
 #[derive(Debug, thiserror::Error)]
 #[error("the audio device is busy reconfiguring")]
-pub struct DeviceBusy;
+pub struct DeviceBusy {
+    /// Duration of the final synchronous call, excluding earlier short refusals.
+    pub start_call: Duration,
+}
+
+impl DeviceBusy {
+    pub fn blocked_for_start_timeout(&self) -> bool {
+        self.start_call >= START_TIMEOUT
+    }
+}
 
 /// How long a device gets to adopt a stream format.
 const FORMAT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -496,14 +505,19 @@ impl Output {
                     && same_layout(&self.stream.virtual_format()?, &self.virtual_layout, false),
                 "audio stream layout changed before playback started"
             );
+            let started = Instant::now();
             let status = unsafe { AudioDeviceStart(self.device.0, self.proc_id) };
             if status == 0 {
                 self.running = true;
                 return Ok(());
             }
-            if Instant::now() >= deadline {
+            let returned = Instant::now();
+            if returned >= deadline {
                 if status == EAGAIN {
-                    return Err(DeviceBusy.into());
+                    return Err(DeviceBusy {
+                        start_call: returned.duration_since(started),
+                    }
+                    .into());
                 }
                 bail!("AudioDeviceStart failed: {}", hal::status_text(status));
             }
@@ -889,6 +903,17 @@ mod tests {
     use crate::reader::DsdSource;
     use crate::reader::dsf::DsfReader;
     use crate::reader::dsf::tests::{BLOCK, dsf_file};
+
+    #[test]
+    fn start_timeout_distinguishes_one_blocked_call_from_many_brief_refusals() {
+        use super::{DeviceBusy, START_TIMEOUT};
+        let blocked = |start_call| DeviceBusy { start_call }.blocked_for_start_timeout();
+        assert!(!blocked(
+            START_TIMEOUT - std::time::Duration::from_millis(1)
+        ));
+        assert!(blocked(START_TIMEOUT));
+        assert!(blocked(std::time::Duration::from_millis(7349)));
+    }
 
     const ENCODING: Encoding = Encoding::Signed {
         bytes: 3,

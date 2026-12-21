@@ -285,3 +285,13 @@ The separate diagnostic app at `target/DC-Elite-Trace.app` retains limited worke
 The listener completed the timing test using the DC-Elite, stereo DSD256 DSF and Core Audio DoP at 705,600 Hz. [Physical trace and proposed comparison](DC_ELITE_PLAYBACK.md#physical-trace--21-december-2026) documents a successful first start and failed direct switch. Four synchronous AudioDeviceStart calls returned status 35 after 7.349–7.400 seconds each. They occupied 29.498 seconds of the 31.873-second START interval. The preceding stop and callback destruction succeeded. The first exclusive request followed release by 35.330 ms. The observed interval alone does not prove a cause.
 
 The normal app, diagnostic app, USB acquisition and playback configuration are unchanged. A controlled restart comparison and any retry policy change await approval.
+
+## DC-Elite restart trial · December 21, 2026
+
+Following approval, the normal local app at `target/gui-build/Rust in Peace.app` was updated in place. The [restart trial](DC_ELITE_PLAYBACK.md#approved-restart-trial--december-21-2026) waits out the remainder of one second after interrupting exclusive Core Audio on the DC-Elite. A single blocked start that takes at least two seconds and returns 35 now ends setup on that device instead of repeating the stall. Short refusals still retry. No changes to USB acquisition, payload preparation, Swift source, playlists, preferences or system settings.
+
+The isolated stereo DSF DSD256 DoP simulation at 705,600 Hz passed ten manual switches, automatic continuity, queue and paused switches, Stop and Quit cancellation and brief refusal recovery. A seven-second refusal ended after one call. A DSD128 rate transition also passed. Physical acceptance of this build is pending for the DC-Elite. No RU7 hardware test was performed.
+
+Both debug and release passed 189 unit tests and four bridge tests each. Formatting, all-target checking, Clippy with the documented DST allowance, the macOS build, Swift checks, standalone copy and strict signing passed. Repeated the Swift, standalone and signing checks on the installed app. Its helper SHA-256 is `98136689c70398c6685373ec7636f90962a7dbb665b82ee3ccf6f1c69d57aefe`. Verified a complete restore of `local-checkpoints/Rust-in-Peace-before-DC-restart.zip` in a temporary directory against the previous app's files and signature. The baseline CLI hash remains `f990a4c6583962355a2c55a8a42005ad1aef78f44bfd2e7e598a5fb275da0d4d`. The Phase 4 checkpoint and separate trace build remain intact.
+
+Local Git checkpoint in the writable `target/dc-elite` checkout on `macos-gui`, exported to `local-checkpoints/dc-elite-restart.bundle`. The primary checkout retains its existing Git history and unrelated changes. No publication.

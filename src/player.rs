@@ -26,6 +26,8 @@ const POLL: Duration = Duration::from_millis(20);
 /// A track gets this many goes at claiming a device that is still switching rate.
 const SETUP_ATTEMPTS: u32 = 4;
 const SETTLE: Duration = Duration::from_millis(300);
+/// Trial interval after interrupting exclusive playback. See docs/DC_ELITE_PLAYBACK.md.
+const DC_ELITE_SETTLE: Duration = Duration::from_secs(1);
 /// How long to wait for a DAC to reappear in Core Audio after a native claim is released.
 const REATTACH_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a seek gives the reader to get ahead again before the queue is served.
@@ -166,6 +168,8 @@ pub struct Target {
     /// Set once the native path has been taken, because claiming a DAC re-enumerates it and
     /// that retires the `AudioDeviceID` `device` names.
     stale: bool,
+    /// QUEUE can release the old stream in a separate command before START.
+    restart_after: Option<Instant>,
 }
 
 impl Target {
@@ -182,7 +186,30 @@ impl Target {
             query: query.map(str::to_owned),
             dac: None,
             stale: false,
+            restart_after: None,
         })
+    }
+
+    fn exclusive_dc_elite(&self, exclusive: bool) -> bool {
+        exclusive
+            && self
+                .uid
+                .starts_with("AppleUSBAudioEngine:iBasso:iBasso DC-Elite:")
+    }
+
+    fn wait_for_restart(&mut self, stop: &AtomicBool) -> Result<()> {
+        if let Some(deadline) = self.restart_after {
+            loop {
+                check_cancelled(stop)?;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                thread::sleep(remaining.min(PARK));
+            }
+            self.restart_after = None;
+        }
+        Ok(())
     }
 
     /// True when this device can carry the file as DoP.
@@ -543,7 +570,18 @@ impl Session {
                 Ok(session) => return Ok(session),
                 Err(error) => error,
             };
-            if attempt == SETUP_ATTEMPTS || error.downcast_ref::<DeviceBusy>().is_none() {
+            let Some(busy) = error.downcast_ref::<DeviceBusy>() else {
+                return Err(error);
+            };
+            // A single call can block well past the deadline. Repeating the entire
+            // setup multiplied that stall fourfold on the DC-Elite.
+            if target.exclusive_dc_elite(options.exclusive) && busy.blocked_for_start_timeout() {
+                bail!(
+                    "iBasso DC-Elite failed to start (AudioDeviceStart status 35 after {:.2} s). Wait a moment and press Play again.",
+                    busy.start_call.as_secs_f64()
+                );
+            }
+            if attempt == SETUP_ATTEMPTS {
                 return Err(error);
             }
             debug!("{error}; retrying Core Audio acquisition");
@@ -692,6 +730,9 @@ impl Playback {
             // Core Audio cannot see a DAC this process is holding for native DSD, so a claim
             // carried over from an earlier track ends here.
             target.restore_core_audio(stop)?;
+            if options.exclusive {
+                target.wait_for_restart(stop)?;
+            }
             let session = Session::open_retrying(&sequence, target, options, stop, seconds)?;
             return Ok(Self::CoreAudio(Box::new(session)));
         }
@@ -875,7 +916,17 @@ impl Playback {
     /// Stop playing and give the target its DAC back, so the next track finds it held.
     pub fn finish(self, target: &mut Target) -> Result<()> {
         match self {
-            Self::CoreAudio(session) => session.finish(),
+            Self::CoreAudio(session) => {
+                // A drained stream advances automatically. Only an interrupted
+                // stream needs time after finish drops the exclusive output.
+                let interrupted =
+                    target.exclusive_dc_elite(session.device.exclusive) && !session.is_complete();
+                let result = session.finish();
+                if interrupted {
+                    target.restart_after = Some(Instant::now() + DC_ELITE_SETTLE);
+                }
+                result
+            }
             Self::Native(session) => {
                 let (dac, result) = session.finish();
                 target.dac = dac;
@@ -1116,9 +1167,9 @@ mod tests {
         assert!(both.is::<HandbackFailure>());
     }
 
-    fn offline_engine() -> crate::engine::Engine {
+    fn offline_target() -> super::Target {
         use super::*;
-        let target = Target {
+        Target {
             device: Device(0),
             uid: "absent".into(),
             name: "absent".into(),
@@ -1128,9 +1179,55 @@ mod tests {
             probed_rates: vec![],
             dac: None,
             stale: true,
-        };
+            restart_after: None,
+        }
+    }
+
+    #[test]
+    fn dc_elite_restart_requires_exact_model_and_exclusive_access() {
+        let mut target = offline_target();
+        target.name = "Primary Play Interface".into();
+        for model in [
+            "Cayin:RU7",
+            "Other:iBasso DC-Elite",
+            "iBasso:iBasso DC-Elite Plus",
+        ] {
+            target.uid = format!("AppleUSBAudioEngine:{model}:serial:1");
+            assert!(!target.exclusive_dc_elite(true));
+        }
+        target.uid = "AppleUSBAudioEngine:iBasso:iBasso DC-Elite:serial:1".into();
+        assert!(target.exclusive_dc_elite(true));
+        assert!(!target.exclusive_dc_elite(false));
+    }
+
+    #[test]
+    fn cancelled_restart_keeps_only_the_unelapsed_interval() {
+        use super::*;
+        let mut target = offline_target();
+        let stop = AtomicBool::new(false);
+        target.wait_for_restart(&stop).unwrap();
+        let deadline = Instant::now() + DC_ELITE_SETTLE;
+        target.restart_after = Some(deadline);
+        stop.store(true, Ordering::Release);
+        assert!(
+            target
+                .wait_for_restart(&stop)
+                .unwrap_err()
+                .is::<PlaybackCancelled>()
+        );
+        assert_eq!(target.restart_after, Some(deadline));
+        stop.store(false, Ordering::Release);
+        let short = Instant::now() + PARK;
+        target.restart_after = Some(short);
+        target.wait_for_restart(&stop).unwrap();
+        assert!(Instant::now() >= short);
+        assert!(target.restart_after.is_none());
+    }
+
+    fn offline_engine() -> crate::engine::Engine {
+        use super::*;
         crate::engine::Engine::spawn(
-            target,
+            offline_target(),
             PlayOptions {
                 exclusive: true,
                 buffer_ms: 10,

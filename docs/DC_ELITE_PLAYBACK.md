@@ -1,6 +1,6 @@
 # DC-Elite playback investigation
 
-21 December 2026 · Installed build f3b0f8e · Investigation only
+21 December 2026 · Restart trial deployed locally · Physical retest pending
 
 **Physical finding** — A direct DSD256 switch spent 29.498 of 31.873 seconds in four synchronous Core Audio start calls. All four returned status 35. The trace confirms where the time went. It leaves open why the second stream failed to start.
 
@@ -28,13 +28,35 @@ All four setups acquired exclusive access, adopted the requested format, bound t
 
 [Output::start](../src/output/stream.rs) checks its two-second deadline after AudioDeviceStart returns. Each refusal had already exceeded that deadline, so there was one call per attempt and no inner callback rebind. [Session::open_retrying](../src/player.rs) then repeated full setup three times. The first failure was known after 7.891 s. The remaining attempts and final reply added 23.981 s. The UI text “busy reconfiguring” is the application's interpretation of status 35.
 
-### Recommended next test, pending approval
+## Approved restart trial · December 21, 2026
 
-Compare the same two tracks and connection under immediate switching and a cancellable one-second interval measured **from release to the next exclusive request**. Limit the experiment to DC-Elite manual Core Audio restarts. Include explicit Stop then Play as a control. Record raw timing over repeated trials. Success would support a settling-time explanation. Another failure would argue against shipping a fixed delay. The 35 ms interval is a plausible trigger, not a measured device requirement.
+The everyday app now waits until one second after finishing an interrupted exclusive Core Audio session on the iBasso DC-Elite. The player matches the same model-specific UID prefix as the Swift label. The generic interface name alone never selects this policy. Both queue replacement and a restart within the queue use the same per-output deadline. Time spent stopped counts toward the interval. Stop and Quit can cancel the wait, which checks for cancellation every 5 ms. First play, drained streams, compatible continuous joins, shared output and native USB have no added wait.
 
-Separately, test ending automatic retries after a single start call that consumed its entire budget and returned 35. Preserve recovery from brief refusals and report the actual failed operation. This can reduce a failed switch's delay but cannot fix the initial refusal or interrupt an in-progress call. Check Stop, Quit, rate changes and repeated manual switches. Leave normal continuous transitions, USB acquisition and the RU7 unchanged. No playback changes have been made.
+If a single synchronous AudioDeviceStart call takes at least two seconds and returns 35, exclusive DC-Elite setup ends with the operation, status and elapsed time. This applies even on first play. Brief refusals keep their existing recovery behavior. The app cannot interrupt a call already executing inside Core Audio. One slow failure can therefore still take several seconds. The tradeoff is losing automatic recovery if a later full setup would have succeeded after that slow refusal.
 
-## Earlier investigation
+### Simulated playback after the change
+
+The isolated harness under `target/dc-switch-probe/lab/restart` used the Swift player, Rust bridge and worker, synthetic stereo DSF and an in-memory Core Audio substitute. The standard case rejected any setup begun less than 400 ms after release. The thresholds are injected test conditions. No physical device was opened.
+
+| Check | Observation |
+| --- | --- |
+| Playlist double-click, DSD256 DoP at 705,600 Hz | 10/10 succeeded. Release to exclusive request ranged from 1,000.592 to 1,001.684 ms with a median of 1,000.850 ms. |
+| Queue double-click, replay, skip and switch while paused | All opened the requested track on the second stream. |
+| Stop followed by another Play | Immediate and 500 ms cases reclaimed at about 1,000 ms. A 1,250 ms pause produced a 1,339 ms gap with no extra second. |
+| Stop and Quit during the wait | Completed in 9 and 69 ms respectively, with no second claim. |
+| Compatible automatic advance | The same DSD256 DoP stream reported one continuous transition with no release. |
+| DSD256 to DSD128, DoP at 705,600 to 352,800 Hz, no injected refusal | New stream opened in each case. Release to claim took 1.810 ms on automatic advance and 1,000.677 ms on a manual switch. |
+| Temporary busy response | Three brief refusals recovered in the same setup. |
+| Seven-second status 35 with a simulated two-second release requirement | One refused call, clean release and a stopped state. Release to final cleanup took 8.016 s including the trial interval. |
+| Different UID with the same interface name, 200 ms release requirement | First reclaim in 5.812 ms. After brief refusals, the existing full retry succeeded after 301.350 ms released. |
+
+The mixed-rate harness originally checked the second track while the first stream was still closing. A later poll verified the new rate. The other-device control originally expected stream 2, but its rejected setup had consumed that ID. The corrected check verifies successful playback on stream 3 after a full retry. Neither check required changes to production code.
+
+### Physical retest
+
+Quit any running player and open the normal Rust in Peace app. Keep the same DC-Elite connection and repeat off. Start a stereo DSD256 track, then double-click another during playback. Repeat a few times and compare with Stop then Play and automatic advance. Record any error and the time on Starting. If the long refusal persists, investigate device readiness before extending the delay. The one-second value is a trial. The original trace establishes the location and duration of the stall only.
+
+## Earlier investigation · pre-trial observations
 
 ## Evidence from the Mac
 
@@ -105,7 +127,7 @@ Two deliberately injected cases produced the same final error on the isolated mo
 
 These are controlled examples. Neither timing was observed on the physical device. A fixed delay or timeout change remains premature.
 
-### One physical trace
+### Original trace procedure · completed
 
 Quit the normal player first. Open `target/DC-Elite-Trace.app`, which uses the same playlists and preferences. Select the DC-Elite, start a DSD256 track and double-click a second one while the first is playing. Let the error or successful switch complete and quit normally. Check the newest `DC-timing-*.log` in the player's existing log folder. Compare the two START sequences, including the last successful release, setup attempts, start-call durations, status values and time spent restoring the output. Return to the normal app after this check.
 
