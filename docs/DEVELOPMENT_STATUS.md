@@ -1,18 +1,22 @@
 # Development status
 
-## Current local release · December 21, 2026
+## Current macOS build · December 21, 2026
+
+The owner approved publication of the full build on `macos-gui`. This checkpoint combines the 22 local commits through `f6601f9` with the incident report in `d2ac367`. It includes the [initial engine audit](CORE_ENGINE_AUDIT.md) as a historical record. See the [final quality review](FINAL_QUALITY_REVIEW.md) and the subsequent work recorded below for the disposition of earlier findings.
+
+Before publication a clean checkout passed formatting, Clippy with the documented exception, 197 unit and four integration tests in each of debug and release, the macOS build, Swift regression checks and standalone verification. The installed application's signature and both executable hashes matched the release records. The original CLI hash remained unchanged. No additional DAC listening test was performed.
 
 The Now Playing buffer underrun warning has the same accessible × button as the error banner. Dismissal is local to the displayed total on the current stream. The next increment or new stream can warn again. Normal polls, pause and gapless joins retain the dismissal. The separate volume warning, error banner, original worker status, [signal path](SIGNAL_PATH.md) and logs remain intact. The existing helper sends a combined warning in STATUS. The Swift view recognizes the trailing English underrun prefix, which must stay in sync with the bridge.
 
 Launch `target/gui-build/Rust in Peace.app` again to load the Swift update. The release retains the signed Rust helper from 551eb14 byte for byte. Swift executable SHA-256 `bf3ce423c5e20b9b5f14f9ecbcade748e22d776aab6245eb26154a615fd0cc15`. The current source history is in `local-checkpoints/rust-in-peace.bundle`.
 
-The listener reported 333,394 carrier frames of silence on the DC-Elite during native stereo DSD512 DSF playback at 705,600 Hz. The first report at 21:05:30 JST recorded 3,157 frames near 2:39 of track 12. The later snapshot of track 13 showed the cumulative total, approximately 472.5 ms. These observations do not identify the cause of the delay or distinguish one continuous gap from multiple shorter gaps. No buffering, USB or playback settings changed.
-
 Swift regression checks cover dismissal, unchanged polls with and without details, pause, gapless advance, additional underruns, stream replacement, Stop, simultaneous volume and error messages, and retained diagnostic counts. Packaging, idle helper lifecycle, strict signing, formatting, checking, Clippy with the existing exception and 197 Rust unit plus four integration tests in each profile passed. No deliberate dropout was induced on hardware.
 
-### Pause and resume follow-up
+### Native DSD512 underrun near resume · December 21, 2026
 
-The listener recalled pausing before the DC-Elite native DSD512 incident. The macOS playback assertion ended at 21:04:05 JST. Its successor ended at 21:11:11 after 5:41, placing resume around 21:05:30, the second of the first underrun report. This is an inference from second-resolution system records. Track 12 was 158.944 s into a 262.2 s DSF on Arion. The incident began well before the track boundary.
+The listener reported 333,394 carrier frames of silence on the DC-Elite during native stereo DSD512 DSF playback at 705,600 Hz. The first report at 21:05:30 JST recorded 3,157 frames near 2:39 of track 12. The later snapshot of track 13 showed the cumulative total, approximately 472.5 ms. These observations do not identify the cause of the delay or distinguish one continuous gap from multiple shorter gaps. No buffering, USB or playback settings changed.
+
+The listener paused for about 85 seconds before the first report. The macOS playback assertion ended at 21:04:05 JST. Its successor ended at 21:11:11 after 5:41, placing resume around 21:05:30, the second of the first underrun report. This is an inference from second-resolution system records. Track 12 was 158.944 s into a 262.2 s DSF on Arion. The incident began well before the track boundary.
 
 A disposable offline test called the native Engine::fill with a full 352,800-frame stereo ring at 705,600 Hz. Simulating 85 seconds paused left the queue intact and the counter at zero. A second of regular refill and another 500 ms without refill delivered the expected bytes. Extending the refill interruption to one second counted 352,800 missing frames. The test simulated a delay and did not reproduce the underlying hardware conditions. No player or system settings changed.
 
