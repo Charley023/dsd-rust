@@ -1,6 +1,6 @@
 # DC-Elite playback investigation
 
-21 December 2026 · DSD256 restart confirmed by listener · DSD512 native switching under investigation
+21 December 2026 · DSD256 restart confirmed by listener · DSD512 handoff deployed locally, hardware retest pending
 
 **Physical finding** — A direct DSD256 switch spent 29.498 of 31.873 seconds in four synchronous Core Audio start calls. All four returned status 35. The trace confirms where the time went. It leaves open why the second stream failed to start.
 
@@ -179,12 +179,22 @@ The listener reported audible playback after starting fresh and failure after do
 
 Successful trace files can be flushed at Stop or on error, so their file timestamps do not give playback duration. Across the three failed claims, all 12 re-enumeration requests succeeded. In 9,074 of 9,120 polls the device was available. Both interfaces rejected every normal and fallback open with exclusive-access status 0xe00002c5. No trace rows were dropped. The first control iterator took 32.995 ms in the successful run and 8.762–23.969 ms across the failed attempts. The slower successful case weakens the idea that reducing iterator time alone would guarantee a claim. A fresh app process cannot guarantee success.
 
-### Why playlist and queue double-clicks differ
+### Why playlist and queue double-clicks differed before the fix
 
 The Swift playAlbum action replaces the queue with the selected movement and the rest of its album. If that removes the active occurrence, the Rust EditQueue command calls stop_playback, which releases the USB claim. START arrives separately. The requested track must acquire the DAC again. The playback logs record that renewed claim, but do not record the gesture itself. Double-clicking within the active Queue or using Next calls playIndex without replacing the queue. The worker can pass the held DAC from the previous native session to its successor via start_at. The stream restarts and manual changes have no gapless guarantee.
 
 An isolated harness under target/dc-native-switch ran the existing Swift Player, Rust bridge and worker, synthetic stereo DSD512 DSF files and the native feeder. Simulated output accepted the first claim and refused a second. In three trials per action, playlist double-click and explicit Stop followed by another selection released and retried, producing the injected error. Queue double-click and Next started the requested second stream with one claim, then released at shutdown. These are software checks of control flow. No audio was sent and the simulation cannot measure real acquisition reliability.
 
-### Proposed correction
+### Original proposal
 
 For a manual album switch during native playback on the same output, submit the replacement queue and requested start together via the worker's existing load operation. Preserve queue order and occurrence identity. Keep ordinary queue removal, Stop, Quit, errors and changed outputs on the release path. Verify cancellation, duplicate recordings, failed opens, paused switches, repeat and transitions to Core Audio. This avoids an unnecessary second claim without changing how the first claim works. Initial acquisition failures remain a separate issue.
+
+### Native handoff implementation and software verification
+
+The everyday app now sends START_QUEUE for an album or playlist double-click during playing or paused native DSD on the same selected output. Rust uses the existing worker Load path. Finishing the old stream can return the DAC directly to the next native session. The new stream has a new stream ID. Manual selection does not promise sample continuity. Initial USB acquisition, automatic joins and the DSD256 Core Audio restart policy are unchanged.
+
+A failed or cancelled request leaves Swift able to reinstall the last confirmed queue. An acknowledged replacement preserves the chosen movement and the remaining tracks of its album. Normal queue edits, changed outputs and explicit Stop retain their release behavior. The existing worker releases the claim on opening errors and hands it back when the next format requires Core Audio.
+
+The isolated harness under target/dc-native-switch/after used simulated output that grants only one native claim per helper. Five fresh trials of playlist double-click played the second synthetic stereo DSD512 DSF at 705,600 native frames/s. A separate process performed seven consecutive switches on a single claim. Queue selection, Next, replay and paused switching also succeeded. A missing file, cancellation and Quit released the claim. DSD512 to DSD256 released USB before DoP at 705,600 Hz. An explicit Stop followed by Play required a second claim and correctly returned the injected refusal. The harness verifies session ownership and state only. It cannot verify analog output, actual DAC lock or real-world acquisition probability.
+
+The next hardware check uses the normal app. After native playback begins, double-click a different DSD512 movement in the playlist without pressing Stop. Repeat in both directions. Record a first-start failure separately. The change removes a redundant acquisition during a switch. The original intermittent first-claim problem remains open.

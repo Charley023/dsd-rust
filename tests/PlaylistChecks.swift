@@ -492,6 +492,14 @@ struct PlaylistChecks {
         try setOutputs(["Test Output", "headphones", "built-in", "display"])
         try await model.updateDevices()
         precondition(model.selectedDevice == "headphones")
+        // The requested output changed. A native handoff to the old DAC would
+        // silently ignore the selection.
+        let beforeOutputChange = try String(contentsOf: log, encoding: .utf8)
+        model.playAlbum(model.albums[0])
+        for _ in 0..<100 where model.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+        let outputChange = try String(contentsOf: log, encoding: .utf8).dropFirst(beforeOutputChange.count)
+        precondition(outputChange.hasPrefix("QUEUE\t") && outputChange.contains("START\theadphones\t0\t0.0\n"))
+        precondition(!outputChange.contains("START_QUEUE") && !model.outputPending)
         await model.shutdown()
         precondition(tryRead(store).playback?.bookmark?.elapsed == 28.5)
         // The helper retains a failed start in idle snapshots until the next START.
@@ -618,7 +626,20 @@ struct PlaylistChecks {
         precondition(restarted.queued.map(\.id) == [item.id, next.id, finale.id])
         precondition(tryRead(store).playback?.queue.map(\.id) == restarted.queued.map(\.id))
         let albumStart = try String(contentsOf: log, encoding: .utf8)
-        precondition(albumStart.hasSuffix("QUEUE\t/music/track.dsf\t\t\t/music/next.dsf\t\t\t/music/finale.dsf\t\t\nREPEAT\ttrack\nSTART\tTest Output\t0\t0.0\nSTART_STATUS\n"))
+        precondition(albumStart.hasSuffix("START_QUEUE\tTest Output\t/music/track.dsf\t\t/music/next.dsf\t\t/music/finale.dsf\t\nSTART_STATUS\n"))
+        // Replacing a paused native album with a later movement must never
+        // send an EditQueue that would release the current USB claim first.
+        restarted.command(["PAUSE"])
+        for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+        precondition(restarted.transport.state == "paused")
+        let beforeSwitch = try String(contentsOf: log, encoding: .utf8)
+        restarted.playAlbum(originalAlbum, startingAt: next.id)
+        for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+        let afterSwitch = try String(contentsOf: log, encoding: .utf8)
+        precondition(afterSwitch == beforeSwitch + "START_QUEUE\tTest Output\t/music/next.dsf\t\t/music/finale.dsf\t\nSTART_STATUS\n")
+        precondition(restarted.playingRecording?.id == next.id && restarted.queued.map(\.id) == [next.id, finale.id])
+        precondition(tryRead(store).playback?.queue.map(\.id) == [next.id, finale.id])
+        precondition(restarted.repeatMode == .track)
         try setOutputs(["built-in", "headphones"])
         try await restarted.updateDevices()
         precondition(restarted.outputPending && restarted.selectedDevice == "headphones")
@@ -630,6 +651,31 @@ struct PlaylistChecks {
         precondition(!restarted.transport.active && restarted.selectedDevice == "headphones")
         restarted.selectDevice("Test Output")
         let pending = folder.appendingPathComponent("pending")
+        restarted.playAlbum(originalAlbum)
+        for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+        let confirmed = restarted.queued.map(\.id)
+        let beforePending = try String(contentsOf: log, encoding: .utf8)
+        try Data().write(to: pending)
+        restarted.playAlbum(originalAlbum, startingAt: finale.id)
+        for _ in 0..<100 {
+            let commands = try String(contentsOf: log, encoding: .utf8).dropFirst(beforePending.count)
+            if commands.contains("START_STATUS") { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        precondition(restarted.starting && restarted.queued.map(\.id) == confirmed)
+        restarted.command(["STOP"])
+        for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+        let afterCancel = try String(contentsOf: log, encoding: .utf8)
+        precondition(afterCancel.dropFirst(beforePending.count).hasPrefix("START_QUEUE\tTest Output\t/music/finale.dsf\t\n"))
+        precondition(!restarted.transport.active && restarted.queued.map(\.id) == confirmed)
+        precondition(tryRead(store).playback?.queue.map(\.id) == confirmed)
+        try FileManager.default.removeItem(at: pending)
+        restarted.playQueued(next.id)
+        for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+        let recovered = try String(contentsOf: log, encoding: .utf8).dropFirst(afterCancel.count)
+        precondition(recovered.hasPrefix("QUEUE\t") && recovered.contains("START\tTest Output\t1\t0.0\n"))
+        restarted.command(["STOP"])
+        for _ in 0..<100 where restarted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
         try Data().write(to: pending)
         for quit in [false, true] {
             let before = try String(contentsOf: log, encoding: .utf8)

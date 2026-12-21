@@ -17,6 +17,7 @@ The native SwiftUI app bundles a single long-lived Rust helper. SwiftUI manages 
 | `NEXT` | Insert entries after the worker's actual current track. Return the insertion index and transport status. |
 | `REPEAT` | Select off, track, or queue repeat. The worker applies it at natural completion. |
 | `PLAY` | Start the requested queue index on the selected device. An optional offset starts the reader at its supported seek boundary before audio is queued. |
+| `START_QUEUE` | During active native playback on the same output, Swift sends the current UID and ordered path/track-number pairs. Rust validates them and loads the first entry on the existing worker with its current repeat mode. Swift waits for `START_STATUS` before accepting the replacement queue. |
 | `START` / `START_STATUS` | SwiftUI starts the selected track and polls for completion. The helper returns `PENDING` while the worker opens the source, acquires the output or prefills. Stop and Quit can interrupt this wait. |
 | `SEEK_AT` | Seek to an absolute timestamp in the current track. The queue index guards against a scrub targeting a track that has already advanced. |
 | `STATUS_DETAIL` | Return the twelve STATUS fields followed by DIAGNOSTICS version 1 pairs, both from a single published snapshot. Replaces the ordinary poll when the inspector is expanded. |

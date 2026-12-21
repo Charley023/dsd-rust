@@ -594,8 +594,12 @@ final class Player: ObservableObject {
         let tracks = Array(album.tracks[index...])
         perform {
             if let trackID { self.selection = trackID }
-            try await self.setQueue(tracks, list: nil)
-            try await self.playIndex(0)
+            if self.transport.active, self.transport.carrier == "native DSD", !self.outputPending {
+                try await self.playIndex(0, replacingAlbum: tracks)
+            } else {
+                try await self.setQueue(tracks, list: nil)
+                try await self.playIndex(0)
+            }
         }
     }
 
@@ -610,24 +614,35 @@ final class Player: ObservableObject {
         perform { try await self.playIndex(index, seconds: bookmark.elapsed) }
     }
 
-    private func playIndex(_ index: Int, seconds: Double = 0) async throws {
+    private func playIndex(_ index: Int, seconds: Double = 0, replacingAlbum: [Recording]? = nil) async throws {
         try Task.checkCancellation()
         guard !stopPending else { return }
         attempted = true
         starting = true
         defer { starting = false }
         do {
-            if !queueInstalled { try await setQueue(queued, list: queuedList) }
-            _ = try await backend.request(["REPEAT", repeatMode.rawValue])
-            try Task.checkCancellation()
-            playbackOutput = selectedDevice
-            var reply = try await backend.request(["START", playbackOutput, String(index), String(seconds)])
+            var reply: [String]
+            if let tracks = replacingAlbum {
+                // The current worker already has the repeat mode. Replace the
+                // album and start its first entry without an intervening Stop.
+                // Until STATUS confirms the change, cancellation or a lost
+                // reply must force the next play to reinstall the saved queue.
+                queueInstalled = false
+                let entries = tracks.flatMap { [$0.path, $0.trackNumber] }
+                reply = try await backend.request(["START_QUEUE", playbackOutput] + entries)
+            } else {
+                if !queueInstalled { try await setQueue(queued, list: queuedList) }
+                _ = try await backend.request(["REPEAT", repeatMode.rawValue])
+                try Task.checkCancellation()
+                playbackOutput = selectedDevice
+                reply = try await backend.request(["START", playbackOutput, String(index), String(seconds)])
+            }
             while reply == ["PENDING"] {
                 try await Task.sleep(nanoseconds: 20_000_000)
                 reply = try await backend.request(["START_STATUS"])
             }
             try Task.checkCancellation()
-            try apply(reply)
+            try apply(reply, source: replacingAlbum.map { .queue($0, nil) } ?? .transport)
             saveProgress()
         } catch is CancellationError {
             // Quit owns final teardown and keeps the last bookmark.

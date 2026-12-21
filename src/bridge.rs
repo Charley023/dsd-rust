@@ -161,6 +161,17 @@ fn parse_track(path: &str, number: &str) -> Result<TrackRef> {
     })
 }
 
+fn track_pairs(entries: &[&str]) -> Result<Vec<TrackRef>> {
+    ensure!(
+        !entries.is_empty() && entries.len() % 2 == 0,
+        "expected track pairs"
+    );
+    entries
+        .chunks_exact(2)
+        .map(|entry| parse_track(entry[0], entry[1]))
+        .collect()
+}
+
 #[derive(Default)]
 struct Bridge {
     tracks: Vec<TrackRef>,
@@ -290,11 +301,27 @@ impl Bridge {
                 self.tracks = tracks;
                 self.snapshot()
             }
-            ["NEXT", entries @ ..] if !entries.is_empty() && entries.len() % 2 == 0 => {
-                let tracks = entries
-                    .chunks_exact(2)
-                    .map(|entry| parse_track(entry[0], entry[1]))
-                    .collect::<Result<Vec<_>>>()?;
+            ["START_QUEUE", uid, entries @ ..] => {
+                // A separate EditQueue would stop playback when the playing
+                // occurrence disappears. Load hands the existing DAC to the
+                // next session and releases it on a failed transition.
+                ensure!(self.pending.is_none(), "start already pending");
+                ensure!(
+                    !uid.is_empty() && self.uid == *uid,
+                    "playback output changed"
+                );
+                let tracks = track_pairs(entries)?;
+                let engine = self
+                    .engine
+                    .as_ref()
+                    .context("no playback queue is running")?;
+                engine.load(tracks.clone(), 0);
+                self.pending = Some(engine.barrier()?);
+                self.tracks = tracks;
+                Ok(vec!["PENDING".into()])
+            }
+            ["NEXT", entries @ ..] => {
+                let tracks = track_pairs(entries)?;
                 let engine = self
                     .engine
                     .as_ref()
@@ -590,6 +617,7 @@ pub fn run() -> Result<()> {
             } else if matches!(
                 action,
                 "START"
+                    | "START_QUEUE"
                     | "PLAY"
                     | "START_STATUS"
                     | "OPEN"
@@ -699,6 +727,36 @@ mod import_tests {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    #[test]
+    fn replacement_start_validates_output_and_queue_before_changing_tracks() {
+        let mut bridge = Bridge {
+            uid: "dac".into(),
+            ..Bridge::default()
+        };
+        bridge.request(&["QUEUE", "/old.dsf", "", ""]).unwrap();
+        let before = bridge.tracks.clone();
+        for command in [
+            &["START_QUEUE", "dac"][..],
+            &["START_QUEUE", "dac", "/incomplete"],
+            &["START_QUEUE", "dac", "/a.iso", "1", "/b.iso", "bad"],
+            &["START_QUEUE", "other", "/a.iso", "1"],
+            &["START_QUEUE", "dac", "/no-worker.dsf", ""],
+        ] {
+            assert!(bridge.request(command).is_err());
+            assert_eq!(bridge.tracks, before);
+            assert!(bridge.pending.is_none());
+        }
+    }
+
+    #[test]
+    fn replacement_tracks_keep_order_and_repeated_occurrences() {
+        let tracks = track_pairs(&["/side.iso", "2", "/x.dsf", "", "/side.iso", "2"]).unwrap();
+        assert_eq!(tracks.len(), 3);
+        assert_eq!(tracks[0], tracks[2]);
+        assert_eq!(tracks[0].number, Some(2));
+        assert_eq!(tracks[1].number, None);
+    }
 
     #[test]
     fn queue_edits_identify_each_occurrence_and_reject_stale_indices_atomically() {
