@@ -7,14 +7,20 @@ struct OutputDevice: Identifiable, Equatable {
     let id: String
     let name: String
 
-    // This interface label is shared by unrelated DACs. Match the vendor and
-    // product fields of the Core Audio UID, independent of serial and port.
+    // Some USB outputs advertise an interface role instead of a product name.
+    // Recognize only the known UID shape. Keep serial and location out of labels.
     var displayName: String {
-        if name == "Primary Play Interface",
-           id.hasPrefix("AppleUSBAudioEngine:iBasso:iBasso DC-Elite:") {
-            return "iBasso DC-Elite"
+        let generic = ["primary play interface", "usb audio device", "usb audio", "usb dac"]
+        guard generic.contains(name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) else {
+            return name
         }
-        return name
+        let fields = id.split(separator: ":", omittingEmptySubsequences: false)
+        guard fields.count == 5, fields[0] == "AppleUSBAudioEngine",
+              !fields[3].isEmpty, UInt(fields[4]) != nil else { return name }
+        let vendor = fields[1].trimmingCharacters(in: .whitespacesAndNewlines)
+        let product = fields[2].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !vendor.isEmpty, !product.isEmpty, !generic.contains(product.lowercased()) else { return name }
+        return product.lowercased().hasPrefix(vendor.lowercased()) ? product : "\(vendor) \(product)"
     }
 }
 

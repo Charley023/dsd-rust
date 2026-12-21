@@ -323,3 +323,30 @@ Installed at target/gui-build/Rust in Peace.app with the signed helper SHA-256 5
 ## DC-Elite first play after relaunch · December 21, 2026
 
 The owner's fresh-launch DSD512 failure at 18:56:16 JST matches the 702-poll report from the deployed normal helper. Earlier file availability errors were separate. The [startup comparison](DC_ELITE_PLAYBACK.md#first-play-after-relaunch--december-21-1856-jst) verified identical first-play commands from both Swift versions against a scripted helper. The native acquisition code is identical. Earlier detailed traces show a redundant second interface enumeration. Its contribution to the failure is unproven. No application, USB or system change was made in this diagnostic pass.
+
+## Universal DAC experiment · December 21, 2026
+
+The owner approved testing a common native acquisition strategy and replacing the previous model-specific workarounds. This isolated macos-gui checkout starts at d5edadf. The test copy is target/Universal-DAC-Test.app in the parent project. Its signed helper SHA-256 is ba5a280b770e62cdce91b0eed66e36c3f466339f93ee1a161ed5e993f51b81b9. The normal app remains on 22ef5cb. The CLI baseline, Phase 4 archive, normal playlist store and diagnostic apps were left untouched. Both players share a bundle ID and store, so quit one before opening the other.
+
+### Changes and limits
+
+- Native USB now tries both descriptor-selected interfaces as they appear in one iterator per poll. A successful half stays open while the other retries. A missing device during polling drops a partial claim. Cancellation and timeout close partial interfaces and request handback. The existing four attempts, deadlines and open methods remain. Errors describe the last observed result per role when available. Exclusive access does not establish which process held an interface.
+- The [earlier physical traces](DC_ELITE_PLAYBACK.md#first-play-after-relaunch--december-21-1856-jst) showed a redundant lookup. Removing that lookup saves work, but exclusive access can already be unavailable at the first open. The same-output native queue handoff from 22ef5cb still avoids reacquisition on a direct switch. Stop still gives up ownership.
+- After interrupting exclusive Core Audio playback, the same target uses twice the preceding successful start duration as a settling estimate. It checks the reported owner and restored nominal rate before leaving early. Extra waiting ends after one second. This is a heuristic and may add delay or underestimate recovery. Full output validation still runs. A status 35 call that blocks for at least two seconds stops the outer retry cycle for exclusive playback. A single synchronous call can still run longer. Short busy responses retain retries. No wait is added to natural gapless transitions.
+- The picker and signal path derive labels for a small set of generic interface names from recognizable USB vendor and product fields. Custom names, unrecognized IDs and stored device identity are preserved. Transport selection, sample packing and audio data are unchanged.
+
+### Software verification
+
+Debug and release each passed 194 unit and four integration tests with locked offline dependencies. Formatting, all-target checking, Clippy with the documented needless_range_loop allowance, ./macos/build.sh, Swift playlist and state checks, standalone packaging and strict signature checks passed. The separate copy matched the built bundle. Its helper negotiated, listed outputs, reported stopped and exited cleanly without playback.
+
+Local simulations under target/review in this checkout used synthetic stereo DSF tracks and substituted device calls. These are additional experiments outside the committed suite.
+
+| Simulation | Result |
+| --- | --- |
+| Native acquisition functions with mocked IOKit calls | Nine cases passed. Both interface orders, first-control refusal, failed number read, cancellation, detach, iterator failure, persistent exclusive access and partial timeout. |
+| Swift player and Rust worker with simulated native USB | Fifteen cases passed, including repeated DSD512 switches on one claim, explicit Stop with an injected second-claim refusal, missing media, Quit and switching to DSD256 DoP. |
+| Swift player and Rust worker with simulated DSD256 DoP at 705,600 Hz | Eight cases passed. Two different IDs with 601 ms startup waited about 1,003 and 1,002 ms from release to reclaim. A fast device took about 2 ms. Short refusals recovered. One injected seven-second refusal ended after one blocked call. Automatic advance retained one stream and recorded one join. Stop and Quit cancelled the wait. |
+
+### Hardware acceptance pending
+
+No real audio was played by these checks. Compare repeated fresh first plays and explicit Stop then Play separately from direct double-clicks. Use the DC-Elite with stereo DSD512 DSF over native USB, then DSD256 DSF over DoP. Check the RU7 with DSD256 DSF over native USB. For each, record signal path, successful starts out of attempts, switch results, automatic advance and device release after Stop and Quit. Keep the normal build until physical testing supports adoption. No system configuration changes or GitHub publication.

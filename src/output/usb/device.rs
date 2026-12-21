@@ -234,8 +234,7 @@ impl Dac {
         }
         Err(last.expect("the loop runs at least once")).with_context(|| {
             format!(
-                "{}: {RACE_ATTEMPTS} re-enumerations all lost its audio interfaces to another \
-                 process",
+                "{}: USB acquisition failed after {RACE_ATTEMPTS} attempts",
                 self.name
             )
         })
@@ -274,23 +273,23 @@ impl Dac {
     /// Poll for the interfaces and open them the instant they appear.
     fn race(&self, stop: &AtomicBool) -> Result<Held> {
         let deadline = Instant::now() + RACE_TIMEOUT;
-        let mut control: Option<InterfaceRef> = None;
-        let mut streaming: Option<InterfaceRef> = None;
+        let mut pair: InterfacePair<InterfaceRef> = InterfacePair::new(
+            self.native.control_interface,
+            self.native.streaming_interface,
+        );
+        let mut iterator_error = None;
         let mut partial_device: Option<DeviceRef> = None;
         let started = Instant::now();
         let mut polls = 0_u32;
 
-        while Instant::now() < deadline
-            && !stop.load(Ordering::Acquire)
-            && !(control.is_some() && streaming.is_some())
-        {
+        while Instant::now() < deadline && !stop.load(Ordering::Acquire) {
             polls += 1;
             // SAFETY: interfaces are released below on every exit path.
             unsafe {
                 let Some(device) = find_device_interface(self.vendor, self.product) else {
                     // A partial claim belongs to the attachment that disappeared. Never
                     // pair it with the other interface of a subsequently attached DAC.
-                    for interface in [control.take(), streaming.take()].into_iter().flatten() {
+                    for interface in pair.take_open() {
                         call!(interface, USBInterfaceClose);
                         call!(interface, Release);
                     }
@@ -300,13 +299,8 @@ impl Dac {
                     std::thread::sleep(RACE_POLL);
                     continue;
                 };
-                if control.is_none() {
-                    control = open_interface(device, self.native.control_interface);
-                }
-                if streaming.is_none() {
-                    streaming = open_interface(device, self.native.streaming_interface);
-                }
-                if let (Some(control), Some(streaming)) = (control, streaming) {
+                iterator_error = open_interfaces(device, &mut pair).err();
+                if let [Some(control), Some(streaming)] = pair.open {
                     debug!(
                         "{}: won the race in {polls} polls over {:.1} ms",
                         self.name,
@@ -317,7 +311,7 @@ impl Dac {
                     }
                     return Ok(Held::claim(device, control, streaming, self, polls));
                 }
-                if partial_device.is_none() && (control.is_some() || streaming.is_some()) {
+                if partial_device.is_none() && pair.open.iter().any(Option::is_some) {
                     partial_device = Some(device);
                 } else {
                     call!(device, Release);
@@ -328,7 +322,7 @@ impl Dac {
 
         // SAFETY: close whatever half we won so the daemon can have the device back.
         unsafe {
-            for interface in [control, streaming].into_iter().flatten() {
+            for interface in pair.take_open() {
                 call!(interface, USBInterfaceClose);
                 call!(interface, Release);
             }
@@ -339,9 +333,14 @@ impl Dac {
             }
         }
         crate::player::check_cancelled(stop)?;
+        if let Some(code) = iterator_error {
+            bail!("USB interface enumeration failed (0x{code:08x})");
+        }
         bail!(
-            "still held after {:.1} s and {polls} polls",
-            started.elapsed().as_secs_f64()
+            "last attempt {:.1} s, {polls} polls: control {}, streaming {}",
+            started.elapsed().as_secs_f64(),
+            pair.outcome(0),
+            pair.outcome(1)
         )
     }
 }
@@ -774,55 +773,107 @@ unsafe fn find_device_interface(vendor: u16, product: u16) -> Option<DeviceRef> 
     }
 }
 
-/// Open one interface of a device by its interface number, if it is free right now.
-unsafe fn open_interface(device: DeviceRef, want: u8) -> Option<InterfaceRef> {
+/// Slots are always [control, streaming], regardless of USB enumeration order.
+/// Keep a successful half through later polls on the same attachment.
+struct InterfacePair<T> {
+    numbers: [u8; 2],
+    open: [Option<T>; 2],
+    last: [Option<sys::IOReturn>; 2],
+}
+
+impl<T> InterfacePair<T> {
+    fn new(control: u8, streaming: u8) -> Self {
+        Self {
+            numbers: [control, streaming],
+            open: [None, None],
+            last: [None, None],
+        }
+    }
+
+    /// The caller keeps ownership of the interface unless this returns true.
+    fn try_open(&mut self, number: u8, interface: T, open: impl FnOnce() -> sys::IOReturn) -> bool {
+        let Some(slot) = self.numbers.iter().position(|&n| n == number) else {
+            return false;
+        };
+        if self.open[slot].is_some() {
+            return false;
+        }
+        let code = open();
+        self.last[slot] = Some(code);
+        if code != sys::kIOReturnSuccess as sys::IOReturn {
+            return false;
+        }
+        self.open[slot] = Some(interface);
+        true
+    }
+
+    fn take_open(&mut self) -> impl Iterator<Item = T> {
+        std::mem::take(&mut self.open).into_iter().flatten()
+    }
+
+    fn outcome(&self, slot: usize) -> String {
+        match self.last[slot] {
+            None => "never reached open".into(),
+            Some(0) => "opened then released".into(),
+            // kIOReturnExclusiveAccess does not identify the current owner.
+            Some(code) if code as u32 == 0xe00002c5 => {
+                format!("exclusive access denied (0x{code:08x})")
+            }
+            Some(code) => format!("open failed (0x{code:08x})"),
+        }
+    }
+}
+
+/// Try both roles in one enumeration. Never reopen a held role or infer an
+/// interface number when GetInterfaceNumber fails.
+unsafe fn open_interfaces(
+    device: DeviceRef,
+    pair: &mut InterfacePair<InterfaceRef>,
+) -> Result<(), sys::IOReturn> {
     let mut request = sys::IOUSBFindInterfaceRequest {
         bInterfaceClass: sys::kIOUSBFindInterfaceDontCare as u16,
         bInterfaceSubClass: sys::kIOUSBFindInterfaceDontCare as u16,
         bInterfaceProtocol: sys::kIOUSBFindInterfaceDontCare as u16,
         bAlternateSetting: sys::kIOUSBFindInterfaceDontCare as u16,
     };
-    // SAFETY: every intermediate object is released on all paths.
+    // SAFETY: each node and the iterator are released here. Only successfully
+    // opened interfaces transfer to the pair for handback or use by Held.
     unsafe {
         let mut iterator: sys::io_iterator_t = 0;
-        if call!(
+        let status = call!(
             device,
             CreateInterfaceIterator,
             &raw mut request,
             &raw mut iterator
-        ) != sys::kIOReturnSuccess as sys::IOReturn
-        {
-            return None;
+        );
+        if status != sys::kIOReturnSuccess as sys::IOReturn {
+            return Err(status);
         }
-        let mut opened = None;
-        loop {
+        while pair.open.iter().any(Option::is_none) {
             let node = sys::IOIteratorNext(iterator);
             if node == 0 {
                 break;
             }
-            if opened.is_none()
-                && let Some(interface) = interface_interface(node)
-            {
+            if let Some(interface) = interface_interface(node) {
                 let mut number = 0_u8;
-                call!(interface, GetInterfaceNumber, &raw mut number);
-                if number == want {
-                    let mut result = call!(interface, USBInterfaceOpen);
-                    if result != sys::kIOReturnSuccess as sys::IOReturn {
-                        result = call!(interface, USBInterfaceOpenSeize);
-                    }
-                    if result == sys::kIOReturnSuccess as sys::IOReturn {
-                        opened = Some(interface);
-                    } else {
-                        call!(interface, Release);
-                    }
-                } else {
+                let status = call!(interface, GetInterfaceNumber, &raw mut number);
+                let kept = status == sys::kIOReturnSuccess as sys::IOReturn
+                    && pair.try_open(number, interface, || {
+                        let result = call!(interface, USBInterfaceOpen);
+                        if result == sys::kIOReturnSuccess as sys::IOReturn {
+                            result
+                        } else {
+                            call!(interface, USBInterfaceOpenSeize)
+                        }
+                    });
+                if !kept {
                     call!(interface, Release);
                 }
             }
             sys::IOObjectRelease(node);
         }
         sys::IOObjectRelease(iterator);
-        opened
+        Ok(())
     }
 }
 
@@ -964,6 +1015,43 @@ fn parse_clock_ranges(report: &[u8]) -> Vec<u32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_roles_are_selected_by_descriptor_in_either_order() {
+        for order in [[7, 2], [2, 7]] {
+            let mut pair = super::InterfacePair::new(7, 2);
+            assert!(!pair.try_open(0, 0, || panic!("unrelated interface")));
+            for n in order {
+                assert!(pair.try_open(n, n, || 0));
+                assert!(!pair.try_open(n, n, || panic!("duplicate interface")));
+            }
+            assert_eq!(pair.open, [Some(7), Some(2)]);
+            assert_eq!(pair.take_open().collect::<Vec<_>>(), [7, 2]);
+            assert_eq!(pair.take_open().count(), 0);
+        }
+    }
+
+    #[test]
+    fn failed_control_does_not_discard_streaming_and_only_missing_role_retries() {
+        let mut pair = super::InterfacePair::new(0, 1);
+        assert!(!pair.try_open(0, 10, || 0xe00002c5u32 as i32));
+        assert!(pair.try_open(1, 11, || 0));
+        assert_eq!(pair.outcome(0), "exclusive access denied (0xe00002c5)");
+        assert!(!pair.try_open(1, 12, || panic!("streaming already open")));
+        assert!(pair.try_open(0, 13, || 0));
+        assert_eq!(pair.open, [Some(13), Some(11)]);
+    }
+
+    #[test]
+    fn disconnect_clears_a_partial_claim_before_another_attachment() {
+        let mut pair = super::InterfacePair::new(0, 1);
+        assert!(pair.try_open(0, 10, || 0));
+        assert_eq!(pair.take_open().collect::<Vec<_>>(), [10]);
+        assert!(pair.try_open(1, 21, || 0));
+        assert_eq!(pair.open, [None, Some(21)]);
+        assert!(pair.try_open(0, 20, || 0));
+        assert_eq!(pair.open, [Some(20), Some(21)]);
+    }
+
     use crate::output::usb::device::{names_match, parse_clock_ranges};
 
     #[test]

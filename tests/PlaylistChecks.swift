@@ -255,9 +255,17 @@ struct PlaylistChecks {
         let other = "AppleUSBAudioEngine:Other:Other DAC:example:1"
         let dac = OutputDevice(id: uid, name: generic)
         precondition(dac.displayName == "iBasso DC-Elite" && dac.id == uid && dac.name == generic)
-        precondition(OutputDevice(id: other, name: generic).displayName == generic)
+        precondition(OutputDevice(id: other, name: generic).displayName == "Other DAC")
         precondition(OutputDevice(id: "AppleUSBAudioEngine:iBasso:iBasso DC-Elite Pro:x:1",
-                                  name: generic).displayName == generic)
+                                  name: generic).displayName == "iBasso DC-Elite Pro")
+        precondition(OutputDevice(id: "AppleUSBAudioEngine:Acme:Studio 2:port:3",
+                                  name: " USB Audio Device ").displayName == "Acme Studio 2")
+        for invalid in ["other:Acme:Studio:port:1", "AppleUSBAudioEngine:Acme::port:1",
+                        "AppleUSBAudioEngine:Acme:Studio:port", "AppleUSBAudioEngine:Acme:Studio:port:x",
+                        "AppleUSBAudioEngine:Acme:Primary Play Interface:port:1",
+                        "AppleUSBAudioEngine:Acme:Studio:port:extra:1"] {
+            precondition(OutputDevice(id: invalid, name: generic).displayName == generic)
+        }
         precondition(OutputDevice(id: uid, name: "My DAC").displayName == "My DAC")
         precondition(OutputDevice(id: "ru7", name: "Cayin RU7 Playback").displayName == "Cayin RU7 Playback")
 
@@ -267,7 +275,7 @@ struct PlaylistChecks {
         let live = SignalPath(stream: stream, cue: false)
         precondition(live.destination == dac.displayName && live.stages.last!.1.hasPrefix("iBasso DC-Elite · DoP"))
         stream.detail = ["requested_uid": other, "device": generic]
-        precondition(SignalPath(stream: stream, cue: false).destination == generic)
+        precondition(SignalPath(stream: stream, cue: false).destination == "Other DAC")
         stream.detail["requested_uid"] = uid
         precondition(SignalPath(stream: stream, cue: false).destination == dac.displayName)
         precondition(stream.device == generic && stream.detail["device"] == generic)
