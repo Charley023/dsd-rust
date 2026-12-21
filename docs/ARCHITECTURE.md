@@ -56,13 +56,17 @@ Native output schedules 32 consecutive four-millisecond transfers, covering 128 
 
 The single feedback read checks the bus clock before submission and can move to a future frame because it carries only rate information. Audio always uses consecutive bus frames. If the controller rejects an expired audio request with `kIOReturnIsoTooOld`, the engine stops immediately. A later start requires explicit user action. At failure, the helper records the next output frame, sampled bus frame when available, last interval between output completions, configured window and feedback counts.
 
+### Native USB acquisition
+
+An explicit native playback action arms a temporary notification listener for interface publication before re-enumeration. It wakes the worker, which also checks on a timer. The worker matches the USB vendor, product and physical location and scans child interfaces of the current registry entry. It verifies descriptor roles and keeps a partial claim within that registry generation. If a role has no open result after 100 ms, the worker can use the USB interface iterator. The four acquisition attempts remain bounded. Stop and Quit release the claim. Compatible same-output native playlist switches can reuse it.
+
 ## Automatic diagnostic reports
 
 `src/diagnostics.rs` serves the desktop helper, CLI Play and TUI. The control thread records opening and stopped state, samples progress in memory and replaces a private recovery file at track or pause changes and about every five seconds during playback. The render and USB completion paths perform no routine logging or disk writes. Accumulating underruns produce one report per burst, with a second of stable playback separating bursts. Failure reports include the available context, error chain and up to 8 KiB of recent tracing output. Rust panics also capture a backtrace. Diagnostic failures are best effort and do not change playback decisions.
 
 The helper receives the app PID and macOS version through its environment. Managed EOF without QUIT records a lost app connection. Swift saves helper launch errors and captures the last snapshot when the helper dies by signal. If both processes disappear, the next player launch promotes orphaned snapshots to unexpected-exit reports after checking for live PIDs. Such reports identify the last observed state, which may precede the failure. They cannot distinguish a crash from a forced exit. Orderly exit removes the pending file.
 
-The default directory is `~/Library/Logs/DSD Player/`. Reports use owner-only permissions and stay local. Rust prunes to 30 reports at startup and after writing an event. The test suites override the directory with `DSD_PLAYER_LOG_DIR` to isolate synthetic failures.
+The default directory is `~/Library/Logs/DSD Player/`. Reports use owner-only permissions and stay local. Rust prunes ordinary `DSD-*.log` reports to 30 at startup and after writing an event. Separate `USB-Events-*.log` files record native acquisition timings and device identifiers without track names or USB serial numbers. Failed attempts are saved after the claim ends. Successful claims are normally flushed on Stop or Quit. The 30-report limit does not cover these traces. The test suites override the directory with `DSD_PLAYER_LOG_DIR` to isolate synthetic failures.
 
 ## Metadata and album artwork
 

@@ -163,7 +163,45 @@ pub fn start(mode: &str) {
     }));
 }
 
+// Successful claims stay in memory until Stop or Quit. Never delay native
+// stream startup with a file write. Failures are saved as soon as cleanup ends.
+static NATIVE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub fn native_trace(text: String, acquired: bool) {
+    if acquired {
+        let mut pending = NATIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.len() == 8 {
+            pending.remove(0);
+        }
+        pending.push(text);
+    } else {
+        save_native(&text);
+    }
+}
+
+fn save_native(text: &str) {
+    let Some(session) = SESSION.get() else { return };
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let name = format!(
+        "USB-Events-{}-{}-{}.log",
+        timestamp(),
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    if let Err(error) = write_private(&session.directory.join(name), text.as_bytes()) {
+        eprintln!("Could not save native trace: {error}");
+    }
+}
+
+fn flush_native() {
+    let pending = std::mem::take(&mut *NATIVE.lock().unwrap_or_else(|e| e.into_inner()));
+    for text in pending {
+        save_native(&text);
+    }
+}
+
 pub fn finish() {
+    flush_native();
     if let Some(session) = SESSION.get() {
         let _ = fs::remove_file(&session.pending);
     }
@@ -236,6 +274,7 @@ pub fn opening(track: &TrackRef, index: usize, device: &str) {
 }
 
 pub fn stopped() {
+    flush_native();
     if let Some(session) = SESSION.get()
         && let Ok(mut state) = session.state.lock()
         && state.active
@@ -305,6 +344,7 @@ pub fn output_error(message: String) {
 }
 
 pub fn report(kind: &str, reason: &str) {
+    flush_native();
     let Some(session) = SESSION.get() else { return };
     let context = session
         .state

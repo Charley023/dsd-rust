@@ -544,6 +544,10 @@ impl Output {
         self.running = false;
     }
 
+    pub fn original_rate(&self) -> f64 {
+        self.original_rate
+    }
+
     pub fn is_exclusive(&self) -> bool {
         self.hogged
     }

@@ -1,5 +1,15 @@
 # Development status
 
+## Current local release · December 21, 2026
+
+The owner approved the USB Events build for daily use on both DACs. Launch `target/gui-build/Rust in Peace.app`. The installed bundle contains the exact tested executables from `098f569` and retains the previous app directory, bundle identifier, playlist store and preferences. The matching code is in the main project. Restore the combined macos-gui source history from `local-checkpoints/rust-in-peace.bundle`. Paths to previous test apps and temporary checkouts in the session notes below are historical.
+
+- Swift executable SHA-256 `7260404851ca3f9b453fbf3d681341b638b7a14687953ce10542499c932ae8b8`.
+- Rust helper SHA-256 `9a5a3fef306a46f2224e92543a01ca05d0b49cc8704ac4e3893033e4d572a9e4`.
+- The clean source build passed formatting, checking, Clippy with the documented DST exception, 197 unit and four integration tests in each of debug and release, Swift tests and standalone packaging. The locally rebuilt executables had different hashes. The installation uses the tested binaries, verified against the entire signed candidate. The installed copy passed the Swift tests, standalone checks, signing and idle helper lifecycle. No new playback was initiated during promotion.
+- Standalone test apps, temporary builds, simulations, generated test fixtures and diagnostic-only bundles are retired. Retain the Phase 4 checkpoint, baseline CLI, recovery archives, source tests and normal app data. Access restrictions prevent removing test-only preferences and old traces under the user's Library. The production copy keeps the approved build's local USB timing reports.
+- The listener's two-device switching results and five first-attempt USB claims are recorded below. The separate RU7 DSD256 scheduling miss remains open. DSD512 on that unit is an observation outside its published specification. No USB scheduling, data conversion or audio changes were made during promotion.
+
 ## Session 1 · December 9, 2026
 
 The source checkout is on `macos-gui`, based on `1701fd0`. At the start of this session, the branch contained the previous uncommitted SwiftUI app, Rust bridge, shared playback worker, DAC-release regression fix, and saved manual playlists. The checkpoint captures that foundation and Session 1 as one local commit.
@@ -324,6 +334,33 @@ Installed at target/gui-build/Rust in Peace.app with the signed helper SHA-256 5
 
 The owner's fresh-launch DSD512 failure at 18:56:16 JST matches the 702-poll report from the deployed normal helper. Earlier file availability errors were separate. The [startup comparison](DC_ELITE_PLAYBACK.md#first-play-after-relaunch--december-21-1856-jst) verified identical first-play commands from both Swift versions against a scripted helper. The native acquisition code is identical. Earlier detailed traces show a redundant second interface enumeration. Its contribution to the failure is unproven. No application, USB or system change was made in this diagnostic pass.
 
+## Universal DAC experiment · December 21, 2026
+
+The owner approved testing a common native acquisition strategy and replacing the previous model-specific workarounds. This isolated macos-gui checkout starts at d5edadf. The test copy is target/Universal-DAC-Test.app in the parent project. Its signed helper SHA-256 is ba5a280b770e62cdce91b0eed66e36c3f466339f93ee1a161ed5e993f51b81b9. The normal app remains on 22ef5cb. The CLI baseline, Phase 4 archive, normal playlist store and diagnostic apps were left untouched. Both players share a bundle ID and store, so quit one before opening the other.
+
+### Changes and limits
+
+- Native USB now tries both descriptor-selected interfaces as they appear in one iterator per poll. A successful half stays open while the other retries. A missing device during polling drops a partial claim. Cancellation and timeout close partial interfaces and request handback. The existing four attempts, deadlines and open methods remain. Errors describe the last observed result per role when available. Exclusive access does not establish which process held an interface.
+- The [earlier physical traces](DC_ELITE_PLAYBACK.md#first-play-after-relaunch--december-21-1856-jst) showed a redundant lookup. Removing that lookup saves work, but exclusive access can already be unavailable at the first open. The same-output native queue handoff from 22ef5cb still avoids reacquisition on a direct switch. Stop still gives up ownership.
+- After interrupting exclusive Core Audio playback, the same target uses twice the preceding successful start duration as a settling estimate. It checks the reported owner and restored nominal rate before leaving early. Extra waiting ends after one second. This is a heuristic and may add delay or underestimate recovery. Full output validation still runs. A status 35 call that blocks for at least two seconds stops the outer retry cycle for exclusive playback. A single synchronous call can still run longer. Short busy responses retain retries. No wait is added to natural gapless transitions.
+- The picker and signal path derive labels for a small set of generic interface names from recognizable USB vendor and product fields. Custom names, unrecognized IDs and stored device identity are preserved. Transport selection, sample packing and audio data are unchanged.
+
+### Software verification
+
+Debug and release each passed 194 unit and four integration tests with locked offline dependencies. Formatting, all-target checking, Clippy with the documented needless_range_loop allowance, ./macos/build.sh, Swift playlist and state checks, standalone packaging and strict signature checks passed. The separate copy matched the built bundle. Its helper negotiated, listed outputs, reported stopped and exited cleanly without playback.
+
+Local simulations under target/review in this checkout used synthetic stereo DSF tracks and substituted device calls. These are additional experiments outside the committed suite.
+
+| Simulation | Result |
+| --- | --- |
+| Native acquisition functions with mocked IOKit calls | Nine cases passed. Both interface orders, first-control refusal, failed number read, cancellation, detach, iterator failure, persistent exclusive access and partial timeout. |
+| Swift player and Rust worker with simulated native USB | Fifteen cases passed, including repeated DSD512 switches on one claim, explicit Stop with an injected second-claim refusal, missing media, Quit and switching to DSD256 DoP. |
+| Swift player and Rust worker with simulated DSD256 DoP at 705,600 Hz | Eight cases passed. Two different IDs with 601 ms startup waited about 1,003 and 1,002 ms from release to reclaim. A fast device took about 2 ms. Short refusals recovered. One injected seven-second refusal ended after one blocked call. Automatic advance retained one stream and recorded one join. Stop and Quit cancelled the wait. |
+
+### Hardware acceptance pending
+
+No real audio was played by these checks. Compare repeated fresh first plays and explicit Stop then Play separately from direct double-clicks. Use the DC-Elite with stereo DSD512 DSF over native USB, then DSD256 DSF over DoP. Check the RU7 with DSD256 DSF over native USB. For each, record signal path, successful starts out of attempts, switch results, automatic advance and device release after Stop and Quit. Keep the normal build until physical testing supports adoption. No system configuration changes or GitHub publication.
+
 ## Universal DAC test copy · December 21, 2026
 
 The separate target/Universal-DAC-Test.app is from macos-gui checkpoint f0df86e in target/universal-dac, archived in local-checkpoints/universal-dac-test.bundle. See that checkout's docs/DEVELOPMENT_STATUS.md for the implementation, measurements, limits and hardware checklist. The changes cover single-pass native interface acquisition, adaptive exclusive Core Audio restart timing, bounded busy retries and generic USB display names. The normal app and production sources are unchanged. Quit the normal player first because the test build uses the same playlist store and bundle identifier.
@@ -333,6 +370,30 @@ Debug and release each passed 194 unit tests and four integration tests. Build, 
 ## Universal test hardware feedback · December 21, 2026
 
 The listener reports working DC-Elite DSD256 DoP. [Five DC-Elite DSD512 failures](DC_ELITE_PLAYBACK.md#universal-test-results--december-21-19141916-jst) on stereo Chopin DSF recordings across two test helpers ended before native streaming. Both interface roles last reported 0xe00002c5, including the screenshot's 649-poll window. The single-pass experiment did not resolve first acquisition. A read-only registry check identified the current hub path and both interfaces without acquiring the DAC. Compare direct USB starts using the same test build. Leave the normal app unchanged pending further evidence. Documentation only, no playback or suite rerun.
+
+## USB interface publication experiment · December 21, 2026
+
+Isolated macos-gui checkout under target/usb-events, based on f0df86e. The standalone test copy is target/USB-Events-Test.app in the parent workspace. Its signed helper SHA-256 is 9a5a3fef306a46f2224e92543a01ca05d0b49cc8704ac4e3893033e4d572a9e4. The owner's DC-Elite DSD256 DoP result and six native DSD512 opening failures through 19:22:54 JST belong to the previous experiment. The last one used helper 24150 and recorded 741 polls in the final window. Failure reports do not supply a success rate.
+
+### Experiment
+
+- On an explicit native playback request, register for first publication of USB host interfaces before each re-enumeration. The callback only drains and rearms the iterator. The worker wakes on a notification or a 500 microsecond timer, and falls back to timed checks if registration fails. Drop the private run-loop source, iterator and port on every exit. Idle startup and DoP do not register the listener.
+- Match the selected vendor, product and USB location. Enumerate the selected parent's children directly, check the registry number when available and confirm the plug-in number against the audio descriptors before opening. Retain a successful role and retry the missing one. A changed parent registry ID invalidates any partial claim. Reuse the parent device reference within a generation for handback. If location is unavailable, fail before requesting a reset. Moving ports during an attempt requires a new playback request.
+- After 100 ms in an attempt, use the previous USB interface iterator if either role has no open result. Preserve four attempts, the 1.5 s window per attempt, existing open methods, cancellation and handback. No DAC-specific selection, system settings, payload, transport, queue, DoP or UI changes.
+- USB-Events-*.log in the existing private log directory records VID, PID, location, DSD rate and descriptor roles without serial numbers, titles or paths. Times are microseconds since the claim began. Each attempt groups observations by role, operation and status, retaining first and last observation times, count and any dropped rows. Subtract reset_return when comparing attempts. A publication_wake is a source wake, potentially from another USB interface. visible is the worker's observation of a numbered node, not the instant the kernel published it. Compare open_begin, open, open_seize, both_open and any fallback or partial handback. Acquisition success does not establish clock lock or playback.
+- Failed claims save after cleanup. Successful reports stay in memory until Stop, failure reporting or normal Quit. Use Stop between trials to flush and reacquire. This diagnostic build can accumulate private reports. Keep it separate from the normal app.
+
+### Checks
+
+Debug and release each passed 197 unit and four bridge tests. Locked offline builds, formatting, all-target check, Clippy with the documented DST allowance, ./macos/build.sh, Swift checks, standalone copy, system linkage, plist and strict signature checks passed. The final copy matched the built app and the actual packaged helper negotiated, enumerated outputs, reported stopped and quit without an acquisition trace. Earlier helper and baseline hashes matched. The Phase 4 zip passed its integrity check.
+
+Additional local checks in target/review used substituted hardware calls. Twelve acquisition cases passed, including both orders, partial retries, failed number read, cancellation, registry generation replacement, enumeration failure, persistent exclusive denial, partial timeout, delayed fallback, inconsistent interface number and no listener. Fifteen Swift/worker native playback cases and eight DoP cases passed with synthetic stereo DSFs. A separate diagnostic lifecycle check verified immediate failure reports and deferred writes at Stop, error and Quit with mode 0600. These simulations do not measure the physical outcome.
+
+A read-only probe of the attached DC-Elite used the new parent lookup and child enumeration without opening a device. It rejected a mismatched port and product and observed interface numbers 0, 1 and 2 in 100 of 100 runs. Median 218 microseconds, 95th percentile 256 microseconds. Notification registration, initial drain and teardown also passed. This was an already registered device. Live publication delivery, open timing, actual audio, hardware release and reliability remain unverified.
+
+### Hardware handoff
+
+Quit other copies before using this one because they share preferences, logs and playlists. Keep the existing hub and port for the first comparison. Try the same stereo DSD512 Chopin DSF on the DC-Elite, verify native DSD at 705,600 frames/s, then Stop. A failed first start is sufficient to inspect the trace. Otherwise repeat until ten consecutive independent starts succeed. Test playlist double-click while playing separately, followed by Stop and Quit. Confirm DC-Elite DSD256 DoP at 705,600 Hz and RU7 DSD256 native at 352,800 frames/s, including switching and release. No deployment to the normal app pending physical results.
 
 ## USB publication test build · December 21, 2026
 
