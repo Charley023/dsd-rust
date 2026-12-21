@@ -6,6 +6,16 @@ import UniformTypeIdentifiers
 struct OutputDevice: Identifiable, Equatable {
     let id: String
     let name: String
+
+    // This interface label is shared by unrelated DACs. Match the vendor and
+    // product fields of the Core Audio UID, independent of serial and port.
+    var displayName: String {
+        if name == "Primary Play Interface",
+           id.hasPrefix("AppleUSBAudioEngine:iBasso:iBasso DC-Elite:") {
+            return "iBasso DC-Elite"
+        }
+        return name
+    }
 }
 
 struct Transport {
@@ -15,6 +25,7 @@ struct Transport {
     var duration = 0.0
     var format = ""
     var device = ""
+    var outputUID = ""
     var carrier = ""
     var rate = 0
     var sampleEncoding = ""
@@ -768,7 +779,8 @@ final class Player: ObservableObject {
         let wasActive = transport.active
         let wasNative = transport.carrier == "native DSD"
         transport = Transport(state: fields[1], index: index, elapsed: elapsed, duration: duration,
-                              format: fields[5], device: fields[6], carrier: fields[7], rate: rate,
+                              format: fields[5], device: fields[6], outputUID: playbackOutput,
+                              carrier: fields[7], rate: rate,
                               sampleEncoding: fields[10], warning: fields[11],
                               detail: SignalPath.details(fields))
         if wasNative && !transport.active {

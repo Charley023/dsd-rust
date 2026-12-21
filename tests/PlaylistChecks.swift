@@ -217,6 +217,7 @@ struct PlaylistChecks {
         precondition(failed == nil && launchLogs.contains { $0.hasSuffix("-launch.log") })
         try await checkColdResume(in: folder)
         try checkArtworkAndAlbumOrder(in: folder)
+        checkOutputNames()
         try checkSampleRateLabels()
         print("Playlist, artwork, playback-state and crash log checks passed")
     }
@@ -246,6 +247,30 @@ struct PlaylistChecks {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         throw BridgeError.message("The terminated helper did not leave a report.")
+    }
+
+    private static func checkOutputNames() {
+        let generic = "Primary Play Interface"
+        let uid = "AppleUSBAudioEngine:iBasso:iBasso DC-Elite:example:1"
+        let other = "AppleUSBAudioEngine:Other:Other DAC:example:1"
+        let dac = OutputDevice(id: uid, name: generic)
+        precondition(dac.displayName == "iBasso DC-Elite" && dac.id == uid && dac.name == generic)
+        precondition(OutputDevice(id: other, name: generic).displayName == generic)
+        precondition(OutputDevice(id: "AppleUSBAudioEngine:iBasso:iBasso DC-Elite Pro:x:1",
+                                  name: generic).displayName == generic)
+        precondition(OutputDevice(id: uid, name: "My DAC").displayName == "My DAC")
+        precondition(OutputDevice(id: "ru7", name: "Cayin RU7 Playback").displayName == "Cayin RU7 Playback")
+
+        // Plain STATUS uses the UID captured at START. A detailed worker
+        // snapshot takes precedence and still carries the raw interface name.
+        var stream = Transport(state: "playing", device: generic, outputUID: uid, carrier: "DoP", rate: 705600)
+        let live = SignalPath(stream: stream, cue: false)
+        precondition(live.destination == dac.displayName && live.stages.last!.1.hasPrefix("iBasso DC-Elite · DoP"))
+        stream.detail = ["requested_uid": other, "device": generic]
+        precondition(SignalPath(stream: stream, cue: false).destination == generic)
+        stream.detail["requested_uid"] = uid
+        precondition(SignalPath(stream: stream, cue: false).destination == dac.displayName)
+        precondition(stream.device == generic && stream.detail["device"] == generic)
     }
 
     private static func checkSampleRateLabels() throws {

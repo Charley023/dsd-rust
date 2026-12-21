@@ -77,6 +77,10 @@ struct SignalPath {
         let mixing = data["mixing_disabled"] == "true" ? "Mixing switch off" : "Mixing switch unconfirmed"
         return "Exclusive access  " + flag("exclusive") + " · " + mixing
     }
+    var destination: String {
+        // The next selected output can differ from the one that started this stream.
+        OutputDevice(id: data["requested_uid"] ?? stream.outputUID, name: stream.device).displayName
+    }
     var stages: [(String, String)] {
         let source = (cue ? "CUE → " : "") + value("source_container")
         let depth = value("source_bits", "-bit") + " " + value("source_encoding")
@@ -89,7 +93,7 @@ struct SignalPath {
             ("02   Rust playback engine", normalize + "Channels interleaved in source order. No resampling, DSD ↔ PCM conversion, DSP, software volume or downmix."),
             ("03   Transport encoding", "\(mode) · \(rate) \(stream.carrier == "native DSD" ? "word rate" : "frame rate")\n\(packing) · \(word) · \(value("output_channels", " ch"))"),
             ("04   Output interface", "\(link) · \(access)"),
-            ("05   Hardware destination", "\(stream.device) · \(stream.carrier) · \(rate)")
+            ("05   Hardware destination", "\(destination) · \(stream.carrier) · \(rate)")
         ]
     }
 
@@ -116,14 +120,14 @@ struct SignalPanel: View {
     @ObservedObject var player: Player
     @AppStorage("showSignalPath") private var savedDisclosure = false
     private var preference: String {
-        player.devices.first { $0.id == player.selectedDevice }?.name ?? "No output selected"
+        player.devices.first { $0.id == player.selectedDevice }?.displayName ?? "No output selected"
     }
 
     var body: some View {
         let stream = player.transport
         let live = stream.active && !player.starting
         let path = SignalPath(stream: stream, cue: player.playingRecording?.fallbackFileType == "CUE")
-        let summary = live ? [stream.format, stream.carrier, "\(stream.rate) Hz", stream.device].joined(separator: "  ·  ") : "Selected  ·  " + preference
+        let summary = live ? [stream.format, stream.carrier, "\(stream.rate) Hz", path.destination].joined(separator: "  ·  ") : "Selected  ·  " + preference
         VStack(spacing: 8) {
             Button { player.inspectorOpen.toggle() } label: {
                 HStack(spacing: 12) {

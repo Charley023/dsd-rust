@@ -139,7 +139,7 @@ struct PlayerWindow: View {
                     if !player.selectedDevice.isEmpty && !player.hasOutput {
                         Text("Saved output unavailable").tag(player.selectedDevice)
                     }
-                    ForEach(player.devices) { Text($0.name).tag($0.id) }
+                    ForEach(player.devices) { Text($0.displayName).tag($0.id) }
                 }
                 .frame(maxWidth: 345)
                 .disabled(active)
