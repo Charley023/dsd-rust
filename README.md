@@ -1,362 +1,188 @@
-<img src="macos/branding/Wordmark.png" width="600" alt="Rust in Peace — Bit-perfect. World imperfect.">
+<h1><img src="macos/branding/Wordmark.png" width="600" alt="Rust in Peace — Bit-perfect. World imperfect."></h1>
 
-**Rust in Peace** is a minimalist, album-oriented native DSD music player for macOS built on the `dsd-rust` command-line player.
-It sends DSD to the DAC natively or through DSD over PCM (DoP) 1.1 and plays PCM at
-the recording's original sample rate and bit depth. Exclusive playback preserves the
-original samples without resampling, mixing or attenuation.
+**Rust in Peace** is a native macOS player for local DSD and FLAC collections.
+It grew out of a love of classical music. You can put a multi-disc recording in
+order, listen across movement boundaries without added gaps, and check what
+reaches the DAC interface, all in one window.
 
-It reads DSF, DSDIFF, FLAC, and SACD disc images, and splits a file that holds a whole
-side into tracks where a cue sheet sits beside it.
+**Built on [dsd-rust](https://github.com/xenide/dsd-rust) by A.L.**
+This fork builds on the original player’s file readers, lossless decoders, DSD
+packing, and Core Audio and USB output. The SwiftUI app bundles the Rust player
+and shares its playback engine with the command-line and terminal interfaces.
 
 ## macOS desktop player
 
-Build the local SwiftUI app from this checkout with `./macos/build.sh`. Open
-`target/gui-build/Rust in Peace.app` in Finder. The app bundles its own Rust helper.
-All GUI build products go under `target/gui-build`, separate from the CLI in `target/release`.
+The desktop app lives on the **`macos-gui` branch**. To build it, use a Mac with
+Xcode, the macOS SDK, and a current stable Rust toolchain with Cargo.
+The app targets macOS 13 or later and builds for the architecture of your Mac.
 
-For local installation, copy the whole **Rust in Peace.app** into Applications. The app is
-ad hoc signed for local use. Keep the helper and resources inside the bundle. The built app
-needs no checkout, Rust toolchain or separate command-line installation. To update, quit the
-running app, rebuild with the same command and replace only the app bundle. Run
-`tests/check-standalone.sh` after rebuilding to check a separate copy.
-
-Upgrading from DSD Player? Quit the old app before opening Rust in Peace. Both use the
-same playlists, playback preferences and diagnostic folders. The app menu includes
-**About Rust in Peace**. See [The Analogue Within](docs/BRANDING.md) for the artwork and design notes.
-
-Use the menu beside the playlist name to create, rename, or delete a playlist. Drag files
-from Finder into the window, or choose **Add files…**. Each import appends to the selected
-playlist. Cue sheets and SACD images expand into individual tracks. **Add folder…** imports
-supported recordings directly inside the folder you choose, in filename order.
-
-Finder → Open With → Rust in Peace adds supported files to the selected playlist without
-starting playback. The app registers as an alternate viewer. Only SACD images are supported
-among ISO files. The normal cue and disc track expansion rules apply.
-
-Select a track, Command-click for individual selections, or Shift-click for a range.
-Use the arrows beneath the list to reorder the selection. Delete and the minus button remove
-selected entries from the playlist and keep the audio files on disk. Right-click to remove,
-copy to another playlist, play next, or add to the queue. Edits save automatically.
-
-The arrow button to the right of the playlist menu collapses every album in the current
-playlist. When all are collapsed, it expands them. Click a chevron for one album.
-Drag an album title and release at the insertion line to move the whole album.
-Both expanded and collapsed albums keep their track order. Hold near the top or
-bottom of the playlist to scroll. Press Escape or release outside the list to cancel.
-Double-click an album title to replace the queue with that album in playlist order
-and start its first track. This also works when the album is collapsed.
-
-Double-click a track to play from that point in the album as a separate queue. Starting
-with the transport Play button links the queue to the playlist. Removing the playing
-entry from a linked playlist stops playback. Other playlists can be edited independently.
-
-**Output** automatically selects a newly connected audio output. If the selected device
-disappears, the player selects the macOS default output. During playback, **Next output**
-shows a new choice for the next explicit playback start. **Device** shows the current stream.
-Connecting a device leaves idle playback stopped.
-
-Choose the DAC under **Output**, select a track, and press **Play**. Space pauses or
-resumes the current track. The arrows select tracks while stopped and skip tracks
-during playback. The five-second buttons seek within the current recording.
-
-Click the summary above the scrubber or press **⌘I** to expand the
-[signal path](docs/SIGNAL_PATH.md). It separates the recording from the active transport,
-output and DAC. Expand **Engineering diagnostics** for stream identity, buffering, joins
-and available USB measurements. For example, stereo native DSD256 on a Cayin RU7
-can show a source rate of 11.2896 MHz and a USB frame rate of 352800 Hz. Stop releases
-the output. Consecutive compatible tracks share a stream, including native DSD and DoP.
-**Help → Copy Playback Diagnostics** reports the source and carrier clocks, continuous transitions and
-buffer underruns. The [RU7 acceptance procedure](docs/TESTING.md#phase-3--cayin-ru7-acceptance)
-covers listening tests and DAC release. Quitting closes the helper's input and waits for its playback worker to finish.
-
-Playback failures, buffer underruns and unexpected exits automatically leave local
-reports in `~/Library/Logs/DSD Player/`. Choose **Help → Show Diagnostic Logs in Finder**
-and open the newest `.log`. After an abrupt exit, reopen the player once to recover
-the last snapshot. A `.pending` file is normal while the player is running.
-The player keeps the latest 30 reports. Review them before sharing because they can
-contain recording names, paths and device identifiers. Nothing is uploaded.
-
-Use **Space** to play or pause, **⌘.** to stop, **⌘← / ⌘→** to step tracks and
-**⌥⌘← / ⌥⌘→** to seek five seconds. **⌘O** adds files and **⇧⌘O** adds folders.
-The Dock menu follows the player state. Media keys and system Now Playing are available
-during an active session. Playback allows display sleep. Explicit system sleep requests
-Stop and wake stays silent. See the [Phase 4 checks](docs/TESTING.md#phase-4-acceptance).
-
-The playlist groups albums and exposes whole-album actions in each section. Select a
-track to see available classical metadata and embedded or local cover art. Use **Queue**
-to play, reorder, or remove upcoming entries, and **Repeat** to loop a track or the
-queue. At launch the app restores its session silently. **Resume at …** starts playback
-at the saved position when you choose it.
-
-See [the architecture](docs/ARCHITECTURE.md) for the Swift–Rust boundary and
-[the testing guide](docs/TESTING.md) for automated and RU7 checks.
-
-## Usage
-
-```
-dsd-rust devices                       # output devices, and the DSD rates they accept
-dsd-rust devices --formats             # plus every stream format each device advertises
-dsd-rust info track.dsf                # tags, container, rate, channels, duration
-dsd-rust play track.dsf                # play on the default output device
-dsd-rust play album.flac               # PCM, at the file's own rate and width
-dsd-rust play disc.iso                 # every track of a SACD image, in order
-dsd-rust play side.dsf                 # split into tracks by side.cue, if that is there
-dsd-rust play *.dsf --device "D50"     # pick a device by name fragment or UID
-dsd-rust tui ~/Music                   # browse, play, and watch the transport
+```sh
+git clone --branch macos-gui https://github.com/Charley023/dsd-rust.git
+cd dsd-rust
+./macos/build.sh
+open "target/gui-build/Rust in Peace.app"
 ```
 
-`play` options: `--shared` leaves the device available to other apps, `--buffer-ms`
-sizes the reader queue (500 ms by default, at least 136 ms for native USB), and
-`--buffer-frames` overrides the device IO buffer size. Both `--shared` and
-`--buffer-frames` are Core Audio settings: a file that has to go over native DSD is
-refused under `--shared`, because that path claims the DAC outright.
+For everyday use, copy **Rust in Peace.app** to Applications. The build is ad hoc
+signed for local use. The complete app contains its Rust helper, artwork, and
+license, so it runs independently of the source checkout and build tools.
+To update, quit the app and replace the bundle. Playlists and preferences live
+outside it. Earlier **DSD Player** installations use the same saved data.
 
-Files play in the order given, and the device is resolved once for the whole list: holding a
-device exclusively moves the system default output elsewhere, so re-resolving between tracks
-would pick the wrong one. A playlist may mix DSD and PCM and mix rates within either; the
-device is reconfigured for each track. A disc image joins the list as the tracks it holds, and
-so does a file a cue sheet splits.
+### Play your first album
 
-## Tags
+1. Choose **Add folder…** and select the folder containing the tracks. You can
+   also drag files from Finder or use **Open With → Rust in Peace**.
+2. Choose your DAC under **Output**. Opening the app, adding music, and
+   connecting a DAC all leave playback stopped.
+3. Double-click the album title to play it in playlist order. Press **⌘I**
+   to inspect the active signal path.
 
-Every container can name the recording, and `info`, the file browser, and the transport all
-show what they carry. DSF files keep an ID3v2 tag past the audio; DSDIFF files keep the
-artist and title in an edited-master information chunk, which may sit either side of the
-sound data; FLAC files keep a Vorbis comment; a SACD image names its album and every track
-in the disc's own text blocks. Only the title, artist, album, and track number are read:
-artwork and the rest of a tag are skipped. A file with no tags, or one whose tag will not
-parse, still lists and plays under its filename.
+### Choose what plays next
 
-```
-dsd-rust info track.dsf
-track.dsf
-    title       So What
-    artist      Miles Davis
-    album       Kind of Blue
-    track       1
-    container   DSF
-    format      DSD64 (2.8224 MHz), 2 ch
-```
+A **playlist** is the collection you keep. The **queue** is what plays next.
+How you start a recording determines where playback stops.
 
-## Cue sheets
+| Action | What plays with Repeat off |
+| --- | --- |
+| Double-click an album title, even when collapsed | The whole album |
+| Double-click a track | That track through the end of its album |
+| Select a track while stopped and press **Play** | That track onward through the playlist |
 
-A rip of a disc to one file keeps its track boundaries in a `.cue` sheet beside it. Where one
-is there, the file opens as the tracks the sheet describes rather than as one long recording:
-`play side.dsf`, `info side.dsf`, and the file browser all go through the sheet, and naming
-the sheet itself does the same. Each track plays only its own stretch of the file, seeks
-within it, and reports its own duration, so nothing about the transport tells them apart from
-separate files.
+Right-click a track or open an album’s menu to play it next or append it to the
+queue. Open **Queue** to reorder or remove upcoming tracks. **Repeat** can loop
+one track or the whole queue. When you reopen the app, choose **Resume at …**
+to continue from a saved position.
 
-A sheet's `TITLE` and `PERFORMER` name the album, and a track's own name that track; a track
-that gives no performer takes the album's. Times are read to the frame the sheet counts in, a
-seventy-fifth of a second, which is a whole number of DSD bytes and of PCM frames at every
-rate this player handles, so a boundary lands exactly where the sheet put it. A track runs to
-the start of the next one, so a pregap plays at the end of the track before it rather than
-being dropped. Data tracks are skipped, and the audio tracks either side keep their numbers.
+### Organize recordings
 
-```
-dsd-rust info side.dsf
-side.cue track 2
-    title       Freddie Freeloader
-    artist      Miles Davis
-    album       Kind of Blue
-    track       2
-    container   DSF
-    format      DSD64 (2.8224 MHz), 2 ch
-    duration    9:46.00
-```
+- Create playlists from the menu beside the playlist name. Drag an album by its
+  title to move all its tracks together. **Sort by Disc and Track** restores
+  the order recorded in the tags.
+- Select a track to see embedded or local cover art and available credits,
+  including composer, work, movement, conductor, orchestra, and soloist.
+  Use **Refresh playlist metadata** after editing tags.
+- **Add folder…** reads supported files directly inside the chosen folder in
+  filename order. It skips subfolders. The player never scans your music library.
+- Playlists store file references. Removing an entry leaves the recording on
+  disk. Ejecting an external drive leaves the entry in place. If playback fails
+  because the file is unavailable, reconnect the drive at the same path and retry.
 
-The sheet does not have to name the file under the name it now has: a sheet that still names
-the `.wav` it was ripped from finds the `.dsf`, `.dff`, or `.flac` beside it under the same
-stem. A sheet naming several files gives each file only its own share of the tracks. A SACD
-image carries its own track list, so a sheet beside one is ignored; a sheet that names an
-image as its audio is refused, because an image is a disc rather than one stream.
+## Formats and playback
 
-## Terminal UI
+| File | What the player reads |
+| --- | --- |
+| DSF (`.dsf`) | DSD64 through DSD512, up to six channels |
+| DSDIFF (`.dff`) | Uncompressed DSD. DST-compressed DFF files are unsupported. |
+| SACD image (`.iso`) | DSD64, including losslessly compressed DST, with individual disc tracks |
+| FLAC (`.flac`) | PCM up to 24 bits and eight channels |
+| Cue sheet (`.cue`) | Track boundaries and titles for DSF, DFF, or FLAC recordings |
 
-`dsd-rust tui [dir]` opens a file browser over `dir` (the working directory by default),
-showing folders, disc images, and playable files only. A file a cue sheet splits lists and
-opens the way a disc image does, and the sheet itself is not listed, so the folder's playlist
-holds the music once rather than twice. A tagged file lists under its track
-number and title, an untagged one under its filename, and either way the pane keeps the order
-the files sort in on disk. A disc image opens like a folder, listing the tracks inside it in
-the order the disc numbers them, and a cue sheet's tracks list the same way. It takes the same `--device`, `--shared`, `--buffer-ms`,
-and `--buffer-frames` options as `play`.
+Your output must support the recording’s rate and channel count. Rust in Peace
+does no resampling, downmixing, software volume adjustment, or conversion between
+DSD and PCM. If the player cannot open a compatible path, it reports an error.
 
-```
- ↑↓ / j k     move             enter / → / l   open folder or play file
- ← / h        parent folder    space           play/pause
- s            stop             n / p           next / previous track
- , / .        back / on 5 s    q / esc         quit
- r            re-read folder   - / +           volume, 1 dB a press
-```
+**DSD over PCM (DoP)** carries the original DSD bits inside marked PCM frames.
+The player uses DoP through Core Audio when the DAC can carry the required rate.
+Otherwise it tries **native DSD** over USB. **FLAC** decodes to PCM at the
+recording’s original sample rate and precision.
 
-Playing a file queues the rest of the listing from that file on, in the order the pane shows
-it -- the folder's other files, or the disc image's remaining tracks.
-Pausing and seeking keep the DAC fed with DoP silence rather than stopping the stream, so the
-DAC holds DSD lock and neither costs a relock. Seeking drops what is queued and restarts the
-reader at the new position, so the jump takes about as long as it takes to refill. The debug
-pane shows what the device settled on and what the transport is doing right now. Above it the
-transport names the recording, artist and title with the album beneath, falling back to the
-filename for a file that carries no tags:
+**Gapless playback** keeps compatible consecutive tracks on one stream without
+adding silence or a crossfade. Silence already in the recording remains.
+A change of rate or transport can require the player to reopen the stream.
 
-```
-device     Topping D50  exclusive, mixing off
-transport  integer 24 bit, DoP 352800 Hz
-io buffer  512 frames (1.5 ms)
-queue       50%   44100 of 88200 frames
-underruns  0 frames (0 ms of DSD silence)
-frames     10584000 of 42336000
-stream     5644800 bit/s per channel, 84672000 bytes per channel
-```
+**Pause** keeps the stream open. **Stop** releases the output for other apps.
+During native USB playback the DAC may disappear from the macOS output list
+until you stop. If you see **Next output**, that choice applies to the next
+playback start. The signal path identifies the device currently playing.
 
-A rising `underruns` count means the reader is not keeping up; raise `--buffer-ms`. A `queue`
-that sits near 0% is the same warning before it becomes audible.
+## Read the signal path
 
-### Volume
+Click the summary above the seek bar or press **⌘I**. The inspector follows the
+recording through the Rust engine, transport, output interface, and active DAC.
 
-`-` and `+` move the output device's own volume control a decibel a press, and the debug pane
-shows where it sits. It is the same control the macOS slider drives, which matters for a DAC
-with no knob of its own: claiming the device exclusively moves the system default output
-elsewhere, and the slider and the media keys follow the default, so they land on some other
-device for as long as a track is playing.
+**Why can DSD256 and DSD512 both show 705,600 Hz?** The carrier rate counts
+frames. Each DoP frame carries 16 DSD bits per channel, while a native USB frame
+in this player carries 32. Read the rate alongside the transport.
 
-The control belongs to the device, not to the player. A USB DAC that carries a volume feature
-unit takes the setting over its control endpoint and attenuates internally, so the samples on
-the wire are still the file's own and the volume costs nothing in bit depth here. A device
-that exposes no control at all -- an HDMI or DisplayPort output, say -- has nothing to move,
-and the keys say so rather than scaling the samples: this player has no gain stage of its own
-and will not grow one.
+| Recording | Transport | Carrier rate |
+| --- | --- | ---: |
+| DSD256 · 11.2896 MHz | Native DSD | 352,800 Hz |
+| DSD256 · 11.2896 MHz | DoP | 705,600 Hz |
+| DSD512 · 22.5792 MHz | Native DSD | 705,600 Hz |
 
-A DAC being streamed native DSD is the exception. It has left Core Audio for the duration of
-the track, so the keys have nothing to set until it is handed back.
+Listening tests have included the **Cayin RU7** and **iBasso DC-Elite**.
+The [hardware notes](docs/DEVELOPMENT_STATUS.md) distinguish observed playback
+from published device limits. In particular, treat DSD256 as the RU7’s specified
+USB ceiling. The app reported native DSD512 on one RU7, but that observation
+does not establish how the DAC handled the signal internally.
 
-## PCM
+**Engineering diagnostics** shows the stream ID, continuous transitions, buffered
+frames, and underruns. These are observations from the player. The inspector
+cannot measure the DAC’s internal processing or verify its analogue output.
 
-A FLAC file is decoded and handed to the device at its own sample rate and width. The device
-is claimed the same way a DSD file claims it -- hog mode, mixing off where the device offers
-the switch, and the stream format set to the file's rate -- so macOS neither resamples the
-file nor mixes anything else into it. A DAC that does not offer the file's rate is told so
-rather than played to at a rate it does offer: resampling is the one thing this player will
-not do.
+### If playback is interrupted
 
-Samples are left-justified into the same 24-bit word DoP frames use, which is a shift by a
-power of two and so exact; a 16-bit file reaches the DAC as the codes it stores, scaled but
-never rounded. FLAC wider than 24 bits is refused rather than truncated.
+An orange **Buffer underrun** warning means the player ran short of audio and
+inserted silence. The count accumulates across tracks on the same stream.
+Click **×** to dismiss the current warning. A new underrun can bring it back.
+The inspector retains the count.
 
-Seeking uses the file's seek table where it has one, so a jump costs a single read. A file
-written without one is decoded forward to the target instead, which is why only a seek
-backwards through such a file takes a moment.
+Use **Help → Copy Playback Diagnostics** for a snapshot or
+**Help → Show Diagnostic Logs in Finder** for local reports. Review logs before sharing them.
+They can contain filenames, paths, and device identifiers.
 
-## SACD disc images
+## Keyboard and macOS controls
 
-A `.iso` rip of a SACD is a whole disc, so it opens as a list of tracks: `play disc.iso`
-plays all of them in order, and the file browser descends into the image the way it descends
-into a folder. The two-channel area is used where the disc has one, and the multichannel area
-where it does not.
+| Shortcut | Action |
+| --- | --- |
+| **⌘O** / **⇧⌘O** | Add files / add a folder |
+| **Space** | Play, pause, or resume |
+| **⌘.** | Stop |
+| **⌘←** / **⌘→** | Previous / next track |
+| **⌥⌘←** / **⌥⌘→** | Seek back / forward five seconds |
+| **⌘I** | Show or hide the signal path |
 
-Almost every SACD stores its DSD compressed with DST, so an image is decoded rather than
-copied: the arithmetic coder, the prediction filters and the probability tables are read from
-each frame and reset at its start. DST is lossless, so what reaches the DAC is the DSD the
-disc was mastered with, bit for bit. Decoding runs at about twenty times real time per core
-for stereo DSD64, so it keeps ahead of playback with room to spare.
+The Dock menu, media keys, and macOS Now Playing controls follow the active
+session. The display can sleep during playback. System sleep stops playback,
+and waking the Mac leaves it stopped.
 
-Because every frame stands on its own, a seek needs no history: the track's sectors are
-halved by the timecode each audio frame carries, which finds the frame holding the target in
-about twenty reads rather than by decoding the distance.
+## Command line and terminal player
 
-## Native DSD
+The desktop build also produces the `dsd-rust` executable. From the repository
+root, run these commands with your own file paths.
 
-Some DACs top out at a PCM rate too low to carry the file as DoP. DoP packs 16 DSD bits into
-each 24-bit frame, so DSD256 needs a 705600 Hz carrier; a DAC whose PCM ceiling is 384000 Hz
-cannot reach it however willing the DAC is. Those DACs usually can still play the rate, over
-an alternate setting Core Audio never offers because its format is `RAW_DATA` rather than PCM.
-
-When the chosen device advertises no PCM rate able to carry a file, `play` takes that path
-instead. It packs 32 DSD bits per channel into each USB frame with no markers and no carrier,
-and paces the stream from the DAC's own feedback endpoint.
-
-Before it does, it checks whether the device is really out of carrier. Core Audio derives the
-formats it advertises from the intersection of the streaming alternate settings with the clock
-ranges, and that intersection is sometimes narrower than what the hardware takes. Where the
-DAC's own clock range report claims a DoP carrier rate Core Audio does not advertise, `play`
-sets that rate, reads back what stuck, and puts the device where it found it. A DAC that
-answers yes plays over DoP and never touches the interface claim below. The probe runs once
-per rate per session, and only for rates the two sources disagree on.
-
-Reaching it means taking the device away from macOS. USB audio runs in a userspace daemon,
-`usbaudiod`, which holds the audio interfaces and will not give them up. It re-acquires them
-after a device enumerates, though, so `play` re-enumerates the DAC and claims the interfaces
-in the window before the daemon does, then holds them for the session. No kernel extension,
-no system extension, and no change to System Integrity Protection.
-
-`devices` reports both paths, so the difference is visible before playing anything:
-
-```
-* Cayin RU7 Playback
-    dop       176400/DSD64 352800/DSD128
-    native    88200/DSD64 96000/DSD64 176400/DSD128 192000/DSD128 352800/DSD256 384000/DSD256
+```sh
+player=./target/gui-build/release/dsd-rust
+"$player" devices --formats
+"$player" info "album.dsf"
+"$player" play "album.dsf" --device "DC-Elite"
+"$player" tui ~/Music
 ```
 
-The native rates come from the DAC's own clock range report rather than from what the
-endpoint could carry, so they are rates it will actually accept.
+Use `"$player" play --help` for device and buffer options. The
+[original dsd-rust guide](https://github.com/xenide/dsd-rust/blob/1701fd01eddad49dfdc75bb3226f26e2476abf91/README.md)
+covers the upstream terminal controls and audio design.
 
-The cost is that claiming the DAC drops it off the USB bus for a moment and takes it away
-from every other application until playback ends, which is heavier than Core Audio's hog
-mode. While a native track is playing the DAC belongs to `dsd-rust` alone, so it does not
-appear in `devices` and no other application can open it. Playback hands it back the same way it took it, by re-enumerating: releasing the
-interfaces alone is not enough, because `usbaudiod` only looks at a device as it enumerates,
-so a device it lost would stay missing until physically replugged. Ctrl-C hands it back too.
+## Project notes
 
-The DAC that plays natively is the one the target resolves to, matched by name against the
-USB product string: Core Audio and USB name the same device differently -- "Cayin RU7
-Playback" against "Cayin RU7" -- so whichever name contains the other counts as a match. A
-DAC whose two names have nothing in common needs its USB name passed to `--device`, which
-`devices` lists on the `native` line.
+- [Signal path](docs/SIGNAL_PATH.md) explains each reading and what it can establish.
+- [Architecture](docs/ARCHITECTURE.md) describes the SwiftUI app and persistent Rust helper.
+- [Testing](docs/TESTING.md) separates automated audio checks from listening tests on hardware.
+- [Development status](docs/DEVELOPMENT_STATUS.md) records build checks, DAC observations, and known issues.
+- [The Analogue Within](docs/BRANDING.md) tells the story behind the name and artwork.
 
-## What "bit-perfect" means here
+## Credits and license
 
-* Samples are never resampled, filtered, or attenuated. For DSD the player only reorders
-  bits and adds DoP marker bytes; for PCM it only shifts codes into a wider container, which
-  scales every one of them by the same power of two.
-* A file is played at its own rate or not at all. The device is set to the rate the recording
-  wants, and a device that will not take that rate is reported rather than worked around.
-* DSF stores DSD least-significant-bit first; those bytes are flipped to MSB-first because
-  that is the order DoP defines. DSDIFF is already MSB-first and passes through untouched.
-* Each 24-bit PCM frame carries an alternating `0x05`/`0xFA` marker and 16 DSD bits, so the
-  DAC recognises the stream as DSD and bypasses its PCM path.
-* The player claims the device exclusively (hog mode) and prefers a stream format the device
-  advertises as non-mixable, which takes Core Audio's mixer out of the path and hands the
-  render callback the device's own integer samples. `play` reports the transport it got:
-  `integer` when that works, `float32` when the device only offers mixable formats. Float32
-  still carries every 24-bit code exactly, as long as nothing applies gain, and the player
-  warns about a sub-unity device volume in that case only.
-* Because the callback is handed whatever the stream's virtual format happens to be, the
-  player waits for that format to settle before creating the callback. Sampling it too early
-  would mean writing float samples into an integer buffer, which is noise, not a subtle fault.
-* Underruns and the end of a DSD track emit DSD silence (`0x69`), never PCM zero, so the DAC
-  stays locked and does not pop. A PCM track emits zero, which is what silence is there.
-* DST decoding is lossless by construction, and the decoder is exact: no filtering or
-  dithering stands between a disc image and the DoP frames the DAC receives.
+Rust in Peace started from [A.L.’s dsd-rust at `1701fd0`](https://github.com/xenide/dsd-rust/commit/1701fd01eddad49dfdc75bb3226f26e2476abf91).
+Special thanks to A.L. for the work on SACD and DST decoding, DSD bit ordering,
+device negotiation, and native USB streaming that made this player possible.
 
-The device format, sample rate, mixing switch, and hog mode are all restored when playback
-ends, along with the system output device: claiming a device exclusively makes macOS pick a
-different default, and it does not put it back on its own.
+This fork adds the SwiftUI listening window, album and queue management,
+classical metadata and artwork, macOS integration, and the signal path inspector.
+It also extends the shared Rust engine with continuous track sequencing,
+additional format validation, and device recovery work.
 
-The same teardown runs on `Ctrl-C`, on `SIGTERM`, and when the terminal goes away, so an
-interrupted player never leaves a DAC claimed. A second `Ctrl-C` skips the closing silence
-and exits at once, still handing the device back.
-
-## Supported files
-
-* DSF (`.dsf`), DSD64 through DSD512, up to 6 channels
-* DSDIFF (`.dff`), uncompressed `DSD ` sound data
-* FLAC (`.flac`), any sample rate the device offers, 16 or 24 bit, up to 8 channels
-* SACD disc images (`.iso`), DSD64, DST-compressed or not
-
-DST-compressed DSDIFF is not supported; the same compression inside a disc image is.
-
-## Requirements
-
-macOS, a DAC that accepts DoP or native DSD for DSD material (any output device will do for
-PCM), and a stable Rust toolchain. Build with `cargo build --release`.
+The software is distributed under the [MIT License](LICENSE).
+The original copyright notice, **Copyright (c) 2026 A.L.**, is preserved in
+the repository and the app bundle.

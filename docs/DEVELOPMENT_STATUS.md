@@ -1,5 +1,9 @@
 # Development status
 
+## README refresh · December 21, 2026
+
+The [README](../README.md) now starts with the macOS listening workflow and credits A.L. and the upstream dsd-rust project. It covers installation, albums and queues, playback formats, carrier rates, hardware limits, diagnostics, and terminal access. The standalone check passed after a fresh build. CLI help matched the documented commands, and the bundled MIT license matched the upstream file at `1701fd0`. Documentation only. No hardware playback test or publication was performed for this revision.
+
 ## Current macOS build · December 21, 2026
 
 The owner approved publication of the full build on `macos-gui`. This checkpoint combines the 22 local commits through `f6601f9` with the incident report in `d2ac367`. It includes the [initial engine audit](CORE_ENGINE_AUDIT.md) as a historical record. See the [final quality review](FINAL_QUALITY_REVIEW.md) and the subsequent work recorded below for the disposition of earlier findings.
