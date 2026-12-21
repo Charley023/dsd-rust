@@ -267,3 +267,9 @@ The isolated candidate is based on the first Phase 5 checkpoint at 9e1dcb6. Its 
 The recent-app entry pointed to the original `target/gui-build/Rust in Peace.app`. The separate DC-Elite build had left this copy on Phase 4. After the owner requested an in-place update, the signed bundle contents were replaced with the tested build at `f3b0f8e`, including the approved Phase 5 first pass. The original app directory and bundle identifier were retained. The full Phase 4 bundle is archived in `local-checkpoints/Rust-in-Peace-Phase-4-original.zip`. Its extracted files and signature were verified before replacement.
 
 All installed files matched the candidate. Strict signing, standalone copy, idle helper and Swift checks passed against the updated local copy. The playlist store, preferences and baseline executable retained their previous checksums. No player restart or physical playback was performed. The DC-Elite Core Audio startup issue remains open.
+
+## DC-Elite manual track change investigation · December 21, 2026
+
+The owner reports that initial playback and Stop then Play work on the DC-Elite while a direct double-click during playback can fail. [DC-Elite playback investigation](DC_ELITE_PLAYBACK.md) records the four existing opening errors, the Core Audio status 35 path and an isolated reproduction using stereo DSD256 over simulated 705,600 Hz DoP.
+
+The worker closed and reopened the stream in all 30 timed manual switches. Automatic compatible advancement retained stream 1. A brief injected start refusal recovered. An injected failure that persisted after rapid reacquisition produced the same error through all four setup attempts. The actual DAC's readiness interval and cause remain unmeasured. Compare the physical device's release and start results before changing the retry policy. No installed app, production source, playlist, preference, USB acquisition or hardware changes were made.
