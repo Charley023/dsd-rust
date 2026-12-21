@@ -323,3 +323,9 @@ Installed at target/gui-build/Rust in Peace.app with the signed helper SHA-256 5
 ## DC-Elite first play after relaunch · December 21, 2026
 
 The owner's fresh-launch DSD512 failure at 18:56:16 JST matches the 702-poll report from the deployed normal helper. Earlier file availability errors were separate. The [startup comparison](DC_ELITE_PLAYBACK.md#first-play-after-relaunch--december-21-1856-jst) verified identical first-play commands from both Swift versions against a scripted helper. The native acquisition code is identical. Earlier detailed traces show a redundant second interface enumeration. Its contribution to the failure is unproven. No application, USB or system change was made in this diagnostic pass.
+
+## Universal DAC test copy · December 21, 2026
+
+The separate target/Universal-DAC-Test.app is from macos-gui checkpoint f0df86e in target/universal-dac, archived in local-checkpoints/universal-dac-test.bundle. See that checkout's docs/DEVELOPMENT_STATUS.md for the implementation, measurements, limits and hardware checklist. The changes cover single-pass native interface acquisition, adaptive exclusive Core Audio restart timing, bounded busy retries and generic USB display names. The normal app and production sources are unchanged. Quit the normal player first because the test build uses the same playlist store and bundle identifier.
+
+Debug and release each passed 194 unit tests and four integration tests. Build, lint with the existing exception, Swift checks, packaging, signing and idle worker checks passed. Nine simulated acquisition cases, fifteen simulated native playback cases and eight simulated DoP cases passed. Physical DC-Elite DSD512 native first starts and switches, DC-Elite DSD256 DoP switches and RU7 DSD256 native regression checks remain pending. Keep the normal app until hardware acceptance.
