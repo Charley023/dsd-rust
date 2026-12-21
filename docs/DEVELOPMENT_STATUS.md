@@ -279,3 +279,9 @@ The worker closed and reopened the stream in all 30 timed manual switches. Autom
 The owner reports normal DSD256 automatic advancement with repeat off and about 30 seconds on Starting after a direct switch. A fifth local failure report confirms the same opening error. [Timing investigation](DC_ELITE_PLAYBACK.md#timing-probe-verification) records two distinct injected delays that both yielded about 29 seconds and the same error. No physical cause has been assigned.
 
 The separate diagnostic app at `target/DC-Elite-Trace.app` retains limited worker and bridge timing information for the next user-initiated playback test. It passed the 190 Rust checks, Swift checks, standalone copy and signature verification. Its separate diagnostic checkpoint is `33ee7b4`. No changes were deployed to the normal player. No system setting or USB code changed. Physical trace pending.
+
+## DC-Elite physical trace · December 21, 2026
+
+The listener completed the timing test using the DC-Elite, stereo DSD256 DSF and Core Audio DoP at 705,600 Hz. [Physical trace and proposed comparison](DC_ELITE_PLAYBACK.md#physical-trace--21-december-2026) documents a successful first start and failed direct switch. Four synchronous AudioDeviceStart calls returned status 35 after 7.349–7.400 seconds each. They occupied 29.498 seconds of the 31.873-second START interval. The preceding stop and callback destruction succeeded. The first exclusive request followed release by 35.330 ms. The observed interval alone does not prove a cause.
+
+The normal app, diagnostic app, USB acquisition and playback configuration are unchanged. A controlled restart comparison and any retry policy change await approval.

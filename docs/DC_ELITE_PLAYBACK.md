@@ -2,7 +2,39 @@
 
 21 December 2026 · Installed build f3b0f8e · Investigation only
 
-**The leading suspect is the rapid teardown and reopening of the Core Audio output during a manual track change.** The player makes this transition even when both tracks have identical formats. A second start can fail while the device is reconfiguring. The exact reason the physical DC-Elite refuses that start is still open.
+**Physical finding** — A direct DSD256 switch spent 29.498 of 31.873 seconds in four synchronous Core Audio start calls. All four returned status 35. The trace confirms where the time went. It leaves open why the second stream failed to start.
+
+## Physical trace · 21 December 2026
+
+The listener reproduced the failure with the iBasso DC-Elite and the timing build at `33ee7b4`. The second track was a stereo DSD256 DSF recording of the Courante from BWV 1007. Both streams requested two-channel DoP at 705,600 Hz. The app's local playback report at 10:23:26 JST and timing file at 10:25:15 JST share helper PID 60412. The first 127 events agree. The last event in the timing file confirms completion of START_STATUS. The later file timestamp reflects Quit.
+
+| Stage | First play | Direct switch |
+| --- | ---: | ---: |
+| QUEUE request to reply | 0.016 ms | 310.092 ms |
+| START request to completed START_STATUS | 0.750 s | 31.873 s |
+| Time inside AudioDeviceStart | 0.601 s | 29.498 s total (92.55%) |
+| Result | Status 0 | Status 35 on all four attempts |
+
+The original stream stopped successfully in 14.065 ms. Callback destruction returned 0 in 0.237 ms. The player restored the 44,100 Hz configuration and returned exclusive access before replying to QUEUE. The old stream's cleanup preceded START. From the second QUEUE to the final status, the whole operation took 32.213 s.
+
+| Attempt | Previous release to exclusive request | Previous release to start call | Start call duration |
+| --- | ---: | ---: | ---: |
+| 1 | 35.330 ms | 398.928 ms | 7.349 s |
+| 2 | 306.122 ms | 437.106 ms | 7.400 s |
+| 3 | 306.040 ms | 436.139 ms | 7.373 s |
+| 4 | 306.042 ms | 437.762 ms | 7.375 s |
+
+All four setups acquired exclusive access, adopted the requested format, bound the callback, prefilled in about 6 ms and passed layout checks. Failed-attempt restoration took 159–166 ms each, rounded to the nearest millisecond. No slow release accounts for the long wait. The reported format and return codes do not establish hardware readiness or DAC lock.
+
+[Output::start](../src/output/stream.rs) checks its two-second deadline after AudioDeviceStart returns. Each refusal had already exceeded that deadline, so there was one call per attempt and no inner callback rebind. [Session::open_retrying](../src/player.rs) then repeated full setup three times. The first failure was known after 7.891 s. The remaining attempts and final reply added 23.981 s. The UI text “busy reconfiguring” is the application's interpretation of status 35.
+
+### Recommended next test, pending approval
+
+Compare the same two tracks and connection under immediate switching and a cancellable one-second interval measured **from release to the next exclusive request**. Limit the experiment to DC-Elite manual Core Audio restarts. Include explicit Stop then Play as a control. Record raw timing over repeated trials. Success would support a settling-time explanation. Another failure would argue against shipping a fixed delay. The 35 ms interval is a plausible trigger, not a measured device requirement.
+
+Separately, test ending automatic retries after a single start call that consumed its entire budget and returned 35. Preserve recovery from brief refusals and report the actual failed operation. This can reduce a failed switch's delay but cannot fix the initial refusal or interrupt an in-progress call. Check Stop, Quit, rate changes and repeated manual switches. Leave normal continuous transitions, USB acquisition and the RU7 unchanged. No playback changes have been made.
+
+## Earlier investigation
 
 ## Evidence from the Mac
 
@@ -44,7 +76,7 @@ The player rebinds the callback approximately every 50 ms for up to two seconds 
 
 The 200 and 400 ms thresholds were deliberately injected. They are **not DC-Elite specifications**. This demonstrates one way to produce the reported sequence. A simple short busy interval alone was insufficient. A stale callback, pending driver change or another Core Audio client could also produce a refusal.
 
-## Next decision
+## Initial test plan before the physical trace
 
 Use Stop, wait about one second after the app shows stopped, then Play as a temporary workaround. For a controlled comparison keep the same two tracks, output, connection and repeat setting. Note whether automatic advancement keeps the same stream ID in the inspector, whether queue double-click also fails and how long the failure takes. A successful repeat after waiting without relaunch would narrow the cause further.
 
