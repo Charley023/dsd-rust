@@ -586,6 +586,32 @@ final class Player: ObservableObject {
         perform { try await self.replaceTracks(reordered, selectFirstIfEmpty: false) }
     }
 
+    func moveAlbum(_ id: UUID, from source: UUID, to destination: UUID) {
+        guard saved.selected == source, source != destination,
+              let from = saved.lists.firstIndex(where: { $0.id == source }),
+              let to = saved.lists.firstIndex(where: { $0.id == destination }),
+              let album = albums.first(where: { $0.id == id }) else { return }
+        perform {
+            var next = self.saved
+            let moved = album.ids
+            next.lists[from].tracks.removeAll { moved.contains($0.id) }
+            // Older stores require unique occurrence IDs only within each playlist.
+            let existing = Set(next.lists[to].tracks.map(\.id))
+            next.lists[to].tracks += album.tracks.map { existing.contains($0.id) ? $0.copyForQueue() : $0 }
+
+            let linked = self.queuedList
+            let current = self.playingRecording?.id ?? self.bookmark?.track
+            try self.commit(next)
+            // Keep the acknowledged queue independent if moving the current
+            // recording would otherwise stop playback or discard its bookmark.
+            if linked == source, current.map(moved.contains) != true {
+                try await self.setQueue(next.lists[from].tracks, list: source)
+            } else if linked == destination {
+                try await self.setQueue(next.lists[to].tracks, list: destination)
+            }
+        }
+    }
+
     func copyTracks(_ tracks: [Recording], to playlist: UUID) {
         perform {
             if playlist == self.saved.selected {

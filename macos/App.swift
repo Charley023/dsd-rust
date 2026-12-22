@@ -301,8 +301,8 @@ struct PlayerWindow: View {
                 Text("Drop files here to add tracks.").foregroundStyle(.secondary).padding(.horizontal)
             }
             List(selection: Binding(get: { player.selectedTracks }, set: player.selectTracks)) {
-                ForEach(Array(albums.enumerated()), id: \.element.headingID) { index, album in
-                    albumHeading(album, index: index, playing: album.id == playingAlbum)
+                ForEach(albums, id: \.headingID) { album in
+                    albumHeading(album, playing: album.id == playingAlbum)
                     if !editor.disclosure.isCollapsed(album) {
                         ForEach(album.tracks) { row in
                             TrackRow(track: row, playing: player.playingRecording?.id == row.id,
@@ -347,7 +347,7 @@ struct PlayerWindow: View {
         }.frame(minWidth: 280, idealWidth: 335, maxWidth: 370)
     }
 
-    private func albumHeading(_ album: AlbumGroup, index: Int, playing: Bool) -> some View {
+    private func albumHeading(_ album: AlbumGroup, playing: Bool) -> some View {
         let collapsed = editor.disclosure.isCollapsed(album)
         let paused = player.transport.state == "paused"
         return HStack(spacing: 6) {
@@ -381,25 +381,8 @@ struct PlayerWindow: View {
                 .accessibilityElement(children: .combine)
                 .accessibilityAddTraits(.isHeader)
                 .accessibilityAction(named: "Play album") { player.playAlbum(album) }
-            Menu {
-                Button("Play album") { player.playAlbum(album) }.disabled(!player.hasOutput)
-                Button("Play album next") { player.addToQueue(album.tracks, next: true) }
-                Button("Add album to queue") { player.addToQueue(album.tracks, next: false) }
-                Menu("Copy album to playlist") {
-                    ForEach(player.saved.lists) { list in
-                        Button(list.name) { player.copyTracks(album.tracks, to: list.id) }
-                    }
-                }
-                Divider()
-                Button("Sort by Disc and Track") { player.sortAlbum(album.id) }
-                    .disabled(album.tracks.count < 2)
-                Button("Move album up") { player.moveAlbum(album.id, by: -1) }.disabled(index == 0)
-                Button("Move album down") { player.moveAlbum(album.id, by: 1) }
-                    .disabled(index + 1 == player.albums.count)
-                Button("Remove album from playlist", role: .destructive) { player.removeTracks(album.ids) }
-            } label: { Image(systemName: "ellipsis.circle") }
-            .accessibilityLabel("Album actions")
-            .menuStyle(.borderlessButton).fixedSize()
+            AlbumMenu(player: player, albumID: album.id)
+                .frame(width: 34, height: 24)
         }
         .padding(.vertical, 6)
         .modifier(RowHover())

@@ -367,6 +367,73 @@ struct PlaylistChecks {
         }
     }
 
+    @MainActor private static func checkAlbumMove(in folder: URL, spy: URL, log: URL,
+                                                  saved: SavedPlaylists) async throws {
+        let store = folder.appendingPathComponent("album-move.json")
+        let source = saved.selected
+        let tracks = saved.current.tracks
+        let other = Playlist(name: "Concerts", tracks: [tracks[0].copyForQueue()])
+        var initial = saved
+        initial.lists.append(other)
+        try initial.save(to: store)
+        let player = Player(backend: Backend(executable: spy), storeURL: store)
+        await player.start()
+        func settle(_ player: Player) async throws {
+            for _ in 0..<200 where player.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+            precondition(!player.busy)
+        }
+        let first = tracks[0].id
+        player.moveAlbum(first, from: source, to: source)
+        player.moveAlbum(first, from: source, to: UUID())
+        player.moveAlbum(UUID(), from: source, to: other.id)
+        precondition(!player.busy)
+
+        player.play(first)
+        try await settle(player)
+        let button = AlbumMenuButton(frame: .zero, pullsDown: true)
+        button.player = player
+        button.albumID = first
+        NotificationCenter.default.post(name: NSPopUpButton.willPopUpNotification, object: button)
+        let move = button.menu!.item(withTitle: "Move Album to Playlist")!
+        precondition(move.isEnabled && move.submenu?.items.map(\.title) == [other.name])
+        for _ in 0..<4 {
+            await player.poll()
+            precondition(button.menu?.item(withTitle: move.title) === move)
+        }
+        let before = try Data(contentsOf: log)
+        move.submenu!.performActionForItem(at: 0)
+        try await settle(player)
+        let snapshot = tryRead(store)
+        precondition(snapshot.selected == source && snapshot.current.tracks.map(\.id) == [tracks[3].id])
+        precondition(snapshot.lists[1].tracks.map(\.id) == [other.tracks[0].id] + tracks.prefix(3).map(\.id))
+        precondition(player.selection == tracks[3].id && player.playingRecording?.id == first)
+        let after = try Data(contentsOf: log)
+        precondition(before == after && player.queuedList == nil && snapshot.playback?.bookmark?.track == first)
+        precondition(snapshot.playback?.queue.map(\.id) == tracks.map(\.id))
+        await player.shutdown()
+
+        // Edits to either end of a linked queue must reach the worker.
+        try initial.save(to: store)
+        let linked = Player(backend: Backend(executable: spy), storeURL: store)
+        await linked.start()
+        linked.moveAlbum(tracks[3].id, from: source, to: other.id)
+        try await settle(linked)
+        precondition(linked.showingQueue && linked.queued.map(\.id) == tracks.prefix(3).map(\.id))
+        linked.selectPlaylist(other.id)
+        try await settle(linked)
+        linked.moveAlbum(tracks[3].id, from: other.id, to: source)
+        try await settle(linked)
+        precondition(linked.queuedList == source && linked.queued.map(\.id) == tracks.map(\.id))
+        try FileManager.default.removeItem(at: store)
+        try FileManager.default.createDirectory(at: store, withIntermediateDirectories: false)
+        linked.moveAlbum(other.tracks[0].id, from: other.id, to: source)
+        try await settle(linked)
+        precondition(!linked.error.isEmpty && linked.recordings.count == 1 && linked.queued.count == 4)
+        precondition(linked.saved.lists[0].tracks.count == 4)
+        try FileManager.default.removeItem(at: store)
+        await linked.shutdown()
+    }
+
     @MainActor private static func checkRejectedQueue(in folder: URL, spy: URL, log: URL,
                                                        saved: SavedPlaylists) async throws {
         let store = folder.appendingPathComponent("rejection.json")
@@ -507,6 +574,8 @@ struct PlaylistChecks {
         done
         """#.write(to: spy, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: spy.path)
+        try await checkAlbumMove(in: folder, spy: spy, log: log, saved: saved)
+        try FileManager.default.removeItem(at: log)
         try await checkRejectedQueue(in: folder, spy: spy, log: log, saved: saved)
         try FileManager.default.removeItem(at: log)
         let outputs = folder.appendingPathComponent("outputs")

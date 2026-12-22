@@ -1,5 +1,13 @@
 # Development status
 
+## Rust in Peace 0.1.2 · December 22, 2026
+
+Replaced the album copy submenu with **Move Album to Playlist**. The native pull-down creates the destination list on opening so playback updates cannot rebuild it under the pointer. Both playlist changes share one atomic write. Track order is preserved. A linked source queue becomes independent if the playing or bookmarked track moves. Track-level copying, audio files, playback engine and USB handling remain unchanged.
+
+Tested with a separate SwiftUI window, temporary playlists and simulated playback. The submenu stayed available across clock updates. A pointer selection moved the test album to Concerts once, reducing the source from three albums to two while the playing title remained unchanged. Swift regressions covered invalid moves, linked queues, playback continuity at the command level and save failure. Formatting, Clippy with the documented exception, 198 unit tests and four integration tests per Rust profile, Swift checks and standalone verification passed. No DAC listening test was performed.
+
+The local Apple silicon installer `target/gui-build/Rust-in-Peace-0.1.2-arm64.dmg` passed image verification, mounted bundle comparison, Applications link, strict signature and standalone copy checks. SHA-256 `829f5554ccf6badb894db0d5fe43247f52a2db4e5f6c79c07525edec8550ba9c`. The installed app was running and was left in place. GitHub remains at 0.1.1.
+
 ## Rust in Peace 0.1.1 · December 22, 2026
 
 Playlist and queue rows show the total track duration beside the source details. The optional field keeps older playlists readable. Visible rows can retrieve missing times when the media is available. To store durations for an older playlist before ejecting a drive, connect its sources and choose **Refresh playlist metadata**. No playback, USB or playlist location changes.
