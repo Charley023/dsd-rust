@@ -6,7 +6,7 @@ Playlist and queue rows show the total track duration beside the source details.
 
 Formatting, Clippy with the documented exception, 198 unit and four integration tests per profile (debug and release), the macOS build, Swift regression checks and standalone verification passed. Coverage includes unequal cue tracks, old saved entries, missing durations, metadata refresh and offline restoration. The DSD512 header and helper both reported 195 seconds for track 13 of *Shaping Chopin*. This was a metadata check without playback or DAC acquisition.
 
-Finder mounted `target/gui-build/Rust-in-Peace-0.1.1-arm64.dmg`. Checks passed for the checksum, Applications link, exact bundle contents, strict ad hoc signature and standalone copy from the volume. The installer is local and has no Apple notarization. Quit the old app, drag the new app to Applications and choose Replace. The published 0.1.0 image and baseline CLI remain intact.
+Finder mounted `target/gui-build/Rust-in-Peace-0.1.1-arm64.dmg`. Checks passed for the checksum, Applications link, exact bundle contents, strict ad hoc signature and standalone copy from the volume. The owner approved the verified DMG for GitHub Release `v0.1.1` on `macos-gui`. The README links to the installer and includes the checksum. The app is ad hoc signed and has no Apple notarization. Quit the old app, drag the new app to Applications and choose Replace. The published 0.1.0 image and baseline CLI remain intact.
 
 DMG SHA-256 `c7abf8e4a52f38afb120836dc14fd89734dc851c601707d29fdc5ccc723663b8`.
 

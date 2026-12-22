@@ -12,9 +12,9 @@ and shares its playback engine with the command-line and terminal interfaces.
 
 ## macOS desktop player
 
-**[Download Rust in Peace 0.1.0 for Apple silicon](https://github.com/Charley023/dsd-rust/releases/download/v0.1.0/Rust-in-Peace-0.1.0-arm64.dmg)**
+**[Download Rust in Peace 0.1.1 for Apple silicon](https://github.com/Charley023/dsd-rust/releases/download/v0.1.1/Rust-in-Peace-0.1.1-arm64.dmg)**
 
-macOS 13 or later · 2.1 MB · [Release notes](https://github.com/Charley023/dsd-rust/releases/tag/v0.1.0)
+macOS 13 or later · 2.1 MB · [Release notes](https://github.com/Charley023/dsd-rust/releases/tag/v0.1.1)
 
 1. Quit any running copy of Rust in Peace or DSD Player.
 2. Open the DMG and drag **Rust in Peace** onto **Applications**.
@@ -34,10 +34,10 @@ If you saved the DMG in Downloads, run this command in Terminal and compare the
 result with the checksum below.
 
 ```sh
-shasum -a 256 "$HOME/Downloads/Rust-in-Peace-0.1.0-arm64.dmg"
+shasum -a 256 "$HOME/Downloads/Rust-in-Peace-0.1.1-arm64.dmg"
 ```
 
-`be4f3a388ba0491669d4e42be20c4b434d824a8bcced8118d4d5c66f46feda6a`
+`c7abf8e4a52f38afb120836dc14fd89734dc851c601707d29fdc5ccc723663b8`
 
 </details>
 
@@ -71,6 +71,9 @@ to continue from a saved position.
 - Create playlists from the menu beside the playlist name. Drag an album by its
   title to move all its tracks together. **Sort by Disc and Track** restores
   the order recorded in the tags.
+- The playlist and queue show each track’s duration beside its format.
+  For older playlists, times appear as you scroll with the files available.
+  Choose **Refresh playlist metadata** to save the times for offline viewing.
 - Select a track to see embedded or local cover art and available credits,
   including composer, work, movement, conductor, orchestra, and soloist.
   Use **Refresh playlist metadata** after editing tags.
