@@ -317,7 +317,8 @@ fn flac_variable_bad_seek_points_never_reach_a_cue_window() {
     for (sample, offset) in [
         (511u64, point),
         (513, point),
-        (512, 0),
+        (512, 0),                           // valid earlier frame
+        (512, point + 9 + 2 + 320 * 4 + 2), // valid later frame
         (512, point + 1),
         (512, 100000),
         (512, u64::MAX),

@@ -228,11 +228,14 @@ impl FlacReader {
             captured: 0,
         };
         let Some(block) = FrameReader::new(&mut input).read_next_or_eof(scratch)? else {
+            ensure!(
+                self.position == self.total_frames,
+                "unexpected FLAC end at sample {}, expected {}",
+                self.position,
+                self.total_frames
+            );
             return Ok(false);
         };
-        // The seek table gives the absolute sample at the block's byte offset. Keep
-        // counting from there: a short final fixed block has the usual block number
-        // but a smaller duration, so block.time() can understate its start.
         let channels = u32::from(self.format.channels);
         input.check_format(self.format)?;
         ensure!(
@@ -246,6 +249,22 @@ impl FlacReader {
         ensure!(
             u64::from(block.duration()) <= self.total_frames.saturating_sub(self.position),
             "FLAC frame exceeds declared sample count"
+        );
+        // Check the CRC-verified frame header before publishing any codes.
+        // Variable frames carry their first sample. For fixed frames Claxon
+        // multiplies the frame number by *this* block's duration, even for
+        // a short final block. Restore the nominal stride from STREAMINFO.
+        let duration = u64::from(block.duration());
+        ensure!(duration > 0, "empty FLAC frame");
+        let start = if input.header[1] & 1 != 0 {
+            block.time()
+        } else {
+            (block.time() / duration) * self.max_block_frames as u64
+        };
+        ensure!(
+            start == self.position,
+            "FLAC frame starts at sample {start}, expected {}",
+            self.position
         );
         let planes: Vec<&[i32]> = (0..channels)
             .map(|channel| block.channel(channel))
@@ -275,24 +294,29 @@ impl FlacReader {
             .take()
             .expect("the frame reader is put back below");
         let mut file = reader.into_inner();
-        file.seek(SeekFrom::Start(offset))?;
+        let result = file.seek(SeekFrom::Start(offset));
         self.frames = Some(BufferedReader::new(file));
         self.pending.clear();
+        result?;
         Ok(())
     }
 
     /// The latest seek point at or before `frame`, or the start of the audio when the file
     /// carries no seek table or none of its points reach back that far.
-    fn landing(&self, frame: u64) -> (u64, u64) {
+    fn landing(&self, frame: u64) -> Result<(u64, u64)> {
         let point = self
             .seek_points
             .iter()
             .rev()
-            .find(|point| point.sample <= frame);
-        match point {
-            Some(point) => (self.audio_start + point.offset, point.sample),
-            None => (self.audio_start, 0),
-        }
+            .find(|point| point.sample <= frame && point.sample < self.total_frames);
+        let Some(point) = point else {
+            return Ok((self.audio_start, 0));
+        };
+        let offset = self
+            .audio_start
+            .checked_add(point.offset)
+            .context("FLAC seek offset overflow")?;
+        Ok((offset, point.sample))
     }
 }
 
@@ -332,7 +356,7 @@ impl PcmSource for FlacReader {
     /// through a tableless file costs the whole distance.
     fn seek(&mut self, frame: u64) -> Result<u64> {
         let target = frame.min(self.total_frames);
-        let (offset, sample) = self.landing(target);
+        let (offset, sample) = self.landing(target)?;
         if sample > self.position || target < self.position {
             self.restart(offset)?;
             self.position = sample;
