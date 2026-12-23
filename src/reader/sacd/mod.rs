@@ -12,7 +12,7 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
 use crate::dsd::{DSD_SILENCE_BYTE, DsdFormat};
 use crate::reader::DsdSource;
@@ -278,21 +278,28 @@ impl SacdReader {
         self.demux.next(&mut self.file)
     }
 
-    /// Demux past everything before `timecode`, leaving the first frame at or after it ready
-    /// to be read. Nothing is decoded, so this costs sector reads and no more.
+    /// A shared sector may start with audio from the preceding track.
+    /// A later timecode cannot substitute for the requested frame.
     fn skip_to(&mut self, timecode: u32) -> Result<()> {
+        self.emitted = timecode - self.track.start_frame;
+        if timecode == self.track.end_frame() {
+            return Ok(());
+        }
         while let Some(frame) = self.next_frame()? {
             if frame.timecode >= timecode {
-                self.emitted = frame.timecode.saturating_sub(self.track.start_frame);
+                ensure!(
+                    frame.timecode == timecode,
+                    "missing SACD frame {timecode}, found {}",
+                    frame.timecode
+                );
                 self.pending = Some(frame);
                 return Ok(());
             }
         }
-        self.emitted = self.track.frames;
-        Ok(())
+        bail!("missing SACD frame {timecode} at end of track")
     }
 
-    /// The first sector whose next audio frame starts at or after `timecode`.
+    /// Find a sector at or before the requested frame start.
     ///
     /// Timecodes only rise along a track, so the sectors can be halved rather than walked:
     /// a track is hundreds of thousands of sectors, and a seek reads about twenty of them.
@@ -307,7 +314,10 @@ impl SacdReader {
                 _ => high = middle,
             }
         }
-        Ok(low)
+        // A probe sees only the first start. A sector discarded as early
+        // can also contain our target, even in the final sector. The last
+        // such probe advanced low by one, so include it in the forward scan.
+        Ok(low.saturating_sub(1).max(self.track.start_lsn))
     }
 
     /// The timecode of the first audio frame starting at or after `sector`.
@@ -380,13 +390,18 @@ impl DsdSource for SacdReader {
     }
 
     fn read(&mut self, planes: &mut [Box<[u8]>]) -> Result<usize> {
-        let Some(frame) = self.next_frame()? else {
-            return Ok(0);
-        };
-        if frame.timecode >= self.track.end_frame() {
+        if self.emitted == self.track.frames {
             return Ok(0);
         }
-        self.emitted = frame.timecode.saturating_sub(self.track.start_frame) + 1;
+        let expected = self.track.start_frame + self.emitted;
+        let frame = self
+            .next_frame()?
+            .with_context(|| format!("missing SACD frame {expected}"))?;
+        ensure!(
+            frame.timecode == expected,
+            "expected SACD frame {expected}, found {}",
+            frame.timecode
+        );
         if frame.dst_encoded {
             self.decoder.decode(&frame.data, planes).with_context(|| {
                 format!("track {} at frame {}", self.track.number, frame.timecode)
@@ -394,6 +409,7 @@ impl DsdSource for SacdReader {
         } else {
             self.deinterleave(&frame.data, planes);
         }
+        self.emitted += 1;
         Ok(FRAME_BYTES)
     }
 
