@@ -6,7 +6,7 @@ Replaced the album copy submenu with **Move Album to Playlist**. The native pull
 
 Tested with a separate SwiftUI window, temporary playlists and simulated playback. The submenu stayed available across clock updates. A pointer selection moved the test album to Concerts once, reducing the source from three albums to two while the playing title remained unchanged. Swift regressions covered invalid moves, linked queues, playback continuity at the command level and save failure. Formatting, Clippy with the documented exception, 198 unit tests and four integration tests per Rust profile, Swift checks and standalone verification passed. No DAC listening test was performed.
 
-The local Apple silicon installer `target/gui-build/Rust-in-Peace-0.1.2-arm64.dmg` passed image verification, mounted bundle comparison, Applications link, strict signature and standalone copy checks. SHA-256 `829f5554ccf6badb894db0d5fe43247f52a2db4e5f6c79c07525edec8550ba9c`. The installed app was running and was left in place. GitHub remains at 0.1.1.
+The local Apple silicon installer `target/gui-build/Rust-in-Peace-0.1.2-arm64.dmg` passed image verification, mounted bundle comparison, Applications link, strict signature and standalone copy checks. SHA-256 `829f5554ccf6badb894db0d5fe43247f52a2db4e5f6c79c07525edec8550ba9c`. The installed app was running and was left in place. On December 23 the owner approved publishing the 0.1.2 checkpoint and verified installer. The README includes the new download link, checksum and album move instructions.
 
 ## Rust in Peace 0.1.1 · December 22, 2026
 
