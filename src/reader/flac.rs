@@ -513,19 +513,20 @@ pub(crate) mod tests {
 
     use crate::reader::PcmSource;
 
+    pub(crate) fn crc(bytes: &[u8], polynomial: u16) -> u16 {
+        let mut value = 0u16;
+        for &byte in bytes {
+            value ^= u16::from(byte) << 8;
+            for _ in 0..8 {
+                value = (value << 1) ^ if value & 0x8000 != 0 { polynomial } else { 0 };
+            }
+        }
+        value
+    }
+
     // Build a CRC-valid 16-bit left/side frame with constant subframes. A
     // valid 17-bit side value can still reconstruct an invalid right channel.
     fn left_side(rate: u32, code: u8, extra: &[u8], side: i32) -> Vec<u8> {
-        fn crc(bytes: &[u8], polynomial: u16) -> u16 {
-            let mut value = 0u16;
-            for &byte in bytes {
-                value ^= u16::from(byte) << 8;
-                for _ in 0..8 {
-                    value = (value << 1) ^ if value & 0x8000 != 0 { polynomial } else { 0 };
-                }
-            }
-            value
-        }
         let mut file = b"fLaC\x80\0\0\x22".to_vec();
         file.extend(streaminfo(rate, 16, 2, 16));
         let mut frame = vec![0xff, 0xf8, 0x60 | code, 0x88, 0, 15];

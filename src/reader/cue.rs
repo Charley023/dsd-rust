@@ -460,17 +460,33 @@ FILE "album.dff" WAVE
     }
 
     #[test]
-    fn a_data_track_is_skipped_and_the_audio_either_side_keeps_its_number() {
-        let text = "FILE \"album.flac\" WAVE\n\
-                    TRACK 01 AUDIO\nINDEX 01 00:00:00\n\
-                    TRACK 02 MODE1/2048\nINDEX 01 05:00:00\n\
-                    TRACK 03 AUDIO\nINDEX 01 06:00:00\n";
-
-        let tracks = tracks(text);
-
-        let numbers: Vec<u32> = tracks.iter().map(|track| track.number).collect();
-        assert_eq!(numbers, [1, 3]);
-        assert_eq!(tracks[0].end, Some(CueTime(6 * 60 * 75)));
+    fn separate_data_files_do_not_change_audio_indexes_or_tags() {
+        let tracks = tracks(
+            r#"FILE one.flac WAVE
+TRACK 01 AUDIO
+TITLE Opening
+INDEX 01 00:00:00
+FILE data.bin BINARY
+TRACK 02 MODE1/2048
+TITLE Data
+PERFORMER Other
+REM GENRE Software
+INDEX 00 00:00:01
+INDEX 01 00:00:02
+FILE two.flac WAVE
+TRACK 03 AUDIO
+INDEX 00 00:00:00
+INDEX 01 00:00:03"#,
+        );
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(
+            (tracks[0].number, tracks[0].start, tracks[0].end),
+            (1, CueTime(0), None)
+        );
+        assert_eq!(tracks[0].tags.title.as_deref(), Some("Opening"));
+        assert!(tracks[0].tags.artist.is_none());
+        assert!(tracks[0].tags.genre.is_none());
+        assert_eq!((tracks[1].number, tracks[1].start), (3, CueTime(3)));
     }
 
     #[test]

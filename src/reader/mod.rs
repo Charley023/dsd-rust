@@ -3,6 +3,8 @@ pub mod dff;
 pub mod dsf;
 pub mod flac;
 pub mod sacd;
+#[cfg(test)]
+mod seek_tests;
 pub mod span;
 pub mod tags;
 
