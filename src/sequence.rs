@@ -387,6 +387,9 @@ impl DsdSource for DsdSequence {
     fn total_bytes_per_channel(&self) -> u64 {
         self.source.total_bytes_per_channel()
     }
+    fn sample_count(&self) -> u64 {
+        self.source.sample_count()
+    }
     fn chunk_bytes(&self) -> usize {
         BLOCK
     }

@@ -174,7 +174,7 @@ impl Source {
     /// Carrier frames the whole recording holds: one per two DSD bytes, or one per PCM frame.
     pub fn total_frames(&self) -> u64 {
         match self {
-            Self::Dsd { source, .. } => source.total_bytes_per_channel() / DOP_BYTES_PER_FRAME,
+            Self::Dsd { source, .. } => source.sample_count().div_ceil(8 * DOP_BYTES_PER_FRAME),
             Self::Pcm(source) => source.total_frames(),
         }
     }
@@ -188,7 +188,12 @@ impl Source {
     }
 
     pub fn duration_secs(&self) -> f64 {
-        self.total_frames() as f64 / f64::from(self.format().carrier_rate())
+        match self {
+            Self::Dsd { source, .. } => {
+                source.sample_count() as f64 / f64::from(source.format().rate.hz())
+            }
+            Self::Pcm(source) => source.total_frames() as f64 / f64::from(source.format().rate),
+        }
     }
 
     /// Append the next carrier frames to `out`. Returns frames appended, 0 at the end.
@@ -210,7 +215,7 @@ impl Source {
     pub fn seek(&mut self, frame: u64) -> Result<u64> {
         match self {
             Self::Dsd { source, .. } => {
-                Ok(source.seek(frame * DOP_BYTES_PER_FRAME)? / DOP_BYTES_PER_FRAME)
+                Ok(source.seek(frame.saturating_mul(DOP_BYTES_PER_FRAME))? / DOP_BYTES_PER_FRAME)
             }
             Self::Pcm(source) => source.seek(frame),
         }

@@ -623,8 +623,9 @@ impl Session {
         let frames_played = self.output.state.frames_played.load(Ordering::Relaxed);
         let written = self.feed.frames_written.load(Ordering::Relaxed);
         Progress {
-            elapsed: frames_played.min(self.track.total_frames) as f64
-                / f64::from(self.device.pcm_rate),
+            elapsed: (frames_played.min(self.track.total_frames) as f64
+                / f64::from(self.device.pcm_rate))
+            .min(self.track.duration),
             frames_played,
             underrun_frames: self.output.state.underrun_frames.load(Ordering::Relaxed),
             queued_frames: written.saturating_sub(frames_played),

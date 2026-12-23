@@ -51,14 +51,13 @@ pub struct NativeInfo {
     pub name: String,
     pub format: DsdFormat,
     pub frame_rate: u32,
-    /// Straight from the reader. `total_frames` divides it, so storing the frame count
-    /// instead would round a file that is not a whole number of frames down.
-    pub bytes_per_channel: u64,
+    /// Exact DSD length per channel, excluding any terminal silence.
+    pub samples: u64,
 }
 
 impl NativeInfo {
     const fn total_frames(&self) -> u64 {
-        self.bytes_per_channel / native::BYTES_PER_SUBSLOT as u64
+        self.samples.div_ceil(8 * native::BYTES_PER_SUBSLOT as u64)
     }
 }
 
@@ -242,7 +241,7 @@ impl NativeSession {
             name: target.name.clone(),
             format,
             frame_rate,
-            bytes_per_channel: source.total_bytes_per_channel(),
+            samples: source.sample_count(),
         };
 
         let state = Arc::new(PlaybackState::default());
@@ -402,7 +401,8 @@ impl NativeSession {
 
     pub fn elapsed(&self) -> f64 {
         let played = self.state.frames_played.load(Ordering::Relaxed);
-        played.min(self.info.total_frames()) as f64 / f64::from(self.info.frame_rate)
+        (played.min(self.info.total_frames()) as f64 / f64::from(self.info.frame_rate))
+            .min(self.info.samples as f64 / f64::from(self.info.format.rate.hz()))
     }
 
     pub fn underrun_frames(&self) -> u64 {
@@ -572,7 +572,7 @@ mod tests {
                 channels: 2,
             },
             frame_rate: 352_800,
-            bytes_per_channel,
+            samples: bytes_per_channel * 8,
         }
     }
 
@@ -582,7 +582,7 @@ mod tests {
         let info = info(403);
 
         assert_eq!(info.total_frames(), 101);
-        assert_eq!(info.bytes_per_channel, 403);
+        assert_eq!(info.samples, 403 * 8);
     }
 
     #[test]
@@ -612,6 +612,6 @@ mod tests {
         let info = info(404);
 
         assert_eq!(info.total_frames(), 101);
-        assert_eq!(info.bytes_per_channel, 404);
+        assert_eq!(info.samples, 404 * 8);
     }
 }
