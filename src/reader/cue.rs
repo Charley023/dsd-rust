@@ -4,6 +4,7 @@
 //! sheet beside it. The sheet names the audio file and gives each track a start time, so the
 //! file opens as the tracks the sheet describes rather than as one recording.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -232,6 +233,8 @@ fn parse(text: &str, dir: &Path) -> Result<Vec<CueTrack>> {
     let mut album = TrackTags::default();
     let mut pending: Vec<Pending> = Vec::new();
     let mut file = None;
+    let mut file_modes = HashMap::new();
+    let mut in_data_track = false;
     let mut file_index = 0;
     for line in text.lines() {
         let tokens = tokenise(line);
@@ -244,9 +247,49 @@ fn parse(text: &str, dir: &Path) -> Result<Vec<CueTrack>> {
                     bail!("a FILE line names no file");
                 };
                 file_index += 1;
-                file = Some(resolve(dir, name));
+                let named = dir.join(name.replace('\\', "/"));
+                let audio = resolve(&named);
+                let key = named.canonicalize().unwrap_or(named);
+                let audio_key = audio.canonicalize().unwrap_or_else(|_| audio.clone());
+                file = Some((key, audio_key, audio));
             }
-            "TRACK" => open_track(&mut pending, arguments, file.as_ref(), file_index)?,
+            "TRACK" => {
+                let [number, mode, ..] = arguments else {
+                    bail!("a TRACK line gives no number and mode");
+                };
+                let (named, audio_key, path) = file
+                    .as_ref()
+                    .with_context(|| format!("track {number} comes before any FILE line"))?;
+                in_data_track = !mode.eq_ignore_ascii_case("AUDIO");
+                // Repeated FILE lines can refer to the same source. Only AUDIO
+                // tracks can use a replacement rip with a different extension.
+                let replacement = (!in_data_track && named != audio_key).then_some(audio_key);
+                for key in std::iter::once(named).chain(replacement) {
+                    if file_modes
+                        .insert(key.clone(), in_data_track)
+                        .is_some_and(|data| data != in_data_track)
+                    {
+                        bail!(
+                            "ambiguous mixed-mode CUE: audio and data share {}",
+                            key.display()
+                        );
+                    }
+                }
+                if !in_data_track {
+                    let number = number
+                        .parse()
+                        .with_context(|| format!("{number} is not a track number"))?;
+                    pending.push(Pending {
+                        number,
+                        file: path.clone(),
+                        file_index,
+                        index0: None,
+                        index1: None,
+                        tags: TrackTags::default(),
+                    });
+                }
+            }
+            _ if in_data_track => continue,
             "TITLE" => assign(&mut pending, &mut album, arguments, |tags, text| {
                 tags.title = Some(text);
             }),
@@ -271,37 +314,6 @@ fn parse(text: &str, dir: &Path) -> Result<Vec<CueTrack>> {
     // The album title names the album; a track's own TITLE is what names the track.
     album.album = album.title.take();
     Ok(link(pending, &album))
-}
-
-/// An audio track starts collecting its own tags. A data track is skipped, so that the audio
-/// tracks either side of it keep their numbers and the data never plays.
-fn open_track(
-    pending: &mut Vec<Pending>,
-    arguments: &[&str],
-    file: Option<&PathBuf>,
-    file_index: usize,
-) -> Result<()> {
-    let [number, mode, ..] = arguments else {
-        bail!("a TRACK line gives no number and mode");
-    };
-    if !mode.eq_ignore_ascii_case("AUDIO") {
-        return Ok(());
-    }
-    let number: u32 = number
-        .parse()
-        .with_context(|| format!("{number} is not a track number"))?;
-    let Some(file) = file else {
-        bail!("track {number} comes before any FILE line");
-    };
-    pending.push(Pending {
-        number,
-        file: file.clone(),
-        file_index,
-        index0: None,
-        index1: None,
-        tags: TrackTags::default(),
-    });
-    Ok(())
 }
 
 /// Text before the first track names the album; text after one names that track.
@@ -366,10 +378,9 @@ fn link(pending: Vec<Pending>, album: &TrackTags) -> Vec<CueTrack> {
 
 /// Where a sheet's `FILE` actually is: beside the sheet under the name it gives, or under the
 /// same stem in a container this player reads, for a rip whose sheet still names the source.
-fn resolve(dir: &Path, name: &str) -> PathBuf {
-    let named = dir.join(name.replace('\\', "/"));
+fn resolve(named: &Path) -> PathBuf {
     if named.is_file() {
-        return named;
+        return named.to_path_buf();
     }
     for extension in AUDIO_EXTENSIONS {
         let candidate = named.with_extension(extension);
@@ -377,7 +388,7 @@ fn resolve(dir: &Path, name: &str) -> PathBuf {
             return candidate;
         }
     }
-    named
+    named.to_path_buf()
 }
 
 /// Split a line into its command and arguments, keeping a quoted argument whole.

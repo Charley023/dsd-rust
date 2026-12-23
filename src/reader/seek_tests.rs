@@ -181,6 +181,26 @@ fn mixed_cue_rejects_shared_audio_and_data_files() {
     }
 }
 
+#[test]
+fn mixed_cue_checks_repeated_files_and_preserves_separate_audio() {
+    let dir = crate::test_dir::tempdir().unwrap();
+    let path = dir.path().join("mixed.cue");
+    fs::write(dir.path().join("side.flac"), variable_flac()).unwrap();
+    for data in ["side.wav", "./side.flac", "side.bin"] {
+        fs::write(&path, format!("FILE side.wav WAVE\nTRACK 01 AUDIO\nINDEX 01 00:00:01\nFILE {data} BINARY\nTRACK 02 MODE1/2352\nTITLE Data\nINDEX 01 00:00:02\n")).unwrap();
+        if data != "side.bin" {
+            assert!(format!("{:#}", tracks_of(&path).unwrap_err()).contains("mixed-mode"));
+            continue;
+        }
+        let tracks = tracks_of(&path).unwrap();
+        assert_eq!(tracks.len(), 1);
+        let mut src = Sequence::new(&tracks, 0, Repeat::Off).source(1).unwrap();
+        let mut out = vec![];
+        while src.read(&mut out).unwrap() != 0 {}
+        assert_eq!(out, ramp(588, 1331));
+    }
+}
+
 fn ramp(start: i32, end: i32) -> Vec<i32> {
     (start..end)
         .flat_map(|i| [(13 * i - 400) << 8, (500 - 7 * i) << 8])
