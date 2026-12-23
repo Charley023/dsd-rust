@@ -140,6 +140,34 @@ fn sacd_continuations_and_overlapping_track_sectors() {
 }
 
 #[test]
+fn sacd_plain_dsd_seeks_past_continuation_only_sectors() {
+    let dir = crate::test_dir::tempdir().unwrap();
+    let periods = [PA, PB, PA];
+    // Plain DSD interleaves one byte per channel. Each frame spans five
+    // sectors. Only the first has a timecode, with no DST packet count.
+    let data = reference(&periods, 0, 1);
+    let mut sectors = Vec::new();
+    for (frame, payload) in data.chunks_exact(2 * FRAME).enumerate() {
+        for (index, chunk) in payload.chunks(2000).enumerate() {
+            let mut bytes = if index == 0 {
+                vec![0x24, 0x90, 0, 1, 0, frame as u8]
+            } else {
+                vec![0x20, 0x10, 0]
+            };
+            bytes[1] |= (chunk.len() >> 8) as u8;
+            bytes[2] = chunk.len() as u8;
+            bytes.extend(chunk);
+            bytes.resize(2048, 0);
+            sectors.push(bytes);
+        }
+    }
+    let tracks = image(&dir.path().join("raw.iso"), &[(524, 15, 4500, 3)], &sectors);
+    for offset in [0, FRAME - 4, FRAME, FRAME + 2020, 2 * FRAME, 3 * FRAME - 4] {
+        check_suffix(&tracks, &periods, offset);
+    }
+}
+
+#[test]
 fn sacd_missing_or_duplicate_frame_cannot_substitute_another_timecode() {
     let dir = crate::test_dir::tempdir().unwrap();
     for time in [0, 2] {
