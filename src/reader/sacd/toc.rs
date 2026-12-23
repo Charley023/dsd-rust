@@ -177,10 +177,17 @@ fn read_area(data: &[u8]) -> Result<Area> {
     for index in 0..count {
         let mut tags = std::mem::take(&mut titles[index]);
         tags.track = Some(index as u32 + 1);
+        ensure!(
+            lengths[index] != 0 && durations[index] != 0,
+            "empty SACD track"
+        );
+        let end_lsn = starts[index]
+            .checked_add(lengths[index])
+            .ok_or_else(|| anyhow::anyhow!("SACD track sector range overflows"))?;
         tracks.push(Track {
             number: index as u32 + 1,
             start_lsn: starts[index],
-            end_lsn: starts[index] + lengths[index],
+            end_lsn,
             start_frame: times[index],
             frames: durations[index],
             tags,

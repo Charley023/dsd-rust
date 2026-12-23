@@ -82,6 +82,10 @@ impl Disc {
         };
         let channels = self.toc.area.channels;
         let file = File::open(&self.path)?;
+        ensure!(
+            u64::from(track.end_lsn) * SECTOR as u64 <= file.metadata()?.len(),
+            "SACD track extends past the end of the image"
+        );
         let mut reader = SacdReader {
             file: BufReader::with_capacity(READ_BUFFER, file),
             format: DsdFormat {
@@ -121,7 +125,10 @@ struct Demux {
     buffer: Vec<u8>,
     /// The frame being assembled, and how many more packets it is waiting for.
     payload: Vec<u8>,
-    packets_left: i32,
+    packets_left: u8,
+    // Only a track entry or seek can legitimately begin mid-frame.
+    leading: bool,
+    pending_error: Option<anyhow::Error>,
     started: bool,
     dst_encoded: bool,
     timecode: u32,
@@ -138,6 +145,8 @@ impl Demux {
             buffer: vec![0; SECTOR],
             payload: Vec::with_capacity(FRAME_BYTES * 2),
             packets_left: 0,
+            leading: true,
+            pending_error: None,
             started: false,
             dst_encoded: false,
             timecode: 0,
@@ -148,6 +157,9 @@ impl Demux {
     /// Start again at `sector`, dropping the frame that was being assembled.
     fn restart(&mut self, sector: u32) {
         self.sector = sector;
+        self.leading = true;
+        self.pending_error = None;
+        self.packets_left = 0;
         self.started = false;
         self.payload.clear();
         self.ready.clear();
@@ -158,7 +170,11 @@ impl Demux {
             if let Some(frame) = self.ready.pop_front() {
                 return Ok(Some(frame));
             }
+            if let Some(error) = self.pending_error.take() {
+                return Err(error);
+            }
             if self.sector >= self.end {
+                ensure!(!self.started, "incomplete SACD frame at end of track");
                 return Ok(None);
             }
             self.read_sector(file)?;
@@ -173,22 +189,25 @@ impl Demux {
         let read = file.read_exact(&mut buffer);
         self.cursor = Some(self.sector + 1);
         self.sector += 1;
-        read?;
-        self.parse(&buffer);
+        // A later malformed packet must not erase an already completed
+        // frame, including the last frame of a track in a shared sector.
+        if read.is_ok() {
+            self.pending_error = self.parse(&buffer).err();
+        }
         self.buffer = buffer;
-        Ok(())
+        Ok(read?)
     }
 
     /// Split one sector into packets and hand any frame they complete to the ready queue.
     /// A sector that does not describe audio is skipped rather than refused: the areas a
     /// track spans are the disc's own, and a reader that stopped at the first odd one would
     /// drop the rest of the track.
-    fn parse(&mut self, sector: &[u8]) {
+    fn parse(&mut self, sector: &[u8]) -> Result<()> {
         let packets = usize::from(sector[0] >> 5);
         let frame_infos = usize::from((sector[0] >> 2) & 7);
         let dst_encoded = sector[0] & 1 == 1;
         if packets == 0 || packets > MAX_PACKETS || frame_infos > MAX_PACKETS {
-            return;
+            return Ok(());
         }
         let info_bytes = if dst_encoded { 4 } else { 3 };
         let info_base = 1 + packets * 2;
@@ -198,54 +217,65 @@ impl Demux {
         for index in 0..packets {
             let head = sector[1 + index * 2];
             let length = (usize::from(head & 7) << 8) | usize::from(sector[2 + index * 2]);
-            if cursor + length > SECTOR {
-                self.started = false;
-                return;
-            }
+            ensure!(length <= SECTOR - cursor, "SACD packet exceeds sector");
             if (head >> 3) & 7 == DATA_TYPE_AUDIO {
                 if head & 0x80 != 0 {
-                    if info >= frame_infos {
-                        self.started = false;
-                        return;
-                    }
+                    ensure!(info < frame_infos, "missing SACD frame info");
+                    ensure!(!self.started, "incomplete SACD frame before next start");
                     let at = info_base + info * info_bytes;
-                    self.open_frame(&sector[at..at + info_bytes], dst_encoded);
+                    self.open_frame(&sector[at..at + info_bytes], dst_encoded)?;
                     info += 1;
                 }
-                self.append(&sector[cursor..cursor + length]);
+                if !self.leading {
+                    ensure!(self.started, "unexpected SACD continuation packet");
+                    ensure!(
+                        self.dst_encoded == dst_encoded,
+                        "SACD encoding changed inside a frame"
+                    );
+                    ensure!(length > 0, "empty SACD audio packet");
+                    self.append(&sector[cursor..cursor + length])?;
+                }
             }
             cursor += length;
         }
+        Ok(())
     }
 
-    fn open_frame(&mut self, info: &[u8], dst_encoded: bool) {
+    fn open_frame(&mut self, info: &[u8], dst_encoded: bool) -> Result<()> {
         self.timecode = u32::from(info[0]) * 60 * FRAME_RATE
             + u32::from(info[1]) * FRAME_RATE
             + u32::from(info[2]);
         self.dst_encoded = dst_encoded;
         self.packets_left = if dst_encoded {
-            i32::from((info[3] >> 2) & 0x1F)
+            let count = (info[3] >> 2) & 0x1F;
+            ensure!(count != 0, "zero DST packet count");
+            count
         } else {
             0
         };
         self.payload.clear();
+        self.leading = false;
         self.started = true;
+        Ok(())
     }
 
     /// Add one packet to the frame being assembled, and publish the frame once it is whole.
-    fn append(&mut self, packet: &[u8]) {
-        if !self.started {
-            return;
-        }
-        self.payload.extend_from_slice(packet);
-        self.packets_left -= 1;
+    fn append(&mut self, packet: &[u8]) -> Result<()> {
         let complete = if self.dst_encoded {
+            // At most 31 nonempty packets of at most 2047 bytes each.
+            self.packets_left = self
+                .packets_left
+                .checked_sub(1)
+                .context("too many DST packets")?;
             self.packets_left == 0
         } else {
-            self.payload.len() >= self.channels * FRAME_BYTES
+            let remaining = self.channels * FRAME_BYTES - self.payload.len();
+            ensure!(packet.len() <= remaining, "oversized raw SACD frame");
+            packet.len() == remaining
         };
+        self.payload.extend_from_slice(packet);
         if !complete {
-            return;
+            return Ok(());
         }
         self.ready.push_back(Frame {
             timecode: self.timecode,
@@ -253,6 +283,7 @@ impl Demux {
             data: std::mem::take(&mut self.payload),
         });
         self.started = false;
+        Ok(())
     }
 }
 
@@ -468,7 +499,7 @@ mod tests {
         let mut demux = Demux::new(2, 0, sectors.len() as u32);
         for data in sectors {
             demux.sector += 1;
-            demux.parse(&data);
+            demux.parse(&data).unwrap();
         }
         demux
     }
@@ -503,14 +534,12 @@ mod tests {
 
     #[test]
     fn a_packet_claiming_more_bytes_than_a_sector_holds_drops_the_frame() {
-        let demux = demux_over(vec![sector(&[(true, 40)], 0, 1, 1), {
-            let mut bad = vec![0_u8; SECTOR];
-            bad[0] = (1 << 5) | (1 << 2) | 1;
-            bad[1] = 0x80 | (2 << 3) | 7;
-            bad[2] = 0xFF;
-            bad
-        }]);
-
+        let mut demux = demux_over(vec![sector(&[(true, 40)], 0, 1, 1)]);
+        let mut bad = vec![0_u8; SECTOR];
+        bad[0] = (1 << 5) | (1 << 2) | 1;
+        bad[1] = 0x80 | (2 << 3) | 7;
+        bad[2] = 0xFF;
+        assert!(demux.parse(&bad).is_err());
         assert_eq!(demux.ready.len(), 1);
     }
 
@@ -518,10 +547,10 @@ mod tests {
     fn an_uncompressed_frame_completes_on_its_own_length() {
         let mut demux = Demux::new(2, 0, 1);
         demux.channels = 2;
-        demux.open_frame(&[0, 0, 5], false);
-        demux.append(&vec![0x69; FRAME_BYTES]);
+        demux.open_frame(&[0, 0, 5], false).unwrap();
+        demux.append(&vec![0x69; FRAME_BYTES]).unwrap();
         assert!(demux.ready.is_empty());
-        demux.append(&vec![0x69; FRAME_BYTES]);
+        demux.append(&vec![0x69; FRAME_BYTES]).unwrap();
 
         assert_eq!(demux.ready.len(), 1);
         assert_eq!(demux.ready[0].data.len(), FRAME_BYTES * 2);
