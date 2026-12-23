@@ -133,6 +133,8 @@ final class Player: ObservableObject {
     @Published var selectedDevice = ""
     var onTransportChange: (() -> Void)?
     var onArtwork: ((UUID, CGImage?) -> Void)?
+    // Rust assigns increasing stream IDs for the lifetime of this helper.
+    private var latestStream: UInt64 = 0
     private var lastStreamID: String?
     @Published private var dismissedUnderrun: String?
     @Published var transport = Transport() {
@@ -729,12 +731,13 @@ final class Player: ObservableObject {
         guard !additions.isEmpty else { return }
         perform {
             if next && self.transport.active {
+                self.queueInstalled = false
                 let reply = try await self.backend.request(["NEXT"] + additions.flatMap { [$0.path, $0.trackNumber] })
                 guard reply.count == 14, reply[0] == "INSERTED", let index = Int(reply[1]),
                       (0...self.queued.count).contains(index) else { throw self.invalidReply }
-                self.queued.insert(contentsOf: additions, at: index)
-                self.queuedList = nil
-                try self.apply(Array(reply.dropFirst(2)))
+                var proposed = self.queued
+                proposed.insert(contentsOf: additions, at: index)
+                try self.apply(Array(reply.dropFirst(2)), source: .queue(proposed, nil))
                 self.saveProgress()
             } else {
                 let tracks = next ? additions + self.queued : self.queued + additions
@@ -844,10 +847,28 @@ final class Player: ObservableObject {
     private enum StatusSource { case transport, queue([Recording], UUID?), repeatMode }
 
     private func apply(_ fields: [String], source: StatusSource = .transport) throws {
-        guard fields.count >= 12, fields[0] == "STATUS", let index = Int(fields[2]),
-              let elapsed = Double(fields[3]), let duration = Double(fields[4]), let rate = Int(fields[8]) else {
-            throw invalidReply
+        // Validate against the proposed queue before publishing any part of an edit.
+        let count: Int
+        if case let .queue(tracks, _) = source { count = tracks.count }
+        else { count = queued.count }
+        guard fields.count >= 12, fields[0] == "STATUS", let index = Int(fields[2]), index >= 0,
+              let elapsed = Double(fields[3]), elapsed.isFinite, elapsed >= 0,
+              let duration = Double(fields[4]), duration.isFinite, elapsed <= duration,
+              let rate = UInt32(fields[8]) else { throw invalidReply }
+        switch fields[1] {
+        case "stopped":
+            guard elapsed == 0, duration == 0, rate == 0, fields[5].isEmpty,
+                  fields[6].isEmpty, fields[7].isEmpty, fields[10].isEmpty else { throw invalidReply }
+        case "playing", "paused":
+            guard index < count, duration > 0, rate > 0, !fields[5].isEmpty, !fields[6].isEmpty,
+                  ["native DSD", "DoP", "PCM"].contains(fields[7]),
+                  (fields[7] == "PCM") == fields[5].hasPrefix("PCM"),
+                  fields[10] == "integer" || (fields[7] != "native DSD" && fields[10] == "float32")
+            else { throw invalidReply }
+        default: throw invalidReply
         }
+        let detail = SignalPath.details(fields, outputUID: playbackOutput, minimumStream: latestStream)
+        if let id = detail["stream_id"].flatMap(UInt64.init) { latestStream = id }
         if case let .queue(tracks, list) = source {
             queued = tracks
             queuedList = list
@@ -861,9 +882,9 @@ final class Player: ObservableObject {
         let wasNative = transport.carrier == "native DSD"
         transport = Transport(state: fields[1], index: index, elapsed: elapsed, duration: duration,
                               format: fields[5], device: fields[6], outputUID: playbackOutput,
-                              carrier: fields[7], rate: rate,
+                              carrier: fields[7], rate: Int(rate),
                               sampleEncoding: fields[10], warning: fields[11],
-                              detail: SignalPath.details(fields))
+                              detail: detail)
         if wasNative && !transport.active {
             if fields[9].isEmpty && playbackOutput != selectedDevice {
                 returningOutput = (playbackOutput, .now + .seconds(3))

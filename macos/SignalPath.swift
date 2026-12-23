@@ -11,14 +11,67 @@ struct SignalPath {
     let stream: Transport
     let cue: Bool
 
-    static func details(_ fields: [String]) -> [String: String] {
+    static func details(_ fields: [String], outputUID: String = "", minimumStream: UInt64 = 0) -> [String: String] {
         guard fields.count >= 14, fields.count.isMultiple(of: 2),
-              fields[1] != "stopped", fields[12] == "DIAGNOSTICS", fields[13] == "1" else { return [:] }
+              fields[0] == "STATUS", ["playing", "paused"].contains(fields[1]),
+              fields[12] == "DIAGNOSTICS", fields[13] == "1" else { return [:] }
         var result = [String: String]()
-        for i in stride(from: 14, to: fields.count, by: 2) { result[fields[i]] = fields[i+1] }
+        for i in stride(from: 14, to: fields.count, by: 2) {
+            let key = fields[i]
+            guard !key.isEmpty, result.updateValue(fields[i + 1], forKey: key) == nil else { return [:] }
+        }
         guard result["state"] == fields[1], result["queue_index"] == fields[2],
               result["carrier"] == fields[7], result["carrier_hz"] == fields[8],
-              result["device"] == fields[6] else { return [:] }
+              result["device"] == fields[6], let hz = UInt32(fields[8]), hz > 0,
+              let id = UInt64(result["stream_id"] ?? ""), id > 0, id >= minimumStream else { return [:] }
+        if let uid = result["requested_uid"], !outputUID.isEmpty, uid != outputUID { return [:] }
+        if let encoding = result["encoding"], encoding != fields[10] { return [:] }
+        if let error = result["error"], error != fields[9] { return [:] }
+        for key in ["exclusive", "mixing_disabled"] {
+            if let text = result[key], !["true", "false"].contains(text) { return [:] }
+        }
+        for key in ["track_frames", "queue_frames", "queued_frames", "underrun_frames", "continuous_transitions",
+                    "buffer_frames", "claim_attempts", "claim_polls"] {
+            if let text = result[key], UInt64(text) == nil { return [:] }
+        }
+        func number(_ key: String) -> UInt32? { result[key].flatMap(UInt32.init) }
+        for key in ["source_hz", "source_bits", "carrier_bits", "storage_bits", "channels", "output_channels"] {
+            if result[key] != nil && (number(key) ?? 0) == 0 { return [:] }
+        }
+        if let a = number("channels"), let b = number("output_channels"), a > b { return [:] }
+        let native = fields[7] == "native DSD"
+        let pcm = fields[7] == "PCM"
+        if let kind = result["source_encoding"], kind != (pcm ? "PCM" : "DSD") { return [:] }
+        if let container = result["source_container"],
+           !(pcm ? ["FLAC"] : ["DSF", "DSDIFF", "SACD"]).contains(container) { return [:] }
+        let width: UInt64 = pcm ? 1 : native ? 32 : 16
+        if let rate = number("source_hz"), UInt64(rate) != UInt64(hz) * width { return [:] }
+        if let bits = number("source_bits"), pcm ? bits > 24 : bits != 1 { return [:] }
+        let carrierBits: UInt32? = pcm ? number("source_bits") : native ? 32 : 24
+        if let bits = number("carrier_bits"), bits != carrierBits { return [:] }
+        if let size = number("storage_bits") {
+            guard [8, 16, 24, 32].contains(size), size >= (carrierBits ?? 0),
+                  !(native || fields[10] == "float32") || size == 32 else { return [:] }
+        }
+        if native {
+            if result["exclusive"] == "false" || result["mixing_disabled"] == "false" { return [:] }
+            if let ms = result["claim_ms"], !(Double(ms).map { $0.isFinite && $0 >= 0 } ?? false) { return [:] }
+            for key in ["usb_control", "usb_stream", "usb_alt"] {
+                if let text = result[key], UInt8(text) == nil { return [:] }
+            }
+            for key in ["usb_out", "usb_feedback"] {
+                if let text = result[key] {
+                    guard text.hasPrefix("0x"), let endpoint = UInt8(text.dropFirst(2), radix: 16),
+                          (endpoint & 0x80 != 0) == (key == "usb_feedback") else { return [:] }
+                }
+            }
+            if let usb = result["usb_id"] {
+                let parts = usb.split(separator: ":", omittingEmptySubsequences: false)
+                guard parts.count == 2, parts.allSatisfy({ $0.count == 4 && UInt16($0, radix: 16) != nil }) else { return [:] }
+            }
+        } else if result.keys.contains(where: { $0.hasPrefix("usb_") || $0.hasPrefix("claim_") }) {
+            return [:]
+        }
         return result
     }
 
@@ -73,7 +126,9 @@ struct SignalPath {
         return "No audio processing in the player"
     }
     var access: String {
-        if stream.carrier == "native DSD" { return "USB interfaces held exclusively" }
+        if stream.carrier == "native DSD" {
+            return data["exclusive"] == "true" ? "USB interfaces held exclusively" : "Exclusive access unconfirmed"
+        }
         let mixing = data["mixing_disabled"] == "true" ? "Mixing switch off" : "Mixing switch unconfirmed"
         return "Exclusive access  " + flag("exclusive") + " · " + mixing
     }
