@@ -692,6 +692,74 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unreadable_dsd_is_not_a_tagless_import_and_valid_entries_survive() {
+        let dir = crate::test_dir::tempdir().unwrap();
+        let good = dir.path().join("untagged.dsf");
+        let bad = dir.path().join("broken.dsf");
+        let iso = dir.path().join("broken.iso");
+        let missing = dir.path().join("gone.dsf");
+        std::fs::write(&good, reader::dsf::tests::dsf_file(1, 17, 1)).unwrap();
+        std::fs::write(&bad, b"broken!").unwrap();
+        std::fs::write(&iso, b"not a disc").unwrap();
+        let mut bridge = Bridge::default();
+        let good = good.to_str().unwrap();
+        let bad = bad.to_str().unwrap();
+        let iso = iso.to_str().unwrap();
+        let missing = missing.to_str().unwrap();
+        let valid = bridge.request(&["IMPORT_MEDIA", good]).unwrap();
+        assert_eq!(valid.len(), 21);
+        assert!(!valid[3].is_empty());
+        assert_eq!(valid[18], "DSF");
+        assert_eq!(valid[20], (17.0_f64 / 2_822_400.0).to_string());
+        for action in ["IMPORT_MEDIA", "IMPORT_DETAIL", "IMPORT", "OPEN"] {
+            for file in [bad, iso, missing] {
+                let error = bridge.request(&[action, file]).unwrap_err();
+                assert!(format!("{error:#}").contains(file));
+            }
+        }
+        for paths in [
+            vec!["IMPORT_MEDIA", bad, good, iso, good, missing],
+            vec!["IMPORT_MEDIA", iso, good, bad],
+            vec!["IMPORT_MEDIA", dir.path().to_str().unwrap()],
+        ] {
+            assert_eq!(bridge.request(&paths).unwrap(), valid);
+        }
+        assert_eq!(bridge.request(&["STATUS"]).unwrap().len(), 12);
+        assert!(bridge.engine.is_none());
+    }
+
+    #[test]
+    fn import_validates_the_first_sacd_frame_without_losing_other_tracks() {
+        let dir = crate::test_dir::tempdir().unwrap();
+        let path = dir.path().join("disc.iso");
+        let mut image = vec![0; 520 * 2048];
+        let toc = &mut image[510 * 2048..];
+        toc[..8].copy_from_slice(b"SACDMTOC");
+        toc[64..68].copy_from_slice(&520u32.to_be_bytes());
+        toc[84..86].copy_from_slice(&4u16.to_be_bytes());
+        image.extend(reader::sacd::toc::tests::area_toc(
+            &[(524, 1, 0, 1), (525, 1, 1, 1)],
+            &[],
+        ));
+        let frame = include_bytes!("../tests/fixtures/stereo-predictor.dst");
+        for (i, len) in [2, frame.len()].into_iter().enumerate() {
+            let mut sector = vec![0; 2048];
+            sector[..7].copy_from_slice(&[0x25, 0x90, len as u8, 0, 0, i as u8, 4]);
+            sector[7..7 + len].copy_from_slice(&frame[..len]);
+            image.extend(sector);
+        }
+        std::fs::write(&path, image).unwrap();
+        let mut bridge = Bridge::default();
+        let reply = bridge
+            .request(&["IMPORT_MEDIA", path.to_str().unwrap()])
+            .unwrap();
+        assert_eq!(reply.len(), 21);
+        assert_eq!(reply[2], "2");
+        assert_eq!(reply[18], "SACD");
+        assert!(bridge.engine.is_none());
+    }
+
+    #[test]
     fn playlist_media_reports_source_sample_rates() {
         let folder = crate::test_dir::tempdir().unwrap();
         let dsf = folder.path().join("stereo.dsf");
