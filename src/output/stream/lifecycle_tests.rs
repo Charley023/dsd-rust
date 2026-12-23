@@ -1,0 +1,209 @@
+//! No HAL calls. Each test owns a simulated registration on its own thread.
+use super::*;
+use std::cell::RefCell;
+
+#[derive(Default)]
+struct Faults {
+    fail: Vec<&'static str>,
+    calls: Vec<&'static str>,
+}
+thread_local! {static HAL: RefCell<Faults> = RefCell::default();}
+fn inject(fail: &[&'static str]) {
+    HAL.with(|h| {
+        *h.borrow_mut() = Faults {
+            fail: fail.to_vec(),
+            calls: vec![],
+        }
+    });
+}
+fn call(name: &'static str) -> OSStatus {
+    HAL.with(|h| {
+        let mut h = h.borrow_mut();
+        h.calls.push(name);
+        if h.fail.contains(&name) { -1 } else { 0 }
+    })
+}
+fn calls() -> Vec<&'static str> {
+    HAL.with(|h| h.borrow().calls.clone())
+}
+pub(super) unsafe fn stop(id: u32, proc: AudioDeviceIOProcID) -> OSStatus {
+    assert!(id == 0 && proc.is_some());
+    call("stop")
+}
+pub(super) unsafe fn destroy(id: u32, proc: AudioDeviceIOProcID) -> OSStatus {
+    assert!(id == 0 && proc.is_some());
+    call("destroy")
+}
+pub(super) unsafe fn create(
+    id: u32,
+    proc: AudioDeviceIOProcID,
+    _: *mut c_void,
+    out: &mut AudioDeviceIOProcID,
+) -> OSStatus {
+    assert!(id == 0 && proc.is_some());
+    let status = call("create");
+    if status == 0 {
+        *out = proc;
+    }
+    status
+}
+fn output(running: bool) -> Output {
+    let (context, state) = super::tests::context(&[1, 2], 2);
+    let layout = unsafe { std::mem::zeroed() };
+    Output {
+        device: Device(0),
+        stream: Stream(0),
+        proc_id: Some(io_proc),
+        context: Box::into_raw(Box::new(context)),
+        original_format: layout,
+        original_rate: 44100.,
+        original_virtual: layout,
+        original_buffer: None,
+        mixing_disabled: false,
+        hogged: false,
+        running,
+        restore_mixing: false,
+        was_default_output: false,
+        physical_layout: layout,
+        virtual_layout: layout,
+        encoding: Encoding::Float32,
+        buffer_frames: 0,
+        state,
+    }
+}
+
+#[test]
+fn failed_retirement_keeps_callback_storage_live() {
+    for fail in [&["stop"][..], &["destroy"], &["stop", "destroy"]] {
+        inject(fail);
+        let stream = output(true);
+        let context = stream.context;
+        let state = stream.state.clone();
+        drop(stream);
+        assert_eq!(calls(), ["stop", "destroy"]);
+        assert_eq!(
+            Arc::strong_count(&state),
+            2,
+            "HAL may still call the client"
+        );
+        assert!(state.silence.load(Ordering::Acquire));
+        // Only this simulator can prove that no later callback will run.
+        let mut client = unsafe { Box::from_raw(context) };
+        client.fill(&mut [0; 16], 2);
+        drop(client);
+        assert_eq!(Arc::strong_count(&state), 1);
+    }
+}
+#[test]
+fn failed_unbind_never_installs_another_callback() {
+    inject(&["destroy"]);
+    let mut stream = output(false);
+    let context = stream.context;
+    let state = stream.state.clone();
+    let result = stream.create_proc();
+    drop(stream);
+    assert!(result.is_err());
+    assert_eq!(calls(), ["destroy"]);
+    assert_eq!(Arc::strong_count(&state), 2);
+    drop(unsafe { Box::from_raw(context) });
+}
+#[test]
+fn successful_sessions_retire_exactly_once() {
+    for _ in 0..256 {
+        inject(&[]);
+        let stream = output(true);
+        let state = stream.state.clone();
+        drop(stream);
+        assert_eq!(calls(), ["stop", "destroy"]);
+        assert_eq!(Arc::strong_count(&state), 1);
+    }
+}
+
+#[test]
+fn startup_rebind_and_rollback_preserve_both_errors() {
+    for fault in ["create", "destroy"] {
+        inject(&["start", fault, "restore"]);
+        let mut stream = output(false);
+        let context = stream.context;
+        let state = stream.state.clone();
+        let start = stream.start_with(&AtomicBool::new(false), |_| Ok(()), |_, _| call("start"));
+        let result =
+            crate::player::with_handback(start, stream.close_with(restore_failure)).unwrap_err();
+        assert!(result.is::<CleanupFailure>());
+        let message = format!("{result:#}");
+        assert!(
+            message.contains("AudioDeviceStart")
+                && message.contains("restore")
+                && message.contains(if fault == "create" {
+                    "AudioDeviceCreate"
+                } else {
+                    "AudioDeviceDestroy"
+                }),
+            "{message}"
+        );
+        drop(stream);
+        if fault == "destroy" {
+            assert_eq!(calls(), ["start", "destroy", "restore"]);
+            assert_eq!(Arc::strong_count(&state), 2);
+            drop(unsafe { Box::from_raw(context) });
+        } else {
+            assert_eq!(calls(), ["start", "destroy", "create", "restore"]);
+            assert_eq!(Arc::strong_count(&state), 1);
+        }
+    }
+}
+
+fn restore_failure() -> Result<()> {
+    assert_ne!(call("restore"), 0);
+    bail!("device disconnected during restore")
+}
+
+#[test]
+fn disconnect_during_close_preserves_every_failure_and_never_retries() {
+    inject(&["stop", "destroy", "restore"]);
+    let mut stream = output(true);
+    let context = stream.context;
+    let state = stream.state.clone();
+    let result = crate::player::with_handback::<()>(
+        Err(anyhow!("reader failed")),
+        stream.close_with(restore_failure),
+    )
+    .unwrap_err();
+    let message = format!("{result:#}");
+    for reason in [
+        "reader failed",
+        "AudioDeviceStop",
+        "AudioDeviceDestroy",
+        "disconnected",
+    ] {
+        assert!(message.contains(reason), "{message}");
+    }
+    assert!(result.is::<CleanupFailure>());
+    stream.close_with(|| panic!("double restore")).unwrap();
+    drop(stream);
+    assert_eq!(calls(), ["stop", "destroy", "restore"]);
+    assert_eq!(Arc::strong_count(&state), 2);
+    drop(unsafe { Box::from_raw(context) });
+}
+
+#[test]
+fn partial_start_rolls_back_without_stopping_an_unstarted_proc() {
+    for _ in 0..64 {
+        inject(&["restore"]);
+        let mut stream = output(false);
+        let state = stream.state.clone();
+        let failed = stream.start_with(
+            &AtomicBool::new(false),
+            |_| bail!("layout changed"),
+            |_, _| panic!("unexpected start"),
+        );
+        let message = format!(
+            "{:#}",
+            crate::player::with_handback(failed, stream.close_with(restore_failure)).unwrap_err()
+        );
+        assert!(message.contains("layout changed") && message.contains("disconnected"));
+        drop(stream);
+        assert_eq!(calls(), ["destroy", "restore"]);
+        assert_eq!(Arc::strong_count(&state), 1);
+    }
+}

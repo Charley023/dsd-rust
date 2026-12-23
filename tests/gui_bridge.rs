@@ -197,3 +197,71 @@ fn cli_failure_preserves_the_error_and_limits_local_history() {
     assert!(text.contains("Reason:") && text.contains("missing-device-uid-for-regression"));
     assert!(text.contains("CLI") && text.contains("missing.dsf"));
 }
+
+#[test]
+fn stop_and_quit_pass_stalled_artwork_and_metadata_in_fifo_order() {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::time::{Duration, Instant};
+    let mut failures = Vec::new();
+    for (request, command) in [("ARTWORK", "STOP"), ("MEDIA_INFO", "QUIT")] {
+        let dir = test_dir::tempdir().unwrap();
+        let path = dir.path().join("slow.dsf");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut child = bridge(dir.path(), false);
+        let mut input = child.stdin.take().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        writeln!(input, "HELLO\t1").unwrap();
+        assert_eq!(lines.next().unwrap().unwrap(), "READY\t1");
+        writeln!(input, "{request}\t{}\t", path.display()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let writer = loop {
+            if let Ok(w) = fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path)
+            {
+                break w;
+            }
+            assert!(Instant::now() < deadline, "reader did not open FIFO");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let (send, recv) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            for line in lines {
+                send.send(line.unwrap()).unwrap()
+            }
+        });
+        let start = Instant::now();
+        writeln!(input, "{command}").unwrap();
+        let first = recv.recv_timeout(Duration::from_millis(750));
+        if first.is_err() {
+            failures.push(request);
+        }
+        drop(writer);
+        let read = || recv.recv_timeout(Duration::from_secs(3)).unwrap();
+        let reply = first.unwrap_or_else(|_| read());
+        let response = read();
+        eprintln!("{request} -> {command}: {:?}", start.elapsed());
+        if !failures.contains(&request) {
+            assert!(reply.starts_with("ERROR\t"), "{reply}");
+        }
+        if command == "STOP" {
+            assert!(response.starts_with("STATUS\tstopped\t"));
+            writeln!(input, "STATUS\nQUIT").unwrap();
+            assert!(read().starts_with("STATUS\tstopped\t"));
+            assert_eq!(read(), "BYE");
+        } else {
+            assert_eq!(response, "BYE");
+        }
+        assert!(child.wait().unwrap().success());
+        reader.join().unwrap();
+        assert!(recv.try_recv().is_err());
+    }
+    assert!(failures.is_empty(), "waited for storage: {failures:?}");
+}

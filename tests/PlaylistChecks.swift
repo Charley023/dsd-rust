@@ -533,6 +533,66 @@ struct PlaylistChecks {
         await restored.shutdown()
     }
 
+    @MainActor private static func checkInterrupts(in folder: URL, saved: SavedPlaylists) async throws {
+        let spy = folder.appendingPathComponent("interrupt")
+        // The helper cannot finish a seek until the frontend sends Stop or Quit.
+        // Supply both replies in ONE write to exercise pipe framing.
+        try #"""
+        #!/bin/bash
+        while IFS= read -r line; do
+            case "$line" in
+                HELLO*) printf 'READY\t1\n' ;;
+                OUTPUTS*) printf 'OUTPUTS\tTest Output\tTest Output\tTest Output\n' ;;
+                SEEK_AT*)
+                    touch "$(dirname "$0")/entered"
+                    if ! IFS= read -r -t 1 control; then
+                        printf 'ERROR\ttimeout\n'
+                        continue
+                    fi
+                    case "$control" in
+                        STOP) printf 'STATUS\tplaying\t0\t98\t120\tDSD256\tTest Output\tnative DSD\t352800\t\tinteger\t\nSTATUS\tstopped\t0\t0\t0\t\t\t\t0\tcleanup failed\t\t\n' ;;
+                        QUIT) printf 'ERROR\tinterrupted\nERROR\tcleanup failed\n'; exit ;;
+                        *) printf 'ERROR\twrong command\nERROR\twrong reply\n' ;;
+                    esac ;;
+                QUIT) printf 'BYE\n'; exit ;;
+                *) printf 'STATUS\tstopped\t0\t0\t0\t\t\t\t0\t\t\t\n' ;;
+            esac
+        done
+        """#.write(to: spy, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: spy.path)
+        let entered = folder.appendingPathComponent("entered")
+        let store = folder.appendingPathComponent("interrupt.json")
+        var failures = [String]()
+        for quit in [false,true] {
+            try saved.save(to: store)
+            let model = Player(backend: Backend(executable: spy), storeURL: store)
+            await model.start()
+            model.transport = Transport(state: quit ? "paused" : "playing")
+            model.command(["SEEK_AT","0","98"])
+            for _ in 0..<200 where !FileManager.default.fileExists(atPath: entered.path) {
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            try FileManager.default.removeItem(at: entered)
+            let start = ContinuousClock.now
+            let enabled = model.canStop
+            var failure: String?
+            if quit { failure = await model.shutdown() }
+            else {
+                model.command(["STOP"])
+                for _ in 0..<400 where model.busy { try await Task.sleep(nanoseconds: 5_000_000) }
+                failure = model.lastFailure
+                await model.shutdown()
+            }
+            let elapsed = start.duration(to: .now)
+            print("pending seek quit=\(quit) \(elapsed)")
+            if !enabled || failure != "cleanup failed" || elapsed >= .milliseconds(800) ||
+                model.busy || model.bookmark?.elapsed == 98 || (!quit && model.transport.active) {
+                failures.append("quit=\(quit) \(elapsed) \(failure ?? "nil")")
+            }
+        }
+        if !failures.isEmpty { throw BridgeError.message("Blocked transport: \(failures)") }
+    }
+
     @MainActor private static func checkReplies(in folder: URL, spy: URL, saved: SavedPlaylists) async throws {
         let store = folder.appendingPathComponent("replies.json")
         try saved.save(to: store)
@@ -730,6 +790,7 @@ struct PlaylistChecks {
         done
         """#.write(to: spy, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: spy.path)
+        try await checkInterrupts(in: folder, saved: saved)
         try await checkReplies(in: folder, spy: spy, saved: saved)
         try FileManager.default.removeItem(at: log)
         try await checkAlbumMove(in: folder, spy: spy, log: log, saved: saved)

@@ -6,10 +6,18 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use coreaudio_sys::{
-    AudioBufferList, AudioDeviceCreateIOProcID, AudioDeviceDestroyIOProcID, AudioDeviceIOProcID,
-    AudioDeviceStart, AudioDeviceStop, AudioObjectID, AudioStreamBasicDescription,
-    AudioStreamRangedDescription, AudioTimeStamp, OSStatus, kAudioFormatFlagIsNonMixable,
-    kAudioFormatLinearPCM,
+    AudioBufferList, AudioDeviceIOProcID, AudioDeviceStart, AudioObjectID,
+    AudioStreamBasicDescription, AudioStreamRangedDescription, AudioTimeStamp, OSStatus,
+    kAudioFormatFlagIsNonMixable, kAudioFormatLinearPCM,
+};
+#[cfg(not(test))]
+use coreaudio_sys::{AudioDeviceCreateIOProcID, AudioDeviceDestroyIOProcID, AudioDeviceStop};
+#[cfg(test)]
+mod lifecycle_tests;
+#[cfg(test)]
+use lifecycle_tests::{
+    create as AudioDeviceCreateIOProcID, destroy as AudioDeviceDestroyIOProcID,
+    stop as AudioDeviceStop,
 };
 use rtrb::Consumer;
 use tracing::debug;
@@ -1012,7 +1020,10 @@ mod tests {
         }
     }
 
-    fn context(payloads: &[i32], stream_channels: usize) -> (IoContext, Arc<PlaybackState>) {
+    pub(super) fn context(
+        payloads: &[i32],
+        stream_channels: usize,
+    ) -> (IoContext, Arc<PlaybackState>) {
         let (mut producer, consumer) = RingBuffer::<i32>::new(payloads.len().max(1) * 2);
         for payload in payloads {
             producer.push(*payload).expect("ring has room");

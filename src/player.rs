@@ -70,6 +70,15 @@ pub(crate) fn prepare_reader<T: Send + 'static>(
     }
 }
 
+#[cfg(test)]
+pub(crate) fn seek_reader<T: Send + 'static>(
+    _: &Arc<AtomicBool>,
+    source: &Arc<Mutex<T>>,
+    work: impl FnOnce(&mut T) -> Result<u64> + Send + 'static,
+) -> Result<u64> {
+    work(&mut *source.lock().unwrap())
+}
+
 /// Wait for the ring or its producer without blocking Stop and Quit.
 pub(crate) fn wait_prefill(stop: &AtomicBool, mut ready: impl FnMut() -> bool) -> Result<()> {
     loop {
@@ -1273,6 +1282,108 @@ mod tests {
         target.restart.as_mut().unwrap().released -= MAX_RESTART_WAIT;
         target.wait_for_restart(&stop).unwrap();
         assert!(target.restart.is_none());
+    }
+
+    #[test]
+    fn replacement_interrupts_stalled_dsf_and_iso_before_late_completion() {
+        use super::*;
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = crate::test_dir::tempdir().unwrap();
+        let mut engine = offline_engine();
+        for i in 0..8 {
+            let disc = i % 2 == 1;
+            let path = dir
+                .path()
+                .join(format!("{i}.{}", if disc { "iso" } else { "dsf" }));
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let track = if disc {
+                TrackRef::of_disc(path.clone(), 1)
+            } else {
+                TrackRef::file(path.clone())
+            };
+            engine.load(vec![track], 0);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let writer = loop {
+                if let Ok(w) = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&path)
+                {
+                    break w;
+                }
+                assert!(Instant::now() < deadline, "reader did not open FIFO");
+                thread::sleep(PARK);
+            };
+            let start = Instant::now();
+            let missing = format!("replacement-{i}.dsf");
+            engine.load(vec![TrackRef::file(missing.clone().into())], 0);
+            let result = engine
+                .barrier()
+                .unwrap()
+                .recv_timeout(Duration::from_millis(750));
+            eprintln!("replacement {i}: {:?}", start.elapsed());
+            drop(writer);
+            result.expect("replacement waited on the previous file");
+            assert!(
+                engine
+                    .synchronized_status()
+                    .unwrap()
+                    .error
+                    .unwrap()
+                    .contains(&missing)
+            );
+            engine.stop();
+        }
+        engine.shutdown().unwrap();
+    }
+
+    #[test]
+    fn cancellation_during_source_lock_or_seek_releases_owner_before_reader() {
+        use super::*;
+        use std::sync::mpsc::channel;
+        for locked in [false, true] {
+            let stop = Arc::new(AtomicBool::new(false));
+            let token = stop.clone();
+            let source = Arc::new(Mutex::new(()));
+            let held = locked.then(|| source.lock().unwrap());
+            let reader = source.clone();
+            let (enter, entered) = channel();
+            let (release, gate) = channel();
+            let (send, recv) = channel();
+            let owner = thread::spawn(move || {
+                if locked {
+                    enter.send(()).unwrap();
+                }
+                let result = seek_reader(&token, &reader, move |_| {
+                    if !locked {
+                        enter.send(()).unwrap();
+                        gate.recv().unwrap();
+                    }
+                    Ok(777)
+                });
+                send.send(result).unwrap();
+            });
+            entered.recv_timeout(Duration::from_secs(2)).unwrap();
+            let start = Instant::now();
+            stop.store(true, Ordering::Release);
+            let result = recv.recv_timeout(Duration::from_millis(750));
+            eprintln!("blocked lock={locked}: {:?}", start.elapsed());
+            drop(held);
+            let _ = release.send(());
+            owner.join().unwrap();
+            assert!(result.unwrap().unwrap_err().is::<PlaybackCancelled>());
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Arc::strong_count(&source) != 1 {
+                assert!(Instant::now() < deadline);
+                thread::sleep(PARK);
+            }
+        }
     }
 
     fn offline_engine() -> crate::engine::Engine {
