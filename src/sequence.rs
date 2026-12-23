@@ -525,6 +525,101 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn dsf_capacity_and_duration_follow_samples_through_the_queue() {
+        let dir = crate::test_dir::tempdir().unwrap();
+        for n in [1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65, 97] {
+            let (track, _) = fixture(dir.path(), "tail.dsf", n, 2_822_400, 1);
+            let direct = reader::open(&track).unwrap();
+            let expected = n as f64 / 2_822_400.0;
+            assert_eq!(direct.total_frames(), n.div_ceil(16) as u64);
+            assert_eq!(direct.duration_secs(), expected);
+            for width in [16, 32] {
+                let plan = Sequence::new(std::slice::from_ref(&track), 0, Repeat::Off);
+                let queued = plan.source(width).unwrap();
+                assert_eq!(queued.duration_secs(), expected);
+                assert_eq!(plan.current().info.duration, expected);
+                assert_eq!(plan.current().info.total_frames, (n as u64).div_ceil(width));
+                assert_eq!(queued.into_dsd().unwrap().sample_count(), n as u64);
+            }
+        }
+    }
+
+    #[test]
+    fn dsf_resume_partial_word_and_join_pad_only_the_end() {
+        let dir = crate::test_dir::tempdir().unwrap();
+        for seed in [1, 2] {
+            for n in [1usize, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65, 97] {
+                let (a, raw) = fixture(dir.path(), "first.dsf", n, 2_822_400, seed);
+                let (b, next) = fixture(dir.path(), "next.dsf", 21, 2_822_400, seed + 1);
+                for width in [16usize, 32] {
+                    for joined in [false, true] {
+                        let mut tracks = vec![a.clone()];
+                        if joined {
+                            tracks.push(b.clone());
+                        }
+                        let plan = Sequence::new(&tracks, 0, Repeat::Off);
+                        let mut source = plan.source(width as u64).unwrap();
+                        let seconds = (n as f64 - 0.5) / 2_822_400.0;
+                        let start = (n - 1) / width * width;
+                        let mut wire = vec![];
+                        if width == 16 {
+                            let word = crate::player::seek_to(
+                                0.0,
+                                seconds,
+                                176400.0,
+                                source.total_frames().saturating_sub(1),
+                            );
+                            assert_eq!(word as usize * width, start, "DoP resume at {n} bits");
+                            assert_eq!(source.seek(word).unwrap(), word);
+                            let mut samples = vec![];
+                            while source.read(&mut samples).unwrap() != 0 {}
+                            for word in samples {
+                                wire.extend((word as u16).to_be_bytes());
+                            }
+                        } else {
+                            let mut dsd = source.into_dsd().unwrap();
+                            let byte = crate::player::seek_to(
+                                0.0,
+                                seconds,
+                                352800.0,
+                                dsd.total_bytes_per_channel() - 1,
+                            );
+                            assert_eq!(dsd.seek(byte / 4 * 4).unwrap(), (start / 8) as u64);
+                            let mut planes = vec![vec![0; dsd.chunk_bytes()].into_boxed_slice(); 2];
+                            loop {
+                                let count = dsd.read(&mut planes).unwrap();
+                                if count == 0 {
+                                    break;
+                                }
+                                crate::native::pack_planes(
+                                    &[&planes[0][..count], &planes[1][..count]],
+                                    &mut wire,
+                                );
+                            }
+                        }
+                        for ch in 0..2 {
+                            let mut bits = raw[ch][start..].to_vec();
+                            if joined {
+                                bits.extend_from_slice(&next[ch]);
+                            }
+                            while bits.len() % width != 0 {
+                                bits.push((0x69 >> (7 - bits.len() % 8)) & 1);
+                            }
+                            let slot = width / 8;
+                            let actual: Vec<_> = wire
+                                .chunks_exact(2 * slot)
+                                .flat_map(|f| &f[ch * slot..(ch + 1) * slot])
+                                .flat_map(|b| (0..8).rev().map(move |i| (b >> i) & 1))
+                                .collect();
+                            assert_eq!(actual, bits, "{width} bits, {n} samples, channel {ch}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn native_subslots_are_the_exact_concatenated_bits_at_unaligned_seams() {
         let dir = crate::test_dir::tempdir().unwrap();
         let (tracks, expected) = joined_fixture(dir.path());

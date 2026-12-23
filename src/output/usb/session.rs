@@ -578,10 +578,10 @@ mod tests {
 
     #[test]
     fn a_file_that_is_not_a_whole_number_of_frames_keeps_every_byte_it_has() {
-        // One byte short of 101 frames: the frame count floors, the byte count must not.
+        // One byte short of 101 frames: the final byte group still needs a slot.
         let info = info(403);
 
-        assert_eq!(info.total_frames(), 100);
+        assert_eq!(info.total_frames(), 101);
         assert_eq!(info.bytes_per_channel, 403);
     }
 
