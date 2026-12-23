@@ -24,6 +24,8 @@ The native SwiftUI app bundles a single long-lived Rust helper. SwiftUI manages 
 | `DIAGNOSTICS` | Read a versioned key/value snapshot from the active helper. Help → Copy Playback Diagnostics copies it during playback or after a playback error. |
 | `PAUSE`, `SEEK`, `STOP`, `STATUS`, `QUIT` | Control transport and return the actual playback state. |
 
+DSF imports validate the audio layout before allocating per-channel scratch. SACD imports also decode the first frame of each candidate track. The helper logs unreadable DSD entries and retains valid occurrences in order. If none are readable it returns the existing error reply. Metadata refresh stays positional. Swift validates each active status against the acknowledged or proposed queue before applying an edit or updating the bookmark.
+
 ## Window and macOS integration
 
 The one primary SwiftUI window keeps the album list on the left. The current queue occurrence takes precedence over the browsing selection for artwork and metadata. AppKit remembers the frame and SwiftUI stores the inspector preference separately from playlist JSON. The [signal path reference](SIGNAL_PATH.md) defines evidence and counter scope.

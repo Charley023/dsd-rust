@@ -1,5 +1,38 @@
 # Development status
 
+## Phase 6.3 · DSD source integrity · December 23, 2026
+
+**Software verification passed. Hardware acceptance remains pending.** Continue from the Phase 6.3 `macos-gui` checkpoint in the isolated checkout or its complete bundle. It descends from verified Phase 6.2 `b201a86`, including the original [Phase 6.1 review](PLAYBACK_ENGINE_REVIEW.md). The primary checkout still points at `b085f07`. Its index and working files were left alone. The accepted release remains 0.1.2.
+
+[Project instructions](../AGENTS.md) and the [roadmap](../ROADMAP.md) now prioritize NativeDSD.com DSF, personal SACD extractions and ISO playback through external DACs. Existing DFF, CUE, FLAC and PCM paths remain in the regression suite.
+
+### Corrections and evidence
+
+| Review scope | Reproduction before the fix | Verified behavior |
+| --- | --- | --- |
+| 4 · DSF accounting | A 17-sample resume landed at bit 0 instead of 16. Native capacity for 403 bytes was 100 words. A saved timestamp for word 15 could convert back to 14. | The sequencer forwards exact sample counts. Duration uses samples per channel divided by source rate. Terminal capacity rounds up to 16 or 32 bits. The native example now needs 101 words. A saved boundary round-trips, while the preceding representable time still selects the previous word. |
+| 9 · DSF validation | A tiny stereo file could determine allocation size through an impossible stride. Truncation was only detected on read. | Before allocation, checked arithmetic locates the last required byte across all planes and compares it with data, file, metadata and physical limits. Only the last plane may omit its terminal padding. Large strides are read in sections of at most 4,096 bytes per plane. Standard groups keep one sequential read. A file shortened after opening still yields its complete prefix and an error. |
+| 9 · SACD | Zero DST counts could accumulate data or be superseded. A stray continuation could be ignored. Overflowing track extents panicked in debug. | Track ranges are checked. Only an initial partial frame at track entry or seek can be skipped. DST assembly requires a nonzero five-bit count, consistent encoding, nonempty packets and completion before a new start. Surplus packets in the same sector invalidate the affected frame. Earlier complete frames remain available. |
+| 10 · Imports | Seven invalid DSF bytes produced a playlist row. A broken ISO could discard other selections. A corrupt compressed first frame could pass the TOC check. | DSF layout is checked and the first SACD frame of each imported track is decoded offline. Tagless audio retains its fallback name and media fields. Readable entries survive mixed selections and folder imports. A wholly unreadable DSD selection reports an error without replacing the playlist. |
+| 10 · Status | The scripted helper could publish an unknown state, nonfinite times, impossible positions, duplicate metrics or an invalid replacement index. | Swift checks the core snapshot against the proposed occurrence list before changing it or a bookmark. Invalid core data clears live readings. Invalid optional details are discarded separately. A native carrier alone cannot establish exclusive access. A delayed poll loses to a newer command. |
+
+### Verification record
+
+- The initial checkout passed 207 Rust unit tests and 4 integration tests. Regression cases were run before the corresponding changes. Test checkpoints include `e2e2fca`, `33293c9`, `03abd74`, `30cb835`, `8429ff4` and `aa4d401`. The final implementation is `c38801f`.
+- The complete [documented commands](TESTING.md) passed. Both locked, offline debug and release runs passed **220 unit tests and 4 integration tests**, with zero failures or ignored tests. Formatting and Clippy passed with the existing DST loop allowance. The isolated macOS build, Swift regression script, standalone copy, system linkage, idle worker and strict signature checks passed.
+- `src/sequence.rs` compares chronological bits generated independently of the packers, including both DSF bit orders, different channel contents, widths 16 and 32, resume and compatible joins. The only allowed tail is the missing portion of the final word, filled from the 0x69 pattern. Source, segment and output agreed on 1, 2, 2 and 3 DoP words for 13, 17, 31 and 33 samples respectively.
+- A separate offline repeat of the review harness alternated 8,193 pairs of 13-bit DSF and 16-bit DFF. Both widths matched every one of 237,597 source bits per channel, 16,385 joins and 59,400 packed bytes including the terminal pad. The callback regression independently checked DoP marker phase. This exercises many transitions, not hours of device playback.
+- DSF controls include one through six channels, DSD512, an 8,194-byte stride, omitted padding and an ID3 body over 8 MiB. SACD controls include a valid 31-packet compressed frame, separate and shared starts, continuation-only sectors, nonzero offsets and overlapping track boundaries. The independent predictor patterns and raw DSD references still match both packings. The original two-start seek returns all 2,352 expected DoP frames. Phase 6.2 mixed CUE rejection, separate files, FLAC seek identity, short tails and bounded spans remain green.
+- `tests/PlaylistChecks.swift` uses a real idle helper, valid tagless DSF fixtures, temporary stores and a scripted helper for transport. Checks cover the existing 20-field media and 12-field status records, stopped zeros, native, DoP and PCM, simultaneous warnings, stale polls, invalid queue replacements and insertions, legacy stores and bookmarks.
+
+### Compatibility and acceptance
+
+Stricter validation can reject damaged rips that previously played a prefix. Nonstandard large DSF blocks incur extra seeks. SACD import performs one decode per track and cannot detect corruption later in the recording. Mixed imports log skipped sources on helper stderr without adding a new UI or protocol field. Missing Finder entries can also be filtered before dispatch. Status revision checks and stream IDs cannot identify every logically stale but otherwise valid unversioned reply. Clearing an invalid reading does not certify device release.
+
+No DAC received test data. Before promotion, use known-good purchases, SACD extractions and representative raw and supported DST images. Check import completeness, displayed durations, bookmarks near the end, seeks through shared sectors, natural consecutive movements and signal-path readings. Repeat RU7 native DSD256, DC-Elite native DSD512 and DC-Elite DoP256 listening checks. Keep malformed and synthetic fixtures offline.
+
+The previously accepted app executables, both baseline binaries, three installers, prior checkpoint archives and Phase 6.2 bundle retained their recorded hashes. No installation, packaging, publication or push took place. USB acquisition, matching, transfer timing, playback ring capacity, Core Audio ownership, worker architecture, transport selection and DST arithmetic remain unchanged. Findings 5–8, hardware lifetime work and dedicated DFF repairs remain deferred.
+
 ## Phase 6.2 · Reader corrections · December 23, 2026
 
 **Local development checkpoint only.** Continue on `macos-gui` in the isolated development checkout or a fresh clone of its bundle. The primary checkout still has a stale branch and index. Do not use its HEAD as the release baseline.
