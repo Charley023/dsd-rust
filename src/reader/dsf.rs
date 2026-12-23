@@ -341,11 +341,67 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn truncated_data_stops_at_the_last_complete_block_pair() {
-        let mut file = dsf_file(8, 160, 2);
-        file.truncate(file.len() - BLOCK - 3);
+    fn impossible_dsf_extents_and_zero_rates_fail_on_open() {
+        for (at, field) in [
+            (72, 65536u32.to_le_bytes().to_vec()),
+            (64, u64::MAX.to_le_bytes().to_vec()),
+            (84, u64::MAX.to_le_bytes().to_vec()),
+            (56, 0u32.to_le_bytes().to_vec()),
+            (72, 0u32.to_le_bytes().to_vec()),
+        ] {
+            let mut file = dsf_file(8, 32, 1);
+            file[at..at + field.len()].copy_from_slice(&field);
+            assert!(DsfReader::new(Cursor::new(file)).is_err(), "field at {at}");
+        }
+    }
 
-        let mut reader = DsfReader::new(Cursor::new(file)).unwrap();
+    #[test]
+    fn large_dsf_stride_uses_bounded_planes_and_accepts_omitted_padding() {
+        let stride = 8194usize;
+        let length = stride + 3;
+        for channels in 1..=6usize {
+            let mut file = dsf_file(8, (length * 8 - 1) as u64, 0);
+            file[52..56].copy_from_slice(&(channels as u32).to_le_bytes());
+            file[56..60].copy_from_slice(&22_579_200u32.to_le_bytes());
+            file[72..76].copy_from_slice(&(stride as u32).to_le_bytes());
+            let mut expected = vec![vec![]; channels];
+            for group in 0..2 {
+                for (c, plane) in expected.iter_mut().enumerate() {
+                    for i in 0..stride {
+                        if group == 1 && i >= 3 {
+                            if c + 1 < channels {
+                                file.push(0xff);
+                            }
+                        } else {
+                            let value = (c * 23 + group * 53 + i) as u8;
+                            file.push(value);
+                            plane.push(value);
+                        }
+                    }
+                }
+            }
+            let end = file.len() as u64;
+            file[84..92].copy_from_slice(&(end - 80).to_le_bytes());
+            if channels == 6 {
+                file[20..28].copy_from_slice(&end.to_le_bytes());
+                file.extend(b"ID3\x03\0\0\x04\0\0\x01");
+                file.resize(file.len() + (8 << 20) + 1, 0);
+            }
+            let mut reader = DsfReader::new(Cursor::new(file)).unwrap();
+            assert!(reader.chunk_bytes() <= 4096);
+            assert_eq!(drain(&mut reader), expected);
+            assert_eq!(reader.seek(stride as u64 + 2).unwrap(), stride as u64);
+            for (ch, bytes) in drain(&mut reader).iter().enumerate() {
+                assert_eq!(bytes, &expected[ch][stride..]);
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_data_stops_at_the_last_complete_block_pair() {
+        // Simulate a file truncated after the layout check at open.
+        let mut reader = DsfReader::new(Cursor::new(dsf_file(8, 160, 3))).unwrap();
+        reader.inner.get_mut().truncate(92 + 2 * BLOCK + 5);
         let mut planes = vec![vec![0; BLOCK].into_boxed_slice(); 2];
         assert_eq!(reader.read(&mut planes).unwrap(), BLOCK);
         assert_eq!(planes[0].as_ref(), &[0, 1, 2, 3, 4, 5, 6, 7]);
@@ -369,10 +425,7 @@ pub(crate) mod tests {
             if boundary != "eof" {
                 file.extend_from_slice(b"ID3\x03\0\0\0\0\0\0");
             }
-            let mut reader = DsfReader::new(Cursor::new(file)).unwrap();
-            let mut planes = vec![vec![0xee; 4].into_boxed_slice(); 2];
-            assert!(reader.read(&mut planes).is_err(), "{boundary}");
-            assert!(planes.iter().all(|p| p.as_ref() == [0xee; 4]));
+            assert!(DsfReader::new(Cursor::new(file)).is_err(), "{boundary}");
         }
     }
 
@@ -400,9 +453,7 @@ pub(crate) mod tests {
             }
             assert_eq!(reader.read(&mut planes).unwrap(), 0);
             file.pop();
-            let mut reader = DsfReader::new(Cursor::new(file)).unwrap();
-            reader.seek(9).unwrap();
-            assert!(reader.read(&mut planes).is_err());
+            assert!(DsfReader::new(Cursor::new(file)).is_err());
         }
     }
 

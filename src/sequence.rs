@@ -901,21 +901,18 @@ pub(crate) mod tests {
     fn truncated_declared_payload_reports_failure() {
         let dir = crate::test_dir::tempdir().unwrap();
         let (a, _) = fixture(dir.path(), "short.dsf", 256, 2_822_400, 1);
+        let run = Sequence::new(std::slice::from_ref(&a), 0, Repeat::Off);
+        let mut src = run.source(16).unwrap();
         fs::OpenOptions::new()
             .write(true)
             .open(&a.path)
             .unwrap()
             .set_len(108)
             .unwrap();
-        let run = Sequence::new(&[a], 0, Repeat::Off);
-        let mut src = run.source(16).unwrap();
+        assert!(run.source(16).is_err());
         let mut prefix = Vec::new();
         assert_eq!(src.read(&mut prefix).unwrap(), 4);
-        assert!(
-            src.read(&mut prefix)
-                .unwrap_err()
-                .to_string()
-                .contains("ended after")
-        );
+        assert!(src.read(&mut prefix).is_err());
+        assert_eq!(prefix.len(), 8);
     }
 }
