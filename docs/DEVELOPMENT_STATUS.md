@@ -1,5 +1,13 @@
 # Development status
 
+## Release 0.1.3 · December 23, 2026
+
+The owner requested a formal release of Phase 6.4. The [0.1.3 release](releases/0.1.3.md) uses the isolated `macos-gui` checkpoint `5542f1a` with package version 0.1.3 and bundle build 4. The installed test app and helper matched the Phase 6.4 binaries before packaging. No playback code, album grouping rules, dependencies, bundle identifier or data paths changed during promotion.
+
+Both locked offline test profiles passed 234 unit and 5 integration tests. Formatting, documented Clippy, the macOS build, Swift checks, standalone copy and strict code signing passed. The compressed Apple silicon DMG passed image verification and a lossless round trip. Mounting is unavailable in this environment. Reading the HFS+ catalog directly verified all seven files, executable bits and the Applications link. The extracted app passed strict signature verification and its helper completed an idle handshake, stopped-status query and clean Quit.
+
+The release was prepared in a separate checkout. The installed copy, old DMGs, baseline binaries and previous checkpoints remain untouched. The local annotated tag is `v0.1.3`. Public distribution is a separate step. No new hardware acceptance results were supplied. Retain the physical verification plan and the Phase 6.5 endurance work.
+
 ## Phase 6.4 · Playback responsiveness and DAC lifecycle · December 23, 2026
 
 **Software verification passed. Physical acceptance remains open for Phases 6.2–6.4.** Use the isolated `macos-gui` tip containing implementation `7b4bf96` and this handoff. Its complete backup is `rust-in-peace-phase-6.4.bundle`. The parent development baseline is Phase 6.3 `cf11ee0`, including `c38801f`. The primary checkout still points to `b085f07`. Keep its working files, index and earlier backups intact. The accepted application and installers remain at their previous versions.

@@ -12,9 +12,9 @@ and shares its playback engine with the command-line and terminal interfaces.
 
 ## macOS desktop player
 
-**[Download Rust in Peace 0.1.2 for Apple silicon](https://github.com/Charley023/dsd-rust/releases/download/v0.1.2/Rust-in-Peace-0.1.2-arm64.dmg)**
+**[GitHub releases for Apple silicon](https://github.com/Charley023/dsd-rust/releases)**
 
-macOS 13 or later · 2.1 MB · [Release notes](https://github.com/Charley023/dsd-rust/releases/tag/v0.1.2)
+Rust in Peace 0.1.3 · macOS 13 or later · 2.1 MiB · [Release notes](docs/releases/0.1.3.md)
 
 1. Quit any running copy of Rust in Peace or DSD Player.
 2. Open the DMG and drag **Rust in Peace** onto **Applications**.
@@ -34,10 +34,10 @@ If you saved the DMG in Downloads, run this command in Terminal and compare the
 result with the checksum below.
 
 ```sh
-shasum -a 256 "$HOME/Downloads/Rust-in-Peace-0.1.2-arm64.dmg"
+shasum -a 256 "$HOME/Downloads/Rust-in-Peace-0.1.3-arm64.dmg"
 ```
 
-`829f5554ccf6badb894db0d5fe43247f52a2db4e5f6c79c07525edec8550ba9c`
+`6263e40ed802faac8aa2e5aeeed95fb0e971d25489da4a27f7bf52dc05d0cbde`
 
 </details>
 
