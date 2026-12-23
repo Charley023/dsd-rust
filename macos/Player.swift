@@ -39,6 +39,31 @@ struct Transport {
     var detail = [String: String]()
     var active: Bool { state != "stopped" }
 
+    static func snapshot(_ fields: [String], count: Int, outputUID: String, minimumStream: UInt64) -> Transport? {
+        guard fields.count >= 12, fields[0] == "STATUS", let index = Int(fields[2]), index >= 0,
+              let elapsed = Double(fields[3]), elapsed.isFinite, elapsed >= 0,
+              let duration = Double(fields[4]), duration.isFinite, elapsed <= duration,
+              let rate = UInt32(fields[8]) else { return nil }
+        switch fields[1] {
+        case "stopped":
+            guard elapsed == 0, duration == 0, rate == 0, fields[5].isEmpty,
+                  fields[6].isEmpty, fields[7].isEmpty, fields[10].isEmpty else { return nil }
+        case "playing", "paused":
+            guard index < count, duration > 0, rate > 0, !fields[5].isEmpty, !fields[6].isEmpty,
+                  ["native DSD", "DoP", "PCM"].contains(fields[7]),
+                  (fields[7] == "PCM") == fields[5].hasPrefix("PCM"),
+                  fields[10] == "integer" || (fields[7] != "native DSD" && fields[10] == "float32")
+            else { return nil }
+        default: return nil
+        }
+        let detail = SignalPath.details(fields, outputUID: outputUID, minimumStream: minimumStream)
+        return Transport(state: fields[1], index: index, elapsed: elapsed, duration: duration,
+                              format: fields[5], device: fields[6], outputUID: outputUID,
+                              carrier: fields[7], rate: Int(rate),
+                              sampleEncoding: fields[10], warning: fields[11],
+                              detail: detail)
+    }
+
     // STATUS combines the volume warning and a trailing underrun message.
     // Keep the full worker text intact for Signal Path and integrity checks.
     var warnings: (other: String, underrun: String?) {
@@ -342,13 +367,23 @@ final class Player: ObservableObject {
         finderFiles = []
         perform {
             let paths = try await Task.detached(priority: .userInitiated) {
-                try files.map { url -> String in
-                    guard url.isFileURL, Player.supportedExtensions.contains(url.pathExtension.lowercased()),
-                          try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
-                        throw BridgeError.message("Choose DSF, DFF, FLAC, CUE or SACD image files.")
+                let invalid = BridgeError.message("Choose DSF, DFF, FLAC, CUE or SACD image files.")
+                let paths = try files.compactMap { url -> String? in
+                    let ext = url.pathExtension.lowercased()
+                    guard url.isFileURL, Player.supportedExtensions.contains(ext) else { throw invalid }
+                    do {
+                        guard try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                            throw invalid
+                        }
+                    } catch let error as CocoaError where files.count > 1 && ["dsf", "iso"].contains(ext) {
+                        // A missing Finder entry must not veto the other recordings.
+                        if error.code == .fileReadNoSuchFile || error.code == .fileReadNoPermission { return nil }
+                        throw error
                     }
                     return url.path
                 }
+                guard !paths.isEmpty else { throw invalid }
+                return paths
             }.value
             try await self.append(paths)
         }
@@ -734,7 +769,10 @@ final class Player: ObservableObject {
                 self.queueInstalled = false
                 let reply = try await self.backend.request(["NEXT"] + additions.flatMap { [$0.path, $0.trackNumber] })
                 guard reply.count == 14, reply[0] == "INSERTED", let index = Int(reply[1]),
-                      (0...self.queued.count).contains(index) else { throw self.invalidReply }
+                      (0...self.queued.count).contains(index) else {
+                    self.transport = Transport()
+                    throw self.invalidReply
+                }
                 var proposed = self.queued
                 proposed.insert(contentsOf: additions, at: index)
                 try self.apply(Array(reply.dropFirst(2)), source: .queue(proposed, nil))
@@ -851,24 +889,15 @@ final class Player: ObservableObject {
         let count: Int
         if case let .queue(tracks, _) = source { count = tracks.count }
         else { count = queued.count }
-        guard fields.count >= 12, fields[0] == "STATUS", let index = Int(fields[2]), index >= 0,
-              let elapsed = Double(fields[3]), elapsed.isFinite, elapsed >= 0,
-              let duration = Double(fields[4]), duration.isFinite, elapsed <= duration,
-              let rate = UInt32(fields[8]) else { throw invalidReply }
-        switch fields[1] {
-        case "stopped":
-            guard elapsed == 0, duration == 0, rate == 0, fields[5].isEmpty,
-                  fields[6].isEmpty, fields[7].isEmpty, fields[10].isEmpty else { throw invalidReply }
-        case "playing", "paused":
-            guard index < count, duration > 0, rate > 0, !fields[5].isEmpty, !fields[6].isEmpty,
-                  ["native DSD", "DoP", "PCM"].contains(fields[7]),
-                  (fields[7] == "PCM") == fields[5].hasPrefix("PCM"),
-                  fields[10] == "integer" || (fields[7] != "native DSD" && fields[10] == "float32")
-            else { throw invalidReply }
-        default: throw invalidReply
+        guard let snapshot = Transport.snapshot(fields, count: count, outputUID: playbackOutput,
+                                                 minimumStream: latestStream) else {
+            // The worker may already have applied an edit. Never pair its
+            // new occurrence with our unacknowledged queue or old readings.
+            transport = Transport()
+            throw invalidReply
         }
-        let detail = SignalPath.details(fields, outputUID: playbackOutput, minimumStream: latestStream)
-        if let id = detail["stream_id"].flatMap(UInt64.init) { latestStream = id }
+        let index = snapshot.index
+        if let id = snapshot.detail["stream_id"].flatMap(UInt64.init) { latestStream = id }
         if case let .queue(tracks, list) = source {
             queued = tracks
             queuedList = list
@@ -880,11 +909,7 @@ final class Player: ObservableObject {
         }
         let wasActive = transport.active
         let wasNative = transport.carrier == "native DSD"
-        transport = Transport(state: fields[1], index: index, elapsed: elapsed, duration: duration,
-                              format: fields[5], device: fields[6], outputUID: playbackOutput,
-                              carrier: fields[7], rate: Int(rate),
-                              sampleEncoding: fields[10], warning: fields[11],
-                              detail: detail)
+        transport = snapshot
         if wasNative && !transport.active {
             if fields[9].isEmpty && playbackOutput != selectedDevice {
                 returningOutput = (playbackOutput, .now + .seconds(3))
