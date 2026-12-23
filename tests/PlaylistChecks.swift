@@ -36,18 +36,34 @@ struct PlaylistChecks {
         let model = player()
         await model.start()
         let side = folder.appendingPathComponent("100% side.dsf")
-        try Data().write(to: side)
+        // Two ticks of genuine tagless stereo DSF. No playback command is issued.
+        var dsf = Data()
+        func number<T: FixedWidthInteger>(_ n: T) {
+            withUnsafeBytes(of: n.littleEndian) { dsf.append(contentsOf: $0) }
+        }
+        dsf.append(Data("DSD ".utf8))
+        for n in [28,0,0] { number(UInt64(n)) }
+        dsf.append(Data("fmt ".utf8))
+        number(UInt64(52))
+        for n in [1,0,2,2,2822400,1] { number(UInt32(n)) }
+        number(UInt64(75264))
+        number(UInt32(4096))
+        number(UInt32(0))
+        dsf.append(Data("data".utf8))
+        number(UInt64(24576 + 12))
+        dsf.append(Data(repeating: 0x69, count: 24576))
+        try dsf.write(to: side)
         let cue = folder.appendingPathComponent("楽章.cue")
         try """
         FILE "100% side.dsf" WAVE
           TRACK 01 AUDIO
             INDEX 01 00:00:00
           TRACK 02 AUDIO
-            INDEX 01 01:00:00
+            INDEX 01 00:00:01
         """.write(to: cue, atomically: true, encoding: .utf8)
         let first = model.saved.selected
         let single = folder.appendingPathComponent("Encore.dsf")
-        try Data().write(to: single)
+        try dsf.write(to: single)
         let finder = Player(backend: Backend(executable: helper), storeURL: folder.appendingPathComponent("finder.json"))
         finder.openFiles([single])
         await finder.start()
@@ -57,6 +73,17 @@ struct PlaylistChecks {
         finder.openFiles([folder])
         for _ in 0..<100 where finder.busy { try await Task.sleep(nanoseconds: 10_000_000) }
         precondition(!finder.error.isEmpty && finder.recordings.count == 3 && !finder.transport.active)
+        let broken = folder.appendingPathComponent("corrupt.iso")
+        try Data("invalid".utf8).write(to: broken)
+        let bad = folder.appendingPathComponent("bad.dsf")
+        try Data("invalid".utf8).write(to: bad)
+        finder.add(paths: [bad.path, single.path, broken.path])
+        try await finish(finder)
+        precondition(finder.recordings.count == 4 && finder.recordings.allSatisfy { $0.media != nil })
+        let before = finder.recordings.map(\.id)
+        finder.add(paths: [bad.path, broken.path])
+        for _ in 0..<200 where finder.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+        precondition(!finder.error.isEmpty && finder.recordings.map(\.id) == before && !finder.transport.active)
         await finder.shutdown()
 
         let providers = [cue, single].map { NSItemProvider(object: $0 as NSURL) }
@@ -502,6 +529,103 @@ struct PlaylistChecks {
         await restored.shutdown()
     }
 
+    @MainActor private static func checkReplies(in folder: URL, spy: URL, saved: SavedPlaylists) async throws {
+        let store = folder.appendingPathComponent("replies.json")
+        try saved.save(to: store)
+        let model = Player(backend: Backend(executable: spy), storeURL: store)
+        await model.start()
+        let reply = folder.appendingPathComponent("reply")
+        defer { try? FileManager.default.removeItem(at: reply) }
+        let base = ["STATUS","playing","0","27.25","120","DSD256","Test Output","native DSD","352800","","integer",""]
+        let detail = ["DIAGNOSTICS","1","state","playing","queue_index","0","carrier","native DSD","device","Test Output",
+                      "carrier_hz","352800","stream_id","7","source_container","DSF","source_hz","11289600","exclusive","true",
+                      "source_bits","1","source_encoding","DSD","encoding","integer","channels","2","output_channels","2"]
+        func send(_ fields: [String]) throws {
+            try (fields.joined(separator: "\t")+"\n").write(to: reply, atomically: true, encoding: .utf8)
+        }
+        func settle() async throws {
+            for _ in 0..<200 where model.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+            precondition(!model.busy)
+        }
+        var failures = [String]()
+        let ids = model.queued.map(\.id)
+        for (i, value) in [(1,"buffering"),(2,"-1"),(2,"4"),(3,"NaN"),(3,"-1"),(3,"121"),
+                           (4,"inf"),(4,"0"),(4,"-3"),(5,""),(6,""),(7,"other"),(8,"-1"),(8,"0"),(10,"float32")] {
+            var invalid = base
+            invalid[i] = value
+            model.error = ""
+            model.transport = Transport(state: "playing")
+            try send(invalid)
+            await model.poll()
+            if model.transport.active || model.error.isEmpty || model.bookmark?.elapsed != 27.25 ||
+                model.bookmark?.track != ids[0] { failures.append("status field \(i) = \(value)") }
+        }
+        model.inspectorOpen = true
+        model.transport = Transport(state: "playing")
+        try send(base + detail)
+        await model.poll()
+        precondition(model.transport.detail["stream_id"] == "7")
+        let warnings = "Device volume is 90%. Buffer underrun: 9 carrier frames of silence during this stream."
+        var warned = base
+        warned[11] = warnings
+        let corrupt = [detail + ["stream_id","7"], detail + ["claim_ms","NaN"], detail + ["queued_frames","-1"],
+                       detail + ["carrier_bits","16"],detail + ["storage_bits","24"],detail + ["state"],
+                       detail + ["unknown"], detail + ["usb_out","bad"]]
+        var variants = corrupt
+        for (key, value) in [("queue_index","1"),("source_hz","123"),("stream_id","6"),("source_bits","24"),
+                             ("encoding","float32"),("source_encoding","PCM"),("exclusive","false"),("output_channels","1")] {
+            var d = detail
+            d[d.firstIndex(of:key)!+1] = value
+            variants.append(d)
+        }
+        for (i, d) in variants.enumerated() {
+            try send(warned + d)
+            await model.poll()
+            let path = SignalPath(stream: model.transport, cue:false)
+            if !model.transport.active || !model.transport.detail.isEmpty || path.access.contains("held exclusively")
+                || model.transport.warning != warnings { failures.append("diagnostic \(i)") }
+        }
+        // A delayed poll must lose to a transport request that began after it.
+        let gate = folder.appendingPathComponent("gate")
+        let waiting = folder.appendingPathComponent("waiting")
+        try Data().write(to: gate)
+        var late = base
+        late[2] = "1"
+        try send(late)
+        let old = Task { await model.poll() }
+        for _ in 0..<200 where !FileManager.default.fileExists(atPath: waiting.path) {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        precondition(FileManager.default.fileExists(atPath: waiting.path))
+        model.command(["PAUSE"])
+        try FileManager.default.removeItem(at: gate)
+        await old.value
+        try await settle()
+        precondition(model.transport.state == "paused" && model.bookmark?.track == ids[0])
+        var stale = base
+        stale[2] = "3" // valid only in the old queue
+        try send(stale)
+        model.removeQueued(ids[3])
+        try await settle()
+        if model.error.isEmpty || model.queued.map(\.id) != ids { failures.append("queue replaced") }
+        model.transport = Transport(state: "playing")
+        var badInsert = base
+        badInsert[2] = "99"
+        try send(["INSERTED","1"] + badInsert)
+        model.addToQueue([saved.current.tracks[0]], next:true)
+        try await settle()
+        if model.error.isEmpty || model.queued.map(\.id) != ids { failures.append("inserted") }
+        model.transport = Transport(state: "playing")
+        try send(["STATUS","stopped","0","0","0","","","","0","disconnected","",""])
+        await model.poll()
+        precondition(!model.transport.active && model.transport.detail.isEmpty && model.error == "disconnected")
+        await model.shutdown()
+        if !failures.isEmpty {
+            print("Rejected reply checks failed", failures)
+            exit(1)
+        }
+    }
+
     @MainActor private static func checkColdResume(in folder: URL) async throws {
         let store = folder.appendingPathComponent("legacy.json")
         var saved = SavedPlaylists()
@@ -529,6 +653,18 @@ struct PlaylistChecks {
         last_error=''
         while IFS= read -r line; do
             printf '%s\n' "$line" >> "$log"
+            root=$(dirname "$0")
+            case "$line" in
+                STATUS*|QUEUE*|NEXT*)
+                    if test -f "$root/reply"; then
+                        if test -f "$root/gate"; then
+                            touch "$root/waiting"
+                            while test -f "$root/gate"; do sleep 0.01; done
+                        fi
+                        cat "$root/reply"
+                        continue
+                    fi ;;
+            esac
             case "$line" in
                 HELLO*) printf 'READY\t1\n' ;;
                 OUTPUTS*) if test -e "$(dirname "$0")/outputs"; then
@@ -574,6 +710,8 @@ struct PlaylistChecks {
         done
         """#.write(to: spy, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: spy.path)
+        try await checkReplies(in: folder, spy: spy, saved: saved)
+        try FileManager.default.removeItem(at: log)
         try await checkAlbumMove(in: folder, spy: spy, log: log, saved: saved)
         try FileManager.default.removeItem(at: log)
         try await checkRejectedQueue(in: folder, spy: spy, log: log, saved: saved)
