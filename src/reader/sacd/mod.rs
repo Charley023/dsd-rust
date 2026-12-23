@@ -227,7 +227,12 @@ impl Demux {
                     info += 1;
                 }
                 if !self.leading {
-                    ensure!(self.started, "unexpected SACD continuation packet");
+                    if !self.started {
+                        // The last start in this sector underreported its count.
+                        // Do not publish that frame even at the end of a track.
+                        self.ready.pop_back();
+                        bail!("unexpected SACD continuation packet");
+                    }
                     ensure!(
                         self.dst_encoded == dst_encoded,
                         "SACD encoding changed inside a frame"

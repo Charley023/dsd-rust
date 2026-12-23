@@ -118,7 +118,14 @@ pub(crate) fn with_handback<T>(result: Result<T>, release: Result<()>) -> Result
 /// to `total`. Carrier frames for a Core Audio session, DSD bytes for a native one.
 pub(crate) fn seek_to(elapsed: f64, delta: f64, per_second: f64, total: u64) -> u64 {
     let seconds = (elapsed + delta).max(0.0);
-    ((seconds * per_second) as u64).min(total)
+    let unit = ((seconds * per_second) as u64).min(total);
+    // A saved position (unit / rate) can multiply back to just below the
+    // same integer. Correct only an exact round trip, never a nearby seek.
+    if unit < total && (unit + 1) as f64 / per_second == seconds {
+        unit + 1
+    } else {
+        unit
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
