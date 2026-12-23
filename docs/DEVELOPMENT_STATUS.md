@@ -1,5 +1,33 @@
 # Development status
 
+## Phase 6.2 · Reader corrections · December 23, 2026
+
+**Local development checkpoint only.** Continue on `macos-gui` in the isolated development checkout or a fresh clone of its bundle. The primary checkout still has a stale branch and index. Do not use its HEAD as the release baseline.
+
+### Reconciled starting point
+
+- The primary branch and index were at `b085f07`. Its working files matched the contents and executable modes of the latest local checkpoint bundle at `08d4feb`, 59 commits ahead. The additional root copy of the review matched the review checkout. The primary working tree and index were left in place.
+- The published fork's `macos-gui` reference also pointed at `08d4feb`. Upstream `dev` was `1701fd0`. Git transport could not resolve GitHub, so the remote tips were checked through the GitHub API and the local bundle supplied the objects. No upstream changes were incorporated.
+- `08d4feb` changes only the README and status since accepted app commit `6f436c8`. The independent review commit `cab739e` descends from the same app checkpoint. Local merge `7a25513` retains both histories and adds only [the original Phase 6.1 review](PLAYBACK_ENGINE_REVIEW.md) to the release tree. Its SHA-256 is `6f14ba3d85a1561780508f21c27aeb9034e56623a74710b46d04c7154a309941`.
+
+### What changed
+
+| Reader | Decision and evidence |
+| --- | --- |
+| SACD | Include the last sector whose first start precedes the target. Scan for the exact requested frame and check subsequent timecodes before decoding. The original two-start image now lands at DoP frame 2,352 and returns the exact 2,352-frame suffix. Missing or repeated stamps produce an error instead of substituted music. |
+| CUE | Explicit sheet import and opening a sheet track reject a file assigned both audio and data, including repeated declarations and replacement audio paths. Separate data tracks cannot overwrite audio indexes or tags. Audio-only boundaries and track numbers are preserved. The original audio control still begins at code −2,560,000. Existing standalone audio discovery still ignores unreadable sidecars. |
+| FLAC | Check each block's first sample against the expected position before appending PCM. Use the encoded sample number for variable blocks and the nominal fixed stride for numbered blocks, including a short tail. Reject overflow and premature EOF. The original seek to 75 returns 21 stereo frames beginning at 147,200. A table claiming 63 for frame start 64 now fails before output. |
+
+### Verification and handoff
+
+The starting tree passed 198 unit and 4 integration tests. Seven focused cases failed before the fixes. The final debug and release runs each passed **207 unit and 4 integration tests** with the lockfile and offline dependencies. Formatting, Clippy with the existing DST loop allowance, the separate macOS build, Swift regressions, standalone copy and strict signature checks passed. The original Phase 6.1 reader probes were also rerun for these three findings.
+
+Run `CARGO_TARGET_DIR=target/gui-build cargo test --locked --offline --bin dsd-rust -- reader::seek_tests` for the nine dedicated cases. The separate CUE metadata regression lives in `reader::cue::tests`. The tests compare both channels with known bit patterns or integer ramps. They cover 16-bit DoP payload and 32-bit native packing, shared and final sectors, offsets inside frames, nonzero track times, continuation packets, shared track boundaries, uncompressed DSD, fixed and variable FLAC blocks, short tails, both directions of incorrect sample/byte positions, tableless seeking and bounded CUE windows.
+
+The primary status, both baseline executables, existing app executables, three installers and all prior checkpoint archives were rechecked unchanged. No package was replaced or published. USB, DST arithmetic, packing, queue, worker, preferences and UI code are unchanged. All other review findings remain deferred.
+
+**Hardware acceptance remains open.** Synthetic discs cannot establish how often commercial images contain irregular timestamps. Before promotion, check known SACD images at bookmarks and shared track boundaries, mixed and ordinary CUE imports and a short-tail FLAC seek. Repeat the existing gapless listening checks on RU7 native DSD256 and DC-Elite native DSD512 and DoP256. This session did not acquire a DAC or measure its output.
+
 ## Rust in Peace 0.1.2 · December 22, 2026
 
 Replaced the album copy submenu with **Move Album to Playlist**. The native pull-down creates the destination list on opening so playback updates cannot rebuild it under the pointer. Both playlist changes share one atomic write. Track order is preserved. A linked source queue becomes independent if the playing or bookmarked track moves. Track-level copying, audio files, playback engine and USB handling remain unchanged.
