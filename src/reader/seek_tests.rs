@@ -411,6 +411,17 @@ fn dst_continuations_are_only_skipped_at_an_initial_boundary() {
 }
 
 #[test]
+fn dst_undercounted_last_frame_cannot_hide_an_extra_packet() {
+    let dir = crate::test_dir::tempdir().unwrap();
+    let tracks = image(
+        &dir.path().join("extra.iso"),
+        &[(524, 1, 0, 1)],
+        &[sector(&[(0, 1, A), (0, 0, &[0x01])])],
+    );
+    assert!(open(&tracks[0]).is_err());
+}
+
+#[test]
 fn dst_max_packet_count_preserves_every_bit() {
     let dir = crate::test_dir::tempdir().unwrap();
     let mut packets = vec![sector(&[(0, 31, &A[..1])])];

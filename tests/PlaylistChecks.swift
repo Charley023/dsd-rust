@@ -84,7 +84,11 @@ struct PlaylistChecks {
         finder.add(paths: [bad.path, broken.path])
         for _ in 0..<200 where finder.busy { try await Task.sleep(nanoseconds: 10_000_000) }
         precondition(!finder.error.isEmpty && finder.recordings.map(\.id) == before && !finder.transport.active)
+        finder.openFiles([folder.appendingPathComponent("vanished.dsf"), single])
+        for _ in 0..<200 where finder.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+        let mixedFinder = finder.recordings.count == 5 && !finder.transport.active
         await finder.shutdown()
+        if !mixedFinder { print("Missing Finder source discarded the valid recording"); exit(1) }
 
         let providers = [cue, single].map { NSItemProvider(object: $0 as NSURL) }
         precondition(model.acceptDrop(providers))
@@ -585,6 +589,22 @@ struct PlaylistChecks {
             if !model.transport.active || !model.transport.detail.isEmpty || path.access.contains("held exclusively")
                 || model.transport.warning != warnings { failures.append("diagnostic \(i)") }
         }
+        for (format, carrier, rate, encoding, kind, hz, bits) in [
+            ("DSD256 (11.2896 MHz), 2 ch", "DoP", "705600", "integer", "DSF", "11289600", "1"),
+            ("PCM 96.0 kHz 24 bit, 2 ch", "PCM", "96000", "float32", "FLAC", "96000", "24")
+        ] {
+            var status = base
+            status[5] = format
+            status[7] = carrier
+            status[8] = rate
+            status[10] = encoding
+            let suffix = ["DIAGNOSTICS","1","state","playing","queue_index","0","carrier",carrier,"device",
+                          "Test Output","carrier_hz",rate,"stream_id","8","source_container",kind,
+                          "source_hz",hz,"source_bits",bits,"encoding",encoding,"carrier_bits","24","storage_bits","32"]
+            try send(status + suffix)
+            await model.poll()
+            precondition(model.transport.detail["source_container"] == kind)
+        }
         // A delayed poll must lose to a transport request that began after it.
         let gate = folder.appendingPathComponent("gate")
         let waiting = folder.appendingPathComponent("waiting")
@@ -607,14 +627,14 @@ struct PlaylistChecks {
         try send(stale)
         model.removeQueued(ids[3])
         try await settle()
-        if model.error.isEmpty || model.queued.map(\.id) != ids { failures.append("queue replaced") }
+        if model.transport.active || model.error.isEmpty || model.queued.map(\.id) != ids { failures.append("queue replaced") }
         model.transport = Transport(state: "playing")
         var badInsert = base
         badInsert[2] = "99"
         try send(["INSERTED","1"] + badInsert)
         model.addToQueue([saved.current.tracks[0]], next:true)
         try await settle()
-        if model.error.isEmpty || model.queued.map(\.id) != ids { failures.append("inserted") }
+        if model.transport.active || model.error.isEmpty || model.queued.map(\.id) != ids { failures.append("inserted") }
         model.transport = Transport(state: "playing")
         try send(["STATUS","stopped","0","0","0","","","","0","disconnected","",""])
         await model.poll()

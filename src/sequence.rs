@@ -548,10 +548,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn final_word_bookmark_round_trips_without_rounding_up_earlier_times() {
+        for (rate, units) in [
+            (176400.0_f64, 1_u64),
+            (352800.0, 4),
+            (705600.0, 1),
+            (2822400.0, 4),
+        ] {
+            let boundary = 15 * units;
+            let seconds = boundary as f64 / rate;
+            for (time, expected) in [(seconds.next_down(), boundary - 1), (seconds, boundary)] {
+                assert_eq!(crate::player::seek_to(0.0, time, rate, boundary), expected);
+            }
+        }
+    }
+
+    #[test]
     fn dsf_resume_partial_word_and_join_pad_only_the_end() {
         let dir = crate::test_dir::tempdir().unwrap();
         for seed in [1, 2] {
-            for n in [1usize, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65, 97] {
+            for n in [1usize, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65, 97, 241, 481] {
                 let (a, raw) = fixture(dir.path(), "first.dsf", n, 2_822_400, seed);
                 let (b, next) = fixture(dir.path(), "next.dsf", 21, 2_822_400, seed + 1);
                 for width in [16usize, 32] {
@@ -562,7 +578,13 @@ pub(crate) mod tests {
                         }
                         let plan = Sequence::new(&tracks, 0, Repeat::Off);
                         let mut source = plan.source(width as u64).unwrap();
-                        let seconds = (n as f64 - 0.5) / 2_822_400.0;
+                        // The last two cases resume exactly at word 15. That
+                        // timestamp can round down when multiplied by the rate.
+                        let seconds = if n >= 241 {
+                            (n - 1) as f64 / 2_822_400.0
+                        } else {
+                            (n as f64 - 0.5) / 2_822_400.0
+                        };
                         let start = (n - 1) / width * width;
                         let mut wire = vec![];
                         if width == 16 {
