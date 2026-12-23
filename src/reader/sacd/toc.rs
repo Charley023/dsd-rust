@@ -365,6 +365,13 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn invalid_track_extent_is_rejected_without_wrapping() {
+        for item in [(u32::MAX, 2, 0, 1), (584, 0, 0, 1), (584, 1, 0, 0)] {
+            assert!(read_area(&area_toc(&[item], &[])).is_err());
+        }
+    }
+
+    #[test]
     fn an_area_with_no_track_list_is_refused_rather_than_played_as_one_long_track() {
         let mut data = area_toc(&[(584, 100, 0, 150)], &["Only"]);
         data[SECTOR..SECTOR + 8].copy_from_slice(b"XXXXXXXX");

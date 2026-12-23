@@ -365,3 +365,70 @@ fn flac_variable_bad_seek_points_never_reach_a_cue_window() {
         assert_eq!(out, [123]);
     }
 }
+
+#[test]
+fn dst_impossible_packet_sequences_never_replace_a_frame() {
+    let dir = crate::test_dir::tempdir().unwrap();
+    let mut zero = sector(&[(0, 1, A)]);
+    zero[6] = 0;
+    let mut switched = sector(&[(0, 0, &A[60..])]);
+    switched[0] &= !1;
+    for (i, packets) in [
+        vec![zero, sector(&[(0, 0, A)]), sector(&[(0, 1, B)])],
+        vec![sector(&[(0, 2, A), (0, 1, B)])],
+        vec![sector(&[(0, 2, &A[..60])]), switched],
+        vec![sector(&[(0, 2, A), (0, 0, &[])])],
+        vec![sector(&[(0, 2, A)])],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tracks = image(
+            &dir.path().join("bad.iso"),
+            &[(524, packets.len() as u32, 0, 1)],
+            &packets,
+        );
+        assert!(open(&tracks[0]).is_err(), "case {i}");
+    }
+}
+
+#[test]
+fn dst_continuations_are_only_skipped_at_an_initial_boundary() {
+    let dir = crate::test_dir::tempdir().unwrap();
+    let tracks = image(
+        &dir.path().join("orphan.iso"),
+        &[(524, 2, 0, 2)],
+        &[
+            sector(&[(0, 0, &B[300..]), (0, 1, A)]),
+            sector(&[(0, 0, &A[60..]), (1, 1, B)]),
+        ],
+    );
+    let mut src = open(&tracks[0]).unwrap();
+    let mut out = vec![];
+    assert_eq!(src.read(&mut out).unwrap(), FRAME / 2);
+    assert!(src.read(&mut out).is_err());
+    assert_eq!(out.len(), FRAME);
+}
+
+#[test]
+fn dst_max_packet_count_preserves_every_bit() {
+    let dir = crate::test_dir::tempdir().unwrap();
+    let mut packets = vec![sector(&[(0, 31, &A[..1])])];
+    for i in 1..30 {
+        packets.push(sector(&[(0, 0, &A[i..i + 1])]));
+    }
+    packets.push(sector(&[(0, 0, &A[30..])]));
+    let tracks = image(&dir.path().join("full.iso"), &[(524, 31, 0, 1)], &packets);
+    check_suffix(&tracks, &[PA], 0);
+}
+
+#[test]
+fn sacd_track_cannot_extend_beyond_image() {
+    let dir = crate::test_dir::tempdir().unwrap();
+    let tracks = image(
+        &dir.path().join("short.iso"),
+        &[(524, 2, 0, 2)],
+        &[sector(&[(0, 1, A)])],
+    );
+    assert!(open(&tracks[0]).is_err());
+}

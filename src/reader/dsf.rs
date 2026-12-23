@@ -374,7 +374,7 @@ pub(crate) mod tests {
     #[test]
     fn impossible_dsf_extents_and_zero_rates_fail_on_open() {
         for (at, field) in [
-            (72, (u32::MAX-1).to_le_bytes().to_vec()),
+            (72, (u32::MAX - 1).to_le_bytes().to_vec()),
             (64, u64::MAX.to_le_bytes().to_vec()),
             (84, u64::MAX.to_le_bytes().to_vec()),
             (56, 0u32.to_le_bytes().to_vec()),
