@@ -1,5 +1,17 @@
 # Development status
 
+## Phase 6.4 · Playback responsiveness and DAC lifecycle · December 23, 2026
+
+**Software verification passed. Physical acceptance remains open for Phases 6.2–6.4.** Use the isolated `macos-gui` tip containing implementation `7b4bf96` and this handoff. Its complete backup is `rust-in-peace-phase-6.4.bundle`. The parent development baseline is Phase 6.3 `cf11ee0`, including `c38801f`. The primary checkout still points to `b085f07`. Keep its working files, index and earlier backups intact. The accepted application and installers remain at their previous versions.
+
+[Playback lifecycle verification](PLAYBACK_LIFECYCLE.md) records reproductions, command timings, callback ownership, recovery limits and the physical acceptance plan for [findings 5 and 6](PLAYBACK_ENGINE_REVIEW.md).
+
+- Swift can send Stop or Quit during a pending operation. The helper retires interrupted work in request order. The old helper waited for the test to unblock storage at 750 ms. The revised helper answered in about 6 ms in the same artwork and metadata simulations.
+- An interrupted seek can release the DAC owner while the reader remains blocked. Simulated active and paused DoP closes took 155 and 160 ms including the existing silence tail. Normal device shutdown time still depends on macOS and the driver.
+- Core Audio now reports startup and cleanup errors together. If stop or deregistration fails, the helper retains the silenced callback storage until process exit. A failed unbind prevents reuse of that client. The worker, inspector and Quit path preserve reported handback failures.
+- Both debug and release passed 234 unit and 5 integration tests. Formatting, documented Clippy, macOS build, Swift checks, standalone copy and strict signing passed. No physical failure injection or playback was performed. Prior app binaries, installers, baseline executables and local checkpoint hashes matched.
+- Keep the freeze in place. Verify RU7 native DSD256 and DC-Elite native DSD512 and DoP256 using ordinary recordings before promotion. Check Core Audio PCM handback separately. Reserve extended endurance and the historical underrun investigation for Phase 6.5.
+
 ## Phase 6.3 · DSD source integrity · December 23, 2026
 
 **Software verification passed. Hardware acceptance remains pending.** Continue from the Phase 6.3 `macos-gui` checkpoint in the isolated checkout or its complete bundle. It descends from verified Phase 6.2 `b201a86`, including the original [Phase 6.1 review](PLAYBACK_ENGINE_REVIEW.md). The primary checkout still points at `b085f07`. Its index and working files were left alone. The accepted release remains 0.1.2.
