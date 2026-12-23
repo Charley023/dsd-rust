@@ -6,6 +6,10 @@ The owner approved the Phase 4 build for GitHub on December 15, 2026. Keep the [
 
 ## Product constraints
 
+Rust in Peace is a dedicated macOS DSD player for external DACs. Prioritize album-oriented classical listening, DSF purchases from NativeDSD.com, DSF extracted from personally owned SACDs and SACD ISO images including supported DST compression. Preserve bit-perfect native DSD and DoP, exact samples and gapless transitions.
+
+Keep FLAC, CUE, DFF and general PCM working and run their regression suites every time. Limit work on those formats to necessary shared infrastructure or preventing regressions affecting DSD. Do not expand format support or add user-facing features during the freeze.
+
 - Preserve bit-perfect audio. Keep DSD native or DoP according to the existing transport selection, and send FLAC PCM at its source rate and width. Use neither DSP nor resampling. Report unsupported formats and devices explicitly.
 - Use manually curated playlists with album-oriented organization and a consistent dark appearance. Read media that the listener explicitly adds. Keep library scanning, playlist import and export, missing-file recovery, and a mini player outside the product scope.
 - Restore session preferences and the playback position silently. Only an explicit playback action may acquire a DAC.
