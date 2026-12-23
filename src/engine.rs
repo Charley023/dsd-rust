@@ -15,6 +15,7 @@ const IDLE: Duration = Duration::from_millis(100);
 #[derive(Debug)]
 enum Command {
     Load {
+        token: Arc<AtomicBool>,
         tracks: Vec<TrackRef>,
         index: usize,
         seconds: f64,
@@ -147,8 +148,32 @@ impl Engine {
     }
 
     /// Wait until all earlier transport commands have published their result.
+    #[cfg(test)]
     pub fn synchronized_status(&self) -> anyhow::Result<Status> {
-        self.barrier()?.recv()?;
+        self.wait_status(&AtomicBool::new(false))
+    }
+
+    // A queued Stop or Quit must reach a blocked worker even while the v1
+    // caller is waiting for an earlier command's acknowledgement.
+    fn wait<T>(&self, reply: Receiver<T>, interrupt: &AtomicBool) -> anyhow::Result<T> {
+        loop {
+            if interrupt.load(Ordering::Acquire) {
+                self.cancel
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .store(true, Ordering::Release);
+                return Ok(reply.recv()?);
+            }
+            match reply.recv_timeout(crate::player::PARK) {
+                Ok(value) => return Ok(value),
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+
+    pub fn wait_status(&self, interrupt: &AtomicBool) -> anyhow::Result<Status> {
+        self.wait(self.barrier()?, interrupt)?;
         Ok(self.status())
     }
 
@@ -165,19 +190,27 @@ impl Engine {
     }
 
     pub fn load_at(&self, tracks: Vec<TrackRef>, index: usize, seconds: f64) {
+        let mut token = self.cancel.lock().unwrap_or_else(|e| e.into_inner());
+        token.store(true, Ordering::Release);
+        *token = Arc::new(AtomicBool::new(false));
         self.send(Command::Load {
+            token: Arc::clone(&token),
             tracks,
             index,
             seconds,
         });
     }
 
-    pub fn insert_next(&self, tracks: Vec<TrackRef>) -> anyhow::Result<usize> {
+    pub fn insert_next(
+        &self,
+        tracks: Vec<TrackRef>,
+        interrupt: &AtomicBool,
+    ) -> anyhow::Result<usize> {
         let (send, receive) = channel();
         self.commands
             .send(Command::InsertNext(tracks, send))
             .map_err(|_| anyhow::anyhow!("playback worker exited"))?;
-        Ok(receive.recv()?)
+        self.wait(receive, interrupt)
     }
 
     pub fn set_repeat(&self, repeat: Repeat) {
@@ -312,10 +345,12 @@ impl Worker {
     fn handle(&mut self, command: Command) {
         match command {
             Command::Load {
+                token,
                 tracks,
                 index,
                 seconds,
             } => {
+                self.stop = token;
                 self.playlist = tracks;
                 self.start_at(index, seconds);
             }
@@ -489,7 +524,9 @@ impl Worker {
 
     fn record_failure(&mut self, error: anyhow::Error) {
         let message = format!("{error:#}");
-        if error.is::<crate::output::usb::device::HandbackFailure>() {
+        if error.is::<crate::output::usb::device::HandbackFailure>()
+            || error.is::<crate::output::stream::CleanupFailure>()
+        {
             self.handback_error = Some(message.clone());
         }
         crate::diagnostics::report("playback", &message);
@@ -497,6 +534,10 @@ impl Worker {
     }
 
     fn fail_playback(&mut self, error: anyhow::Error) {
+        if error.is::<crate::player::PlaybackCancelled>() {
+            self.stop_playback();
+            return;
+        }
         let result = crate::player::with_handback::<()>(Err(error), self.finish_playback());
         self.record_failure(result.unwrap_err());
     }
@@ -570,6 +611,46 @@ fn transition<T, S>(
 #[cfg(test)]
 mod tests {
     use super::transition;
+
+    #[test]
+    fn core_audio_release_failure_survives_stopped_status_and_quit() {
+        use super::*;
+        use crate::output::stream::lifecycle_tests::simulated_restore_failure;
+        let (sender, commands) = channel();
+        let status = Arc::new(Mutex::new(Status::default()));
+        let mut worker = Worker {
+            target: crate::player::tests::offline_target(),
+            options: PlayOptions {
+                exclusive: true,
+                buffer_ms: 500,
+                buffer_frames: None,
+            },
+            status: status.clone(),
+            commands,
+            session: None,
+            stop: Arc::default(),
+            playlist: vec![],
+            index: 0,
+            repeat: Repeat::Off,
+            handback_error: None,
+        };
+        let failure = simulated_restore_failure();
+        worker.record_failure(
+            crate::player::with_handback::<()>(Err(anyhow::anyhow!("playback failed")), failure)
+                .unwrap_err(),
+        );
+        worker.handle(Command::Stop(Arc::default()));
+        worker.publish();
+        let snapshot = status.lock().unwrap().clone();
+        assert_eq!(snapshot.state, State::Stopped);
+        let message = snapshot.error.unwrap();
+        assert!(
+            message.contains("playback failed")
+                && message.contains("device disconnected during restore")
+        );
+        sender.send(Command::Quit).unwrap();
+        assert_eq!(format!("{:#}", worker.run().unwrap_err()), message);
+    }
     #[test]
     fn repeat_policy_only_wraps_or_repeats_at_natural_completion() {
         use super::Repeat;

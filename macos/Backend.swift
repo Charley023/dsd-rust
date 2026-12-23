@@ -7,7 +7,8 @@ enum BridgeError: LocalizedError {
     }
 }
 
-/// One outstanding request per pipe. Blocking reads and device acquisition stay off the UI thread.
+/// The writer queues exactly one read for each successful write, in FIFO order.
+/// A slow reply cannot prevent Stop or Quit from reaching the helper.
 final class Backend: @unchecked Sendable {
     static let logDirectory: URL = {
         if let path = ProcessInfo.processInfo.environment["DSD_PLAYER_LOG_DIR"] {
@@ -42,9 +43,12 @@ final class Backend: @unchecked Sendable {
     }
 
     private let queue = DispatchQueue(label: "dsd-rust.bridge")
+    private let replies = DispatchQueue(label: "dsd-rust.replies")
+    private var buffered = Data() // accessed only on replies
     private let process = Process()
     private let input = Pipe()
     private let output = Pipe()
+    private var launched = false
     private var closed = false
     private let executable: URL
 
@@ -64,15 +68,25 @@ final class Backend: @unchecked Sendable {
             .replacingOccurrences(of: "%25", with: "%")
     }
 
-    func request(_ fields: [String]) async throws -> [String] {
-        try await withCheckedThrowingContinuation { continuation in
+    @MainActor func request(_ fields: [String]) async throws -> [String] {
+        // Enqueue on the same actor as cancellation. After a write, drain
+        // even cancelled requests so their replies cannot reach another caller.
+        try Task.checkCancellation()
+        let result: Result<[String], Error> = await withCheckedContinuation { continuation in
             queue.async {
-                continuation.resume(with: Result { try self.exchange(fields) })
+                do {
+                    try self.write(fields)
+                    self.replies.async {
+                        continuation.resume(returning: Result { try self.read() })
+                    }
+                } catch { continuation.resume(returning: .failure(error)) }
             }
         }
+        try Task.checkCancellation()
+        return try result.get()
     }
 
-    private func exchange(_ fields: [String]) throws -> [String] {
+    private func write(_ fields: [String]) throws {
         guard !closed else { throw BridgeError.message("The playback process has closed.") }
         if fields == ["HELLO", "1"] {
             process.executableURL = executable
@@ -89,6 +103,7 @@ final class Backend: @unchecked Sendable {
                                                      attributes: [.posixPermissions: 0o700])
             do {
                 try process.run()
+                launched = true
             } catch {
                 _ = Self.saveReport("launch", pid: ProcessInfo.processInfo.processIdentifier,
                                     details: Data(error.localizedDescription.utf8))
@@ -98,13 +113,21 @@ final class Backend: @unchecked Sendable {
         guard process.isRunning else { throw BridgeError.message("The playback process exited. Reopen the player.") }
         let line = fields.map(Self.encode).joined(separator: "\t") + "\n"
         try input.fileHandleForWriting.write(contentsOf: Data(line.utf8))
-        var data = Data()
-        repeat {
+    }
+
+    private func read() throws -> [String] {
+        var newline = buffered.firstIndex(of: 10)
+        while newline == nil {
+            let offset = buffered.endIndex
             let chunk = output.fileHandleForReading.availableData
             guard !chunk.isEmpty else { throw BridgeError.message("Lost the playback process. Reopen the player.") }
-            data.append(chunk)
-        } while data.last != 10
-        guard let text = String(data: data.dropLast(), encoding: .utf8) else {
+            buffered.append(chunk)
+            newline = buffered[offset...].firstIndex(of: 10)
+        }
+        guard let end = newline else { throw BridgeError.message("Missing playback response.") }
+        let data = buffered[..<end]
+        buffered = Data(buffered[(end + 1)...])
+        guard let text = String(data: data, encoding: .utf8) else {
             throw BridgeError.message("Invalid playback response.")
         }
         // Split UTF-8 bytes because a combining mark can join an adjacent delimiter in a Swift Character.
@@ -116,21 +139,45 @@ final class Backend: @unchecked Sendable {
 
     @discardableResult
     func shutdown() async -> String? {
+        await finish(captureStatus: false).failure
+    }
+
+    // Send QUIT immediately behind the optional final bookmark query. Do not
+    // wait for that query behind a blocked artwork request before writing QUIT.
+    func finish(captureStatus: Bool) async -> (status: [String]?, failure: String?) {
         await withCheckedContinuation { continuation in
             queue.async {
-                guard !self.closed else { continuation.resume(returning: nil); return }
-                var failure: String?
-                if self.process.isRunning {
+                guard !self.closed else { continuation.resume(returning: (nil, nil)); return }
+                let running = self.process.isRunning
+                var sentStatus = false
+                var sendError: String?
+                if self.launched && !running {
+                    sendError = "The playback process exited before confirming output release."
+                }
+                if running {
                     do {
-                        guard try self.exchange(["QUIT"]) == ["BYE"] else {
-                            throw BridgeError.message("Unexpected response while releasing the output.")
+                        if captureStatus {
+                            try self.write(["STATUS"])
+                            sentStatus = true
                         }
-                    } catch { failure = error.localizedDescription }
+                        try self.write(["QUIT"])
+                    } catch { sendError = error.localizedDescription }
                 }
                 self.closed = true
                 try? self.input.fileHandleForWriting.close()
-                if self.process.isRunning { self.process.waitUntilExit() }
-                continuation.resume(returning: failure)
+                self.replies.async { [sentStatus, sendError] in
+                    let status = sentStatus ? try? self.read() : nil
+                    var failure = sendError
+                    if running && failure == nil {
+                        do {
+                            guard try self.read() == ["BYE"] else {
+                                throw BridgeError.message("Unexpected response while releasing the output.")
+                            }
+                        } catch { failure = error.localizedDescription }
+                    }
+                    if self.process.isRunning { self.process.waitUntilExit() }
+                    continuation.resume(returning: (status, failure))
+                }
             }
         }
     }

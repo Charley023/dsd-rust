@@ -292,12 +292,13 @@ struct PlaylistChecks {
         let backend = Backend(executable: script)
         let reply = try? await backend.request(["HELLO", "1"])
         precondition(reply == nil)
-        await backend.shutdown()
         for _ in 0..<200 {
             let entries = try files.contentsOfDirectory(at: Backend.logDirectory, includingPropertiesForKeys: nil)
             if entries.count == 1, let log = entries.first, log.pathExtension == "log" {
                 let text = try String(contentsOf: log, encoding: .utf8)
                 precondition(text.contains("helper signal-9") && text.contains("synthetic playback snapshot"))
+                let failure = await backend.shutdown()
+                guard failure != nil else { throw BridgeError.message("Dead helper cannot confirm release") }
                 return
             }
             try await Task.sleep(nanoseconds: 10_000_000)

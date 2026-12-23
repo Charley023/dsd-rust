@@ -5,6 +5,8 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -59,11 +61,12 @@ fn skipped(error: anyhow::Error, first: &mut Option<anyhow::Error>) {
     first.get_or_insert(error);
 }
 
-fn import(paths: &[&str]) -> Result<Vec<TrackRef>> {
+fn import(paths: &[&str], interrupt: &AtomicBool) -> Result<Vec<TrackRef>> {
     let mut failure = None;
     let mut tracks = Vec::new();
     let mut seen = HashSet::new();
     for path in paths {
+        crate::player::check_cancelled(interrupt)?;
         let path = match Path::new(path)
             .canonicalize()
             .with_context(|| format!("opening {path}"))
@@ -78,6 +81,7 @@ fn import(paths: &[&str]) -> Result<Vec<TrackRef>> {
         let mut files = Vec::new();
         if path.is_dir() {
             for entry in path.read_dir()? {
+                crate::player::check_cancelled(interrupt)?;
                 let file = entry?.path();
                 if file.is_file()
                     && supported(&file)
@@ -100,6 +104,7 @@ fn import(paths: &[&str]) -> Result<Vec<TrackRef>> {
             files.push(path);
         }
         for file in files {
+            crate::player::check_cancelled(interrupt)?;
             let found = match reader::tracks_of(&file)
                 .with_context(|| format!("reading {}", file.display()))
             {
@@ -238,6 +243,7 @@ fn track_pairs(entries: &[&str]) -> Result<Vec<TrackRef>> {
 
 #[derive(Default)]
 struct Bridge {
+    interrupt: Arc<AtomicBool>,
     tracks: Vec<TrackRef>,
     engine: Option<Engine>,
     pending: Option<std::sync::mpsc::Receiver<()>>,
@@ -252,6 +258,37 @@ impl Bridge {
         self.engine
             .take()
             .map_or(Ok(()), |mut engine| engine.shutdown())
+    }
+
+    // A file operation can outlive its caller. It gets no handle to the
+    // live engine or queue. Only the FIFO dispatcher can commit an OPEN.
+    fn dispatch(&mut self, fields: &[&str]) -> Result<Vec<String>> {
+        match fields.first().copied().unwrap_or_default() {
+            "OPEN" | "IMPORT" | "IMPORT_DETAIL" | "IMPORT_MEDIA" | "DETAILS" | "DETAILS_MEDIA"
+            | "MEDIA_INFO" | "MEDIA_RATE" | "SOURCE" | "ARTWORK" => {
+                let owned = fields.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+                let interrupt = Arc::clone(&self.interrupt);
+                let (result, tracks) = crate::player::prepare_reader(&self.interrupt, move || {
+                    let mut reader = Bridge {
+                        interrupt,
+                        ..Bridge::default()
+                    };
+                    let fields = owned.iter().map(String::as_str).collect::<Vec<_>>();
+                    let result = reader.request(&fields)?;
+                    Ok((result, reader.tracks))
+                })?;
+                if fields[0] == "OPEN" {
+                    self.shutdown()?;
+                    self.tracks = tracks;
+                }
+                Ok(result)
+            }
+            "START" | "START_QUEUE" | "PLAY" => {
+                crate::player::check_cancelled(&self.interrupt)?;
+                self.request(fields)
+            }
+            _ => self.request(fields),
+        }
     }
 
     fn request(&mut self, fields: &[&str]) -> Result<Vec<String>> {
@@ -278,7 +315,7 @@ impl Bridge {
             ] if !paths.is_empty() => {
                 let importing = *action != "OPEN";
                 let detailed = matches!(*action, "IMPORT_DETAIL" | "IMPORT_MEDIA");
-                let tracks = import(paths)?;
+                let tracks = import(paths, &self.interrupt)?;
                 let mut reply = vec![
                     match *action {
                         "IMPORT_DETAIL" => "RATE_DETAIL",
@@ -291,6 +328,7 @@ impl Bridge {
                 let mut accepted = Vec::new();
                 let mut failure = None;
                 for track in tracks {
+                    crate::player::check_cancelled(&self.interrupt)?;
                     let source =
                         match import_source(&track).with_context(|| format!("reading {track}")) {
                             Ok(source) => source,
@@ -320,6 +358,7 @@ impl Bridge {
                 let timed = *action == "DETAILS_MEDIA";
                 let mut reply = vec![if timed { "MEDIA_DETAIL" } else { "RATE_DETAIL" }.into()];
                 for entry in entries.chunks_exact(2) {
+                    crate::player::check_cancelled(&self.interrupt)?;
                     let track = parse_track(entry[0], entry[1])?;
                     let source =
                         reader::open(&track).with_context(|| format!("reading {track}"))?;
@@ -398,7 +437,7 @@ impl Bridge {
                 // A separate EditQueue would stop playback when the playing
                 // occurrence disappears. Load hands the existing DAC to the
                 // next session and releases it on a failed transition.
-                ensure!(self.pending.is_none(), "start already pending");
+                // A validated replacement supersedes the previous start barrier.
                 ensure!(
                     !uid.is_empty() && self.uid == *uid,
                     "playback output changed"
@@ -419,7 +458,7 @@ impl Bridge {
                     .engine
                     .as_ref()
                     .context("no playback queue is running")?;
-                let index = engine.insert_next(tracks.clone())?;
+                let index = engine.insert_next(tracks.clone(), &self.interrupt)?;
                 self.tracks.splice(index..index, tracks);
                 let mut reply = vec!["INSERTED".into(), index.to_string()];
                 reply.extend(self.snapshot()?);
@@ -474,6 +513,7 @@ impl Bridge {
                 }
                 let engine = self.engine.as_ref().unwrap();
                 engine.set_repeat(self.repeat);
+                crate::player::check_cancelled(&self.interrupt)?;
                 engine.load_at(self.tracks.clone(), index, seconds);
                 if *action == "START" {
                     self.pending = Some(engine.barrier()?);
@@ -616,7 +656,7 @@ impl Bridge {
 
     fn snapshot(&self) -> Result<Vec<String>> {
         let status = match &self.engine {
-            Some(engine) => engine.synchronized_status()?,
+            Some(engine) => engine.wait_status(&self.interrupt)?,
             None => self.latest_status(),
         };
         Ok(Self::status_fields(status))
@@ -666,7 +706,60 @@ pub fn run() -> Result<()> {
     let mut bridge = Bridge::default();
     let mut output = io::stdout().lock();
     let mut negotiated = false;
-    for line in io::stdin().lock().lines() {
+    // Read ahead only to signal cancellation. Execution, mutations and
+    // replies remain single-threaded, exactly one reply per input line.
+    let (send, input) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("dsd-bridge-input".into())
+        .spawn(move || {
+            let mut interrupt = Arc::new(AtomicBool::new(false));
+            // Covers are optional. A transport operation can abandon a
+            // blocked cover without cancelling a playback or import token.
+            let mut cover = Arc::new(AtomicBool::new(false));
+            for line in io::stdin().lock().lines() {
+                let quit = matches!(line.as_deref(), Ok("QUIT"));
+                let action = line
+                    .as_deref()
+                    .unwrap_or_default()
+                    .split('\t')
+                    .next()
+                    .unwrap_or_default();
+                let shutdown = quit || matches!(line.as_deref(), Ok("STOP")) || line.is_err();
+                if shutdown
+                    || matches!(
+                        action,
+                        "START"
+                            | "START_QUEUE"
+                            | "PLAY"
+                            | "PAUSE"
+                            | "SEEK"
+                            | "SEEK_AT"
+                            | "QUEUE"
+                            | "NEXT"
+                            | "REPEAT"
+                    )
+                {
+                    cover.store(true, Ordering::Release);
+                    cover = Arc::new(AtomicBool::new(false));
+                }
+                if shutdown {
+                    interrupt.store(true, Ordering::Release);
+                    interrupt = Arc::new(AtomicBool::new(false));
+                }
+                let token = if action == "ARTWORK" {
+                    &cover
+                } else {
+                    &interrupt
+                };
+                if send.send((line, Arc::clone(token))).is_err() || quit {
+                    return;
+                }
+            }
+            cover.store(true, Ordering::Release);
+            interrupt.store(true, Ordering::Release);
+        })?;
+    for (line, interrupt) in input {
+        bridge.interrupt = interrupt;
         let line = line?;
         if line == "QUIT" {
             if let Err(error) = bridge.shutdown() {
@@ -684,11 +777,14 @@ pub fn run() -> Result<()> {
                 negotiated || fields == ["HELLO", "1"],
                 "expected HELLO protocol version 1"
             );
-            let response = bridge.request(&fields)?;
+            let response = bridge.dispatch(&fields)?;
             negotiated = true;
             Ok::<_, anyhow::Error>(response)
         })()
         .unwrap_or_else(|err| {
+            if err.is::<crate::player::PlaybackCancelled>() {
+                return vec!["ERROR".into(), err.to_string()];
+            }
             let action = line.split('\t').next().unwrap_or_default();
             let mut message = format!("{err:#}");
             // A failed request must never strand an active device claim.
@@ -795,10 +891,7 @@ mod tests {
         assert!(bridge.engine.is_none());
     }
 
-    #[test]
-    fn import_validates_the_first_sacd_frame_without_losing_other_tracks() {
-        let dir = crate::test_dir::tempdir().unwrap();
-        let path = dir.path().join("disc.iso");
+    fn disc_fixture(path: &Path) {
         let mut image = vec![0; 520 * 2048];
         let toc = &mut image[510 * 2048..];
         toc[..8].copy_from_slice(b"SACDMTOC");
@@ -815,7 +908,59 @@ mod tests {
             sector[7..7 + len].copy_from_slice(&frame[..len]);
             image.extend(sector);
         }
-        std::fs::write(&path, image).unwrap();
+        std::fs::write(path, image).unwrap();
+    }
+
+    #[test]
+    fn cancelled_valid_opens_cannot_publish_a_late_source() {
+        use std::sync::mpsc::channel;
+        use std::time::{Duration, Instant};
+        let dir = crate::test_dir::tempdir().unwrap();
+        let dsf = dir.path().join("album.dsf");
+        std::fs::write(&dsf, reader::dsf::tests::dsf_file(8, 64, 1)).unwrap();
+        let iso = dir.path().join("album.iso");
+        disc_fixture(&iso);
+        for track in [TrackRef::file(dsf), TrackRef::of_disc(iso, 2)] {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let token = cancel.clone();
+            let (started, entered) = channel();
+            let (release, gate) = channel();
+            let (ready, done) = channel();
+            let (exited, closed) = channel::<()>();
+            let owner = std::thread::spawn(move || {
+                let result = crate::player::prepare_reader(&token, move || {
+                    let source = reader::open(&track)?;
+                    started.send(()).unwrap();
+                    gate.recv_timeout(Duration::from_secs(3))?;
+                    Ok((source, exited))
+                });
+                ready
+                    .send(matches!(result,Err(ref e) if e.is::<crate::player::PlaybackCancelled>()))
+                    .unwrap();
+            });
+            entered.recv_timeout(Duration::from_secs(2)).unwrap();
+            let start = Instant::now();
+            cancel.store(true, Ordering::Release);
+            assert!(done.recv_timeout(Duration::from_millis(750)).unwrap());
+            eprintln!("cancel before valid open returns: {:?}", start.elapsed());
+            owner.join().unwrap();
+            assert!(matches!(
+                closed.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ));
+            release.send(()).unwrap();
+            assert!(matches!(
+                closed.recv_timeout(Duration::from_secs(2)),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+            ));
+        }
+    }
+
+    #[test]
+    fn import_validates_the_first_sacd_frame_without_losing_other_tracks() {
+        let dir = crate::test_dir::tempdir().unwrap();
+        let path = dir.path().join("disc.iso");
+        disc_fixture(&path);
         let mut bridge = Bridge::default();
         let reply = bridge
             .request(&["IMPORT_MEDIA", path.to_str().unwrap()])
@@ -918,7 +1063,11 @@ mod import_tests {
         let cue = path.join("side.cue");
         std::fs::write(&cue, "FILE \"side.dsf\" WAVE\n TRACK 01 AUDIO\n INDEX 01 00:00:00\n TRACK 02 AUDIO\n INDEX 01 01:00:00\n").unwrap();
         std::fs::write(path.join("notes.txt"), []).unwrap();
-        let tracks = import(&[path.to_str().unwrap(), cue.to_str().unwrap()]).unwrap();
+        let tracks = import(
+            &[path.to_str().unwrap(), cue.to_str().unwrap()],
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         assert_eq!(
             tracks.iter().map(|t| t.number).collect::<Vec<_>>(),
             [Some(1), Some(2)]
@@ -929,6 +1078,36 @@ mod import_tests {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    #[test]
+    fn pending_album_can_be_replaced_without_replaying_its_reply() {
+        let engine = crate::player::tests::offline_engine();
+        let (sender, old) = std::sync::mpsc::channel();
+        let mut bridge = Bridge {
+            uid: "dac".into(),
+            engine: Some(engine),
+            pending: Some(old),
+            ..Bridge::default()
+        };
+        assert_eq!(
+            bridge
+                .request(&["START_QUEUE", "dac", "missing-new.dsf", ""])
+                .unwrap(),
+            ["PENDING"]
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let status = bridge.request(&["START_STATUS"]).unwrap();
+            if status[0] == "STATUS" {
+                assert!(status[9].contains("missing-new.dsf"));
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(crate::player::PARK);
+        }
+        assert!(sender.send(()).is_err());
+        bridge.shutdown().unwrap();
+    }
 
     #[test]
     fn replacement_start_validates_output_and_queue_before_changing_tracks() {

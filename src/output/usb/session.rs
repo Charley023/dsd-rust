@@ -100,6 +100,7 @@ impl Drop for Feeder {
 }
 
 pub struct NativeSession {
+    cancel: Arc<AtomicBool>,
     stream_id: u64,
     usb: super::device::ClaimDetails,
     pub(crate) sequence: Sequence,
@@ -302,6 +303,7 @@ impl NativeSession {
             stream_id: crate::player::next_stream_id(),
             usb,
             sequence: sequence.clone(),
+            cancel: Arc::clone(stop),
             stream,
             source,
             feeder,
@@ -332,6 +334,7 @@ impl NativeSession {
         self.reposition(position)?;
         self.feed.seeking.store(false, Ordering::Relaxed);
         self.await_prefill();
+        crate::player::check_cancelled(&self.cancel)?;
         self.state.seeking.store(false, Ordering::Relaxed);
         Ok(())
     }
@@ -345,8 +348,9 @@ impl NativeSession {
             u64::MAX,
         );
         let slot = native::BYTES_PER_SUBSLOT as u64;
-        let mut source = self.source.lock().unwrap_or_else(PoisonError::into_inner);
-        let reached = source.seek(target / slot * slot)?;
+        let reached = crate::player::seek_reader(&self.cancel, &self.source, move |source| {
+            source.seek(target / slot * slot)
+        })?;
         self.state.drop_queued()?;
         let frames = reached / slot;
         self.state.frames_played.store(frames, Ordering::Relaxed);
@@ -362,6 +366,7 @@ impl NativeSession {
         let prefill = (self.queue_frames / 4).max(minimum_prefill(self.info.frame_rate));
         while self.progress().queued_frames < prefill
             && !self.feed.finished.load(Ordering::Relaxed)
+            && !self.cancel.load(Ordering::Acquire)
             && Instant::now() < deadline
         {
             thread::sleep(PARK);

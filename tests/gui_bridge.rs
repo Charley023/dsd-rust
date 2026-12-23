@@ -203,7 +203,12 @@ fn stop_and_quit_pass_stalled_artwork_and_metadata_in_fifo_order() {
     use std::os::unix::fs::OpenOptionsExt;
     use std::time::{Duration, Instant};
     let mut failures = Vec::new();
-    for (request, command) in [("ARTWORK", "STOP"), ("MEDIA_INFO", "QUIT")] {
+    for (request, command) in [
+        ("ARTWORK", "STOP"),
+        ("MEDIA_INFO", "QUIT"),
+        ("ARTWORK", "SEEK_AT\t0\t15"),
+        ("DETAILS_MEDIA", "STOP"),
+    ] {
         let dir = test_dir::tempdir().unwrap();
         let path = dir.path().join("slow.dsf");
         assert!(
@@ -251,7 +256,7 @@ fn stop_and_quit_pass_stalled_artwork_and_metadata_in_fifo_order() {
         if !failures.contains(&request) {
             assert!(reply.starts_with("ERROR\t"), "{reply}");
         }
-        if command == "STOP" {
+        if command != "QUIT" {
             assert!(response.starts_with("STATUS\tstopped\t"));
             writeln!(input, "STATUS\nQUIT").unwrap();
             assert!(read().starts_with("STATUS\tstopped\t"));

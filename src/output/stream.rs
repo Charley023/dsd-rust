@@ -13,7 +13,7 @@ use coreaudio_sys::{
 #[cfg(not(test))]
 use coreaudio_sys::{AudioDeviceCreateIOProcID, AudioDeviceDestroyIOProcID, AudioDeviceStop};
 #[cfg(test)]
-mod lifecycle_tests;
+pub(crate) mod lifecycle_tests;
 #[cfg(test)]
 use lifecycle_tests::{
     create as AudioDeviceCreateIOProcID, destroy as AudioDeviceDestroyIOProcID,
@@ -321,6 +321,7 @@ pub struct Output {
     mixing_disabled: bool,
     hogged: bool,
     running: bool,
+    closed: bool,
     restore_mixing: bool,
     /// Set when this device was the system output before exclusive use moved it away.
     was_default_output: bool,
@@ -411,6 +412,7 @@ impl Output {
             mixing_disabled,
             hogged,
             running: false,
+            closed: false,
             restore_mixing,
             was_default_output,
             physical_layout: original_format,
@@ -421,52 +423,54 @@ impl Output {
         };
 
         output.publish_claim();
-        if let Err(error) = device.set_nominal_sample_rate(f64::from(pcm_rate)) {
-            debug!("nominal sample rate not settable directly: {error}");
-        }
-        output.physical_layout =
-            adopt_format(&stream, &choice.formats, pcm_rate, FORMAT_TIMEOUT, stop)
-                .with_context(|| format!("device rejected every {pcm_rate} Hz format"))?;
-        let virtual_format =
-            negotiate_virtual_format(&stream, &output.physical_layout, exclusive, stop)?;
-        output.virtual_layout = virtual_format;
-        anyhow::ensure!(
-            virtual_format.mChannelsPerFrame >= u32::from(channels),
-            "virtual output has too few channels"
-        );
-        if virtual_format.mSampleRate != f64::from(pcm_rate) {
-            bail!(
-                "device settled on {} Hz instead of {pcm_rate} Hz",
-                virtual_format.mSampleRate
+        let setup = (|| -> Result<()> {
+            if let Err(error) = device.set_nominal_sample_rate(f64::from(pcm_rate)) {
+                debug!("nominal sample rate not settable directly: {error}");
+            }
+            output.physical_layout =
+                adopt_format(&stream, &choice.formats, pcm_rate, FORMAT_TIMEOUT, stop)
+                    .with_context(|| format!("device rejected every {pcm_rate} Hz format"))?;
+            let virtual_format =
+                negotiate_virtual_format(&stream, &output.physical_layout, exclusive, stop)?;
+            output.virtual_layout = virtual_format;
+            anyhow::ensure!(
+                virtual_format.mChannelsPerFrame >= u32::from(channels),
+                "virtual output has too few channels"
             );
-        }
-        output.encoding = Encoding::from_format(&virtual_format)?;
-        if let Some(frames) = buffer_frames {
-            device.set_buffer_frame_size(frames)?;
-        }
-        output.buffer_frames = device.buffer_frame_size().unwrap_or(0);
+            if virtual_format.mSampleRate != f64::from(pcm_rate) {
+                bail!(
+                    "device settled on {} Hz instead of {pcm_rate} Hz",
+                    virtual_format.mSampleRate
+                );
+            }
+            output.encoding = Encoding::from_format(&virtual_format)?;
+            if let Some(frames) = buffer_frames {
+                device.set_buffer_frame_size(frames)?;
+            }
+            output.buffer_frames = device.buffer_frame_size().unwrap_or(0);
 
-        let context = Box::into_raw(Box::new(IoContext {
-            consumer,
-            channels: channels as usize,
-            stream_index,
-            encoding: output.encoding,
-            carrier,
-            marker: Marker::new(),
-            state: Arc::clone(&output.state),
-        }));
-        output.context = context;
+            let context = Box::into_raw(Box::new(IoContext {
+                consumer,
+                channels: channels as usize,
+                stream_index,
+                encoding: output.encoding,
+                carrier,
+                marker: Marker::new(),
+                state: Arc::clone(&output.state),
+            }));
+            output.context = context;
 
-        output.create_proc()?;
+            output.create_proc()
+        })();
+        if let Err(error) = setup {
+            return crate::player::with_handback(Err(error), output.close());
+        }
         Ok(output)
     }
 
     /// Bind the render callback to the device, replacing any previous binding.
     fn create_proc(&mut self) -> Result<()> {
-        if self.proc_id.is_some() {
-            unsafe { AudioDeviceDestroyIOProcID(self.device.0, self.proc_id) };
-            self.proc_id = None;
-        }
+        self.unbind()?;
         let mut proc_id: AudioDeviceIOProcID = None;
         let status = unsafe {
             AudioDeviceCreateIOProcID(
@@ -482,6 +486,10 @@ impl Output {
                 hal::status_text(status)
             );
         }
+        anyhow::ensure!(
+            proc_id.is_some(),
+            "AudioDeviceCreateIOProcID returned no registration"
+        );
         self.proc_id = proc_id;
         Ok(())
     }
@@ -505,19 +513,43 @@ impl Output {
     }
 
     pub fn start(&mut self, stop: &AtomicBool) -> Result<()> {
+        self.start_with(
+            stop,
+            |output| {
+                anyhow::ensure!(
+                    same_layout(
+                        &output.stream.physical_format()?,
+                        &output.physical_layout,
+                        true
+                    ) && same_layout(
+                        &output.stream.virtual_format()?,
+                        &output.virtual_layout,
+                        false
+                    ),
+                    "audio stream layout changed before playback started"
+                );
+                Ok(())
+            },
+            |device, proc| unsafe { AudioDeviceStart(device, proc) },
+        )
+    }
+
+    fn start_with(
+        &mut self,
+        stop: &AtomicBool,
+        validate: impl Fn(&Self) -> Result<()>,
+        start: impl Fn(AudioObjectID, AudioDeviceIOProcID) -> OSStatus,
+    ) -> Result<()> {
         let deadline = Instant::now() + START_TIMEOUT;
         loop {
             crate::player::check_cancelled(stop)?;
-            anyhow::ensure!(
-                same_layout(&self.stream.physical_format()?, &self.physical_layout, true)
-                    && same_layout(&self.stream.virtual_format()?, &self.virtual_layout, false),
-                "audio stream layout changed before playback started"
-            );
+            validate(self)?;
+            crate::player::check_cancelled(stop)?;
             let started = Instant::now();
-            let status = unsafe { AudioDeviceStart(self.device.0, self.proc_id) };
+            let status = start(self.device.0, self.proc_id);
             if status == 0 {
                 self.running = true;
-                return Ok(());
+                return crate::player::check_cancelled(stop);
             }
             let returned = Instant::now();
             if returned >= deadline {
@@ -534,22 +566,73 @@ impl Output {
                 hal::status_text(status)
             );
             std::thread::sleep(Duration::from_millis(50));
-            self.create_proc()?;
+            crate::player::check_cancelled(stop)?;
+            self.create_proc().with_context(|| {
+                format!(
+                    "AudioDeviceStart failed: {}. Rebind failed",
+                    hal::status_text(status)
+                )
+            })?;
         }
     }
 
-    pub fn stop(&mut self) {
-        if !self.running {
-            return;
+    fn unbind(&mut self) -> Result<(), CleanupFailure> {
+        if let Some(proc) = self.proc_id.take() {
+            let status = unsafe { AudioDeviceDestroyIOProcID(self.device.0, Some(proc)) };
+            if status != 0 {
+                self.retain_client();
+                return Err(CleanupFailure(format!(
+                    "AudioDeviceDestroyIOProcID failed: {}",
+                    hal::status_text(status)
+                )));
+            }
         }
-        let status = unsafe { AudioDeviceStop(self.device.0, self.proc_id) };
-        if status != 0 {
-            crate::diagnostics::output_error(format!(
-                "AudioDeviceStop failed: {}",
-                hal::status_text(status)
-            ));
+        Ok(())
+    }
+
+    // HAL may still dereference the client. Leave its Box, consumer and state
+    // alive until process exit. Never register a second proc on that client.
+    fn retain_client(&mut self) {
+        self.state.silence.store(true, Ordering::Release);
+        self.context = std::ptr::null_mut();
+    }
+
+    pub fn close(&mut self) -> Result<()> {
+        self.close_with(take_claim)
+    }
+
+    fn close_with(&mut self, release: impl FnOnce() -> Result<()>) -> Result<()> {
+        if std::mem::replace(&mut self.closed, true) {
+            return Ok(());
         }
-        self.running = false;
+        let mut errors = Vec::new();
+        self.state.silence.store(true, Ordering::Release);
+        if std::mem::take(&mut self.running) {
+            let status = unsafe { AudioDeviceStop(self.device.0, self.proc_id) };
+            if status != 0 {
+                self.retain_client();
+                errors.push(format!(
+                    "AudioDeviceStop failed: {}",
+                    hal::status_text(status)
+                ));
+            }
+        }
+        if let Err(error) = self.unbind() {
+            errors.push(error.0);
+        }
+        let context = std::mem::replace(&mut self.context, std::ptr::null_mut());
+        if !context.is_null() {
+            // No registration, or successful stop (if started) and destroy.
+            drop(unsafe { Box::from_raw(context) });
+        }
+        if let Err(error) = release() {
+            errors.push(format!("{error:#}"));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(CleanupFailure(errors.join("; ")).into())
+        }
     }
 
     pub fn original_rate(&self) -> f64 {
@@ -567,16 +650,22 @@ impl Output {
 
 impl Drop for Output {
     fn drop(&mut self) {
-        self.stop();
-        if self.proc_id.is_some() {
-            unsafe { AudioDeviceDestroyIOProcID(self.device.0, self.proc_id) };
+        if let Err(error) = self.close() {
+            crate::diagnostics::output_error(format!("{error:#}"));
         }
-        if !self.context.is_null() {
-            drop(unsafe { Box::from_raw(self.context) });
-        }
-        release_claimed_device();
     }
 }
+
+#[derive(Debug)]
+pub(crate) struct CleanupFailure(String);
+
+impl std::fmt::Display for CleanupFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Core Audio release unconfirmed: {}", self.0)
+    }
+}
+
+impl std::error::Error for CleanupFailure {}
 
 /// Everything a claimed device needs undone, in a form a signal handler can act on.
 #[derive(Clone, Copy)]
@@ -596,11 +685,12 @@ struct Reclaim {
 /// owning [`Output`] lives on another thread and will never be dropped.
 static CLAIMED: Mutex<Option<Reclaim>> = Mutex::new(None);
 
-fn restore(reclaim: &Reclaim) {
+fn restore(reclaim: &Reclaim) -> Result<()> {
+    let mut errors = Vec::new();
     // Wait for the restore to land: leaving a reconfiguration in flight makes the next
     // track's format change fail with EAGAIN.
     if let Err(error) = reclaim.stream.set_physical_format(&reclaim.format) {
-        crate::diagnostics::output_error(format!("could not restore the stream format: {error}"));
+        errors.push(format!("could not restore the stream format: {error}"));
     } else if let Err(error) = wait_layout(
         || reclaim.stream.physical_format(),
         &reclaim.format,
@@ -608,47 +698,72 @@ fn restore(reclaim: &Reclaim) {
         FORMAT_TIMEOUT,
         &AtomicBool::new(false),
     ) {
-        debug!("stream format did not settle back: {error}");
+        errors.push(format!("stream format did not settle back: {error}"));
     }
-    if let Err(error) = reclaim.device.set_nominal_sample_rate(reclaim.rate) {
-        debug!("could not restore the sample rate: {error}");
+    if let Err(error) = reclaim.device.set_nominal_sample_rate(reclaim.rate)
+        && !reclaim
+            .device
+            .nominal_sample_rate()
+            .is_ok_and(|actual| (actual - reclaim.rate).abs() < 0.5)
+    {
+        errors.push(format!("could not restore the sample rate: {error}"));
     }
-    if let Err(error) = reclaim.stream.set_virtual_format(&reclaim.virtual_format) {
-        debug!("could not restore virtual stream format: {error}");
+    if let Err(error) = reclaim.stream.set_virtual_format(&reclaim.virtual_format)
+        && !reclaim
+            .stream
+            .virtual_format()
+            .is_ok_and(|actual| same_layout(&actual, &reclaim.virtual_format, false))
+    {
+        errors.push(format!("could not restore virtual stream format: {error}"));
     }
     if let Some(frames) = reclaim.buffer
         && let Err(error) = reclaim.device.set_buffer_frame_size(frames)
     {
-        crate::diagnostics::output_error(format!("could not restore buffer size: {error}"));
+        errors.push(format!("could not restore buffer size: {error}"));
     }
     if reclaim.restore_mixing
         && let Err(error) = reclaim.device.set_mixing(true)
     {
-        crate::diagnostics::output_error(format!("could not re-enable mixing: {error}"));
+        errors.push(format!("could not re-enable mixing: {error}"));
     }
     if reclaim.hogged
         && let Err(error) = reclaim.device.set_hog_mode(-1)
     {
-        crate::diagnostics::output_error(format!("could not release exclusive access: {error}"));
+        errors.push(format!("could not release exclusive access: {error}"));
     }
     // Claiming a device moves the system output elsewhere, and macOS does not move it back.
-    let moved_away = reclaim.was_default_output
-        && Device::default_output().is_ok_and(|current| current != reclaim.device);
-    if moved_away && let Err(error) = reclaim.device.make_default_output() {
-        debug!("could not restore the system output device: {error}");
+    if reclaim.was_default_output {
+        let result = Device::default_output().and_then(|current| {
+            if current != reclaim.device {
+                reclaim.device.make_default_output()
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(error) = result {
+            errors.push(format!(
+                "could not restore the system output device: {error}"
+            ));
+        }
     }
+    anyhow::ensure!(errors.is_empty(), "{}", errors.join("; "));
+    Ok(())
 }
 
 /// Hand back whatever device this process holds. Safe to call from the signal thread, and
 /// safe to call twice: the second call finds nothing to do.
 pub fn release_claimed_device() {
+    if let Err(error) = take_claim() {
+        crate::diagnostics::output_error(format!("{error:#}"));
+    }
+}
+
+fn take_claim() -> Result<()> {
     let claimed = CLAIMED
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .take();
-    if let Some(reclaim) = claimed {
-        restore(&reclaim);
-    }
+    claimed.as_ref().map_or(Ok(()), restore)
 }
 
 /// The output stream to drive, with the formats it can carry ordered best first.
@@ -737,9 +852,9 @@ fn keep_distinct_layouts(formats: &mut Vec<AudioStreamBasicDescription>) {
 /// alternate settings with the clock ranges, and that intersection is sometimes narrower
 /// than what the hardware accepts. Setting the rate and reading it back is the only way to
 /// tell, so the stream goes back to the format it was on whatever the answer.
-pub fn probe_dop_rate(device: &Device, rate: u32, stop: &AtomicBool) -> bool {
+pub fn probe_dop_rate(device: &Device, rate: u32, stop: &AtomicBool) -> Result<bool> {
     let Ok(streams) = device.output_streams() else {
-        return false;
+        return Ok(false);
     };
     for stream in streams {
         let Ok(original) = stream.physical_format() else {
@@ -749,21 +864,44 @@ pub fn probe_dop_rate(device: &Device, rate: u32, stop: &AtomicBool) -> bool {
         let candidates = probe_candidates(&stream, original.mChannelsPerFrame);
         let _ = device.set_nominal_sample_rate(f64::from(rate));
         let adopted = adopt_format(&stream, &candidates, rate, PROBE_TIMEOUT, stop);
+        // Some devices reject a redundant setter. The readback after the
+        // existing settle interval determines whether rollback succeeded.
         let _ = stream.set_physical_format(&original);
-        let _ = device.set_nominal_sample_rate(original_rate);
-        let _ = wait_layout(
+        let rate_restore = device.set_nominal_sample_rate(original_rate);
+        let rollback = wait_layout(
             || stream.physical_format(),
             &original,
             true,
             PROBE_TIMEOUT,
             &AtomicBool::new(false),
-        );
-        match adopted {
-            Ok(_) => return true,
-            Err(error) => debug!("device would not take an unadvertised {rate} Hz: {error}"),
+        )
+        .and_then(|_| {
+            if device
+                .nominal_sample_rate()
+                .is_ok_and(|rate| (rate - original_rate).abs() < 0.5)
+            {
+                Ok(())
+            } else {
+                rate_restore
+            }
+        });
+        if finish_probe(adopted.map(|_| ()), rollback)? {
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
+}
+
+fn finish_probe(adopted: Result<()>, rollback: Result<()>) -> Result<bool> {
+    if let Err(error) = rollback {
+        let failure = CleanupFailure(format!("could not restore DoP probe settings: {error:#}"));
+        return crate::player::with_handback(adopted.map(|_| true), Err(failure.into()));
+    }
+    if let Err(error) = adopted {
+        debug!("device would not take an unadvertised rate: {error}");
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// The distinct DoP-capable layouts one stream offers, best first, at its current channel

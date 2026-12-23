@@ -8,7 +8,7 @@ struct Faults {
     calls: Vec<&'static str>,
 }
 thread_local! {static HAL: RefCell<Faults> = RefCell::default();}
-fn inject(fail: &[&'static str]) {
+pub(crate) fn inject(fail: &[&'static str]) {
     HAL.with(|h| {
         *h.borrow_mut() = Faults {
             fail: fail.to_vec(),
@@ -23,7 +23,7 @@ fn call(name: &'static str) -> OSStatus {
         if h.fail.contains(&name) { -1 } else { 0 }
     })
 }
-fn calls() -> Vec<&'static str> {
+pub(crate) fn calls() -> Vec<&'static str> {
     HAL.with(|h| h.borrow().calls.clone())
 }
 pub(super) unsafe fn stop(id: u32, proc: AudioDeviceIOProcID) -> OSStatus {
@@ -47,7 +47,7 @@ pub(super) unsafe fn create(
     }
     status
 }
-fn output(running: bool) -> Output {
+pub(crate) fn output(running: bool) -> Output {
     let (context, state) = super::tests::context(&[1, 2], 2);
     let layout = unsafe { std::mem::zeroed() };
     Output {
@@ -62,6 +62,7 @@ fn output(running: bool) -> Output {
         mixing_disabled: false,
         hogged: false,
         running,
+        closed: false,
         restore_mixing: false,
         was_default_output: false,
         physical_layout: layout,
@@ -206,4 +207,42 @@ fn partial_start_rolls_back_without_stopping_an_unstarted_proc() {
         assert_eq!(calls(), ["destroy", "restore"]);
         assert_eq!(Arc::strong_count(&state), 1);
     }
+}
+
+#[test]
+fn cancelled_layout_check_cannot_start_a_callback() {
+    inject(&[]);
+    let mut stream = output(false);
+    let cancel = AtomicBool::new(false);
+    let result = stream.start_with(
+        &cancel,
+        |_| {
+            cancel.store(true, Ordering::Release);
+            Ok(())
+        },
+        |_, _| call("start"),
+    );
+    drop(stream);
+    assert!(result.unwrap_err().is::<crate::player::PlaybackCancelled>());
+    assert_eq!(calls(), ["destroy"]);
+}
+
+#[test]
+fn failed_probe_rollback_is_distinct_from_an_unsupported_rate() {
+    let result = finish_probe(
+        Err(anyhow!("format refused")),
+        Err(anyhow!("device disconnected")),
+    );
+    let error = result.unwrap_err();
+    assert!(error.is::<CleanupFailure>());
+    let message = format!("{error:#}");
+    assert!(message.contains("format refused") && message.contains("device disconnected"));
+    assert!(!finish_probe(Err(anyhow!("format refused")), Ok(())).unwrap());
+    assert!(finish_probe(Ok(()), Ok(())).unwrap());
+    assert!(finish_probe(Ok(()), Err(anyhow!("lost rate"))).is_err());
+}
+
+pub(crate) fn simulated_restore_failure() -> Result<()> {
+    inject(&["restore"]);
+    output(false).close_with(restore_failure)
 }

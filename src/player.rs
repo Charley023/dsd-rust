@@ -63,20 +63,31 @@ pub(crate) fn prepare_reader<T: Send + 'static>(
     loop {
         check_cancelled(stop)?;
         match receive.recv_timeout(PARK) {
-            Ok(result) => return result,
+            Ok(result) => {
+                check_cancelled(stop)?;
+                return result;
+            }
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => bail!("audio reader panicked during setup"),
         }
     }
 }
 
-#[cfg(test)]
+/// A feeder can hold this lock inside a filesystem read. Keep both lock
+/// acquisition and the decoder seek off the DAC owner's thread. The feeder
+/// stays parked until the owner has also flushed the previous audio.
 pub(crate) fn seek_reader<T: Send + 'static>(
-    _: &Arc<AtomicBool>,
+    stop: &Arc<AtomicBool>,
     source: &Arc<Mutex<T>>,
     work: impl FnOnce(&mut T) -> Result<u64> + Send + 'static,
 ) -> Result<u64> {
-    work(&mut *source.lock().unwrap())
+    let source = Arc::clone(source);
+    let token = Arc::clone(stop);
+    prepare_reader(stop, move || {
+        let mut source = source.lock().unwrap_or_else(PoisonError::into_inner);
+        check_cancelled(&token)?;
+        work(&mut *source)
+    })
 }
 
 /// Wait for the ring or its producer without blocking Stop and Quit.
@@ -276,7 +287,7 @@ impl Target {
         // The probe goes through Core Audio, which cannot see a DAC this process is holding
         // for native DSD, so a claim carried over from an earlier track ends before it.
         self.restore_core_audio(stop)?;
-        let accepted = probe_dop_rate(&self.device, pcm_rate, stop);
+        let accepted = probe_dop_rate(&self.device, pcm_rate, stop)?;
         check_cancelled(stop)?;
         if let Some(rates) = &mut self.unprobed_rates {
             rates.retain(|r| *r != pcm_rate);
@@ -453,6 +464,7 @@ impl Progress {
 
 /// One track playing to one device: the reader thread, the carrier queue, and the callback.
 pub struct Session {
+    cancel: Arc<AtomicBool>,
     startup: Duration,
     sequence: Sequence,
     heartbeat: std::cell::Cell<(u64, Instant)>,
@@ -576,18 +588,21 @@ impl Session {
             || (feeder.is_finished()
                 && feed.frames_written.load(Ordering::Relaxed) == initial_frame)
         {
-            stop_reader(&feeder_stop, feeder)?;
-            ready?;
-            bail!("audio reader stopped before Core Audio started");
+            let stopped = stop_reader(&feeder_stop, feeder);
+            let failure = ready
+                .and(stopped)
+                .and_then(|()| bail!("audio reader stopped before Core Audio started"));
+            return with_handback(failure, output.close());
         }
         let starting = Instant::now();
         if let Err(error) = output.start(stop) {
-            let _ = stop_reader(&feeder_stop, feeder);
-            return Err(error);
+            let failure = with_handback(Err(error), stop_reader(&feeder_stop, feeder));
+            return with_handback(failure, output.close());
         }
         Ok(Self {
             startup: starting.elapsed(),
             sequence: sequence.clone(),
+            cancel: Arc::clone(stop),
             heartbeat: std::cell::Cell::new((0, Instant::now())),
             output,
             source,
@@ -676,6 +691,7 @@ impl Session {
         self.reposition(position)?;
         self.feed.seeking.store(false, Ordering::Relaxed);
         self.await_prefill();
+        crate::player::check_cancelled(&self.cancel)?;
         self.output.state.seeking.store(false, Ordering::Relaxed);
         Ok(())
     }
@@ -688,8 +704,9 @@ impl Session {
             f64::from(self.device.pcm_rate),
             u64::MAX,
         );
-        let mut source = self.source.lock().unwrap_or_else(PoisonError::into_inner);
-        let frames = source.seek(target)?;
+        let frames = crate::player::seek_reader(&self.cancel, &self.source, move |source| {
+            source.seek(target)
+        })?;
         self.output.state.drop_queued()?;
         self.output
             .state
@@ -707,6 +724,7 @@ impl Session {
         while self.progress().queued_frames < self.queue_frames / 4
             && !self.feed.finished.load(Ordering::Relaxed)
             && !self.stop.load(Ordering::Relaxed)
+            && !self.cancel.load(Ordering::Acquire)
             && Instant::now() < deadline
         {
             thread::sleep(PARK);
@@ -717,10 +735,12 @@ impl Session {
     pub fn finish(mut self) -> Result<()> {
         self.output.state.silence.store(true, Ordering::Relaxed);
         thread::sleep(TAIL);
-        self.output.stop();
-        self.feeder
+        let release = self.output.close();
+        let reader = self
+            .feeder
             .take()
-            .map_or(Ok(()), |feeder| stop_reader(&self.stop, feeder))
+            .map_or(Ok(()), |feeder| stop_reader(&self.stop, feeder));
+        with_handback(reader, release)
     }
 }
 
@@ -1199,7 +1219,7 @@ fn queue(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::player::{SeekPosition, seek_to};
 
     #[test]
@@ -1217,7 +1237,85 @@ mod tests {
         assert!(both.is::<HandbackFailure>());
     }
 
-    fn offline_target() -> super::Target {
+    #[test]
+    fn active_and_paused_dop_seek_close_while_the_source_is_locked() {
+        use super::*;
+        use crate::output::stream::lifecycle_tests::{calls, inject, output};
+        use std::sync::mpsc::channel;
+        let dir = crate::test_dir::tempdir().unwrap();
+        let path = dir.path().join("offline.dsf");
+        std::fs::write(&path, reader::dsf::tests::dsf_file(8, 64, 1)).unwrap();
+        for paused in [false, true] {
+            inject(&[]);
+            let sequence = Sequence::new(
+                &[TrackRef::file(path.clone())],
+                0,
+                crate::engine::Repeat::Off,
+            );
+            let source = Arc::new(Mutex::new(sequence.source(16).unwrap()));
+            let session = Session {
+                cancel: Arc::new(AtomicBool::new(false)),
+                startup: Duration::ZERO,
+                track: sequence.current().info,
+                sequence,
+                heartbeat: std::cell::Cell::new((0, Instant::now())),
+                output: output(true),
+                source: source.clone(),
+                feeder: None,
+                feed: Arc::default(),
+                stop: Arc::default(),
+                queue_frames: 64,
+                device: DeviceInfo {
+                    stream_id: 1,
+                    output_channels: 2,
+                    storage_bits: 32,
+                    usb: None,
+                    name: "simulated".into(),
+                    carrier: "DoP",
+                    bits: 24,
+                    pcm_rate: 176400,
+                    buffer_frames: 64,
+                    transport: "integer",
+                    exclusive: true,
+                    mixing_disabled: true,
+                    volume: None,
+                },
+            };
+            session.set_paused(paused);
+            let (locked, ready) = channel();
+            let token = session.cancel.clone();
+            let state = session.output.state.clone();
+            let (send, done) = channel();
+            let owner = thread::spawn(move || {
+                let _held = source.lock().unwrap();
+                locked.send(()).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !state.seeking.load(Ordering::Acquire) {
+                    assert!(Instant::now() < deadline);
+                    thread::sleep(PARK);
+                }
+                assert_eq!(state.paused.load(Ordering::Acquire), paused);
+                let start = Instant::now();
+                token.store(true, Ordering::Release);
+                done.recv_timeout(Duration::from_millis(750)).unwrap();
+                assert!(state.silence.load(Ordering::Acquire));
+                assert_eq!(Arc::strong_count(&state), 1);
+                eprintln!(
+                    "simulated DoP paused={paused}, cancel through close: {:?}",
+                    start.elapsed()
+                );
+            });
+            ready.recv_timeout(Duration::from_secs(2)).unwrap();
+            let result = session.seek(SeekPosition::Absolute(0.0));
+            assert!(result.unwrap_err().is::<PlaybackCancelled>());
+            session.finish().unwrap();
+            send.send(()).unwrap();
+            assert_eq!(calls(), ["stop", "destroy"]);
+            owner.join().unwrap();
+        }
+    }
+
+    pub(crate) fn offline_target() -> super::Target {
         use super::*;
         Target {
             device: Device(0),
@@ -1386,7 +1484,7 @@ mod tests {
         }
     }
 
-    fn offline_engine() -> crate::engine::Engine {
+    pub(crate) fn offline_engine() -> crate::engine::Engine {
         use super::*;
         crate::engine::Engine::spawn(
             offline_target(),
@@ -1404,10 +1502,10 @@ mod tests {
         use std::os::unix::fs::OpenOptionsExt;
         use std::sync::mpsc::channel;
         let dir = crate::test_dir::tempdir().unwrap();
-        for quit in [false, true] {
+        for (quit, barrier) in [(false, false), (true, false), (false, true), (true, true)] {
             let path = dir
                 .path()
-                .join(if quit { "quit.flac" } else { "stop.flac" });
+                .join(format!("quit-{quit}-barrier-{barrier}.dsf"));
             assert!(
                 std::process::Command::new("mkfifo")
                     .arg(&path)
@@ -1433,6 +1531,12 @@ mod tests {
             };
             let (send, done) = channel();
             let worker = thread::spawn(move || {
+                if barrier {
+                    let interrupt = AtomicBool::new(true);
+                    let state = engine.wait_status(&interrupt).unwrap();
+                    assert!(state.error.is_none());
+                    assert_eq!(state.state, crate::engine::State::Stopped);
+                }
                 if quit {
                     engine.shutdown().unwrap();
                 } else {
@@ -1488,8 +1592,10 @@ mod tests {
             release.send(()).unwrap();
         });
         prefill.recv().unwrap();
+        let started = Instant::now();
         cancel.store(true, Ordering::Release);
         let result = released.recv_timeout(Duration::from_secs(2));
+        eprintln!("cancel + blocked feeder join: {:?}", started.elapsed());
         unblock.send(()).unwrap();
         owner.join().unwrap();
         assert!(reader_exited.recv_timeout(Duration::from_secs(2)).unwrap());

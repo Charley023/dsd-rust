@@ -105,7 +105,8 @@ final class Player: ObservableObject {
     private var returningOutput: (id: String, until: ContinuousClock.Instant)?
     var outputPending: Bool { transport.active && playbackOutput != selectedDevice }
     var hasOutput: Bool { devices.contains { $0.id == selectedDevice } }
-    var canStop: Bool { ready && (starting || (transport.active && !busy)) }
+    var canStop: Bool { ready && !stopping && (starting || transport.active) }
+    private var stopping = false
     var transportLabel: String {
         if starting { return "Starting…" }
         if seeking { return "Seeking…" }
@@ -141,14 +142,12 @@ final class Player: ObservableObject {
         ready = false
         outputRefresh?.cancel()
         revision += 1
-        let interruptedStart = starting
-        operation?.cancel()
-        await operation?.value
-        if !interruptedStart, transport.active, let status = try? await backend.request(["STATUS"]) {
-            try? apply(status)
-        }
+        let capture = !busy && transport.active
+        cancelOperation()
+        let result = await backend.finish(captureStatus: capture)
+        if let status = result.status { try? apply(status) }
         saveProgress()
-        return await backend.shutdown()
+        return result.failure
     }
     @Published var inspectorOpen = false
     @Published private(set) var lastFailure: String?
@@ -306,23 +305,33 @@ final class Player: ObservableObject {
 
     private var invalidReply: BridgeError { .message("Unexpected response from the playback process.") }
 
+    private func cancelOperation() {
+        operation?.cancel()
+        operation = nil
+        starting = false
+        seeking = false
+        busy = false
+        stopPending = false
+    }
+
     func perform(_ operation: @escaping @MainActor () async throws -> Void) {
         guard ready, !busy else { return }
         revision += 1
         busy = true
         error = ""
         self.operation = Task {
-            defer {
-                busy = false
-                self.operation = nil
-                let stop = stopPending
-                stopPending = false
-                if stop && transport.active { command(["STOP"]) }
-                else { drainFinderFiles() }
-            }
-            do { try await operation() }
-            catch is CancellationError {}
-            catch { self.error = error.localizedDescription }
+            do {
+                try Task.checkCancellation()
+                try await operation()
+            } catch is CancellationError {}
+            catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+            guard !Task.isCancelled else { return }
+            busy = false
+            self.operation = nil
+            let stop = stopPending
+            stopPending = false
+            if stop && transport.active { command(["STOP"]) }
+            else { drainFinderFiles() }
         }
     }
 
@@ -385,14 +394,14 @@ final class Player: ObservableObject {
                 guard !paths.isEmpty else { throw invalid }
                 return paths
             }.value
+            try Task.checkCancellation()
             try await self.append(paths)
         }
     }
 
     func stopForSleep() {
-        if starting { command(["STOP"]) }
+        if canStop { command(["STOP"]) }
         else if busy { stopPending = true }
-        else if transport.active { command(["STOP"]) }
     }
 
     var canPlay: Bool { ready && !busy && (transport.active || (selection != nil && hasOutput)) }
@@ -448,6 +457,7 @@ final class Player: ObservableObject {
                 }
                 paths.append(url.path)
             }
+            try Task.checkCancellation()
             try await self.append(paths)
         }
         return true
@@ -722,7 +732,7 @@ final class Player: ObservableObject {
         guard !stopPending else { return }
         attempted = true
         starting = true
-        defer { starting = false }
+        defer { if !Task.isCancelled { starting = false } }
         do {
             var reply: [String]
             if let tracks = replacingAlbum {
@@ -748,11 +758,6 @@ final class Player: ObservableObject {
             try apply(reply, source: replacingAlbum.map { .queue($0, nil) } ?? .transport)
             saveProgress()
         } catch is CancellationError {
-            // Quit owns final teardown and keeps the last bookmark.
-            if ready {
-                try await sendTransport(["STOP"])
-                if error.isEmpty { bookmark = nil; saveProgress() }
-            }
             throw CancellationError()
         } catch {
             lastFailure = error.localizedDescription
@@ -838,10 +843,11 @@ final class Player: ObservableObject {
     private func sendTransport(_ fields: [String]) async throws {
         do {
             seeking = fields.first?.hasPrefix("SEEK") == true
-            defer { seeking = false }
+            defer { if !Task.isCancelled { seeking = false } }
             try apply(await backend.request(fields))
             saveProgress()
-        } catch {
+        } catch is CancellationError { throw CancellationError() }
+        catch {
             lastFailure = error.localizedDescription
             transport = Transport()
             throw error
@@ -849,8 +855,16 @@ final class Player: ObservableObject {
     }
 
     func command(_ fields: [String]) {
-        if fields == ["STOP"], starting {
-            operation?.cancel()
+        if fields == ["STOP"] {
+            guard ready, !stopping else { return }
+            let interruptedStart = starting
+            cancelOperation()
+            stopping = true
+            perform {
+                defer { self.stopping = false }
+                try await self.sendTransport(fields)
+                if interruptedStart && self.error.isEmpty { self.bookmark = nil; self.saveProgress() }
+            }
             return
         }
         perform { try await self.sendTransport(fields) }
