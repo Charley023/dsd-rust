@@ -45,13 +45,36 @@ fn supported(path: &Path) -> bool {
         })
 }
 
+fn dsd_file(path: &Path) -> bool {
+    reader::sacd::is_image(path)
+        || path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dsf"))
+}
+
+// v1 has one response per selection. Preserve valid rows in order and
+// return a concrete failure when no readable recording remains.
+fn skipped(error: anyhow::Error, first: &mut Option<anyhow::Error>) {
+    tracing::warn!("Skipping unreadable recording: {error:#}");
+    first.get_or_insert(error);
+}
+
 fn import(paths: &[&str]) -> Result<Vec<TrackRef>> {
+    let mut failure = None;
     let mut tracks = Vec::new();
     let mut seen = HashSet::new();
     for path in paths {
-        let path = Path::new(path)
+        let path = match Path::new(path)
             .canonicalize()
-            .with_context(|| format!("opening {path}"))?;
+            .with_context(|| format!("opening {path}"))
+        {
+            Ok(file) => file,
+            Err(err) if dsd_file(Path::new(path)) => {
+                skipped(err, &mut failure);
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         let mut files = Vec::new();
         if path.is_dir() {
             for entry in path.read_dir()? {
@@ -77,20 +100,49 @@ fn import(paths: &[&str]) -> Result<Vec<TrackRef>> {
             files.push(path);
         }
         for file in files {
-            for track in
-                reader::tracks_of(&file).with_context(|| format!("reading {}", file.display()))?
+            let found = match reader::tracks_of(&file)
+                .with_context(|| format!("reading {}", file.display()))
             {
+                Ok(found) => found,
+                Err(err) if dsd_file(&file) => {
+                    skipped(err, &mut failure);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            for track in found {
                 if seen.insert((track.path.clone(), track.number)) {
                     tracks.push(track);
                 }
             }
         }
     }
+    if tracks.is_empty()
+        && let Some(error) = failure
+    {
+        return Err(error);
+    }
     ensure!(
         !tracks.is_empty(),
         "No supported tracks in this selection. Choose the folder containing the recordings."
     );
     Ok(tracks)
+}
+
+fn import_source(track: &TrackRef) -> Result<Option<reader::Source>> {
+    match reader::open(track) {
+        Ok(mut source) => {
+            // DSF extents are checked at open. A SACD frame also needs
+            // decoding to distinguish a readable packet from a broken one.
+            if source.container() == "SACD" {
+                ensure!(source.read(&mut Vec::new())? > 0, "empty SACD track");
+            }
+            Ok(Some(source))
+        }
+        Err(err) if dsd_file(&reader::media_path(track)?) => Err(err),
+        // Preserve existing metadata fallback for other containers.
+        Err(_) => Ok(None),
+    }
 }
 
 fn append_details(
@@ -236,16 +288,31 @@ impl Bridge {
                     }
                     .into(),
                 ];
-                for track in &tracks {
-                    let source = reader::open(track).ok();
-                    append_details(&mut reply, track, source.as_ref(), importing, detailed)?;
+                let mut accepted = Vec::new();
+                let mut failure = None;
+                for track in tracks {
+                    let source =
+                        match import_source(&track).with_context(|| format!("reading {track}")) {
+                            Ok(source) => source,
+                            Err(err) => {
+                                skipped(err, &mut failure);
+                                continue;
+                            }
+                        };
+                    append_details(&mut reply, &track, source.as_ref(), importing, detailed)?;
                     if *action == "IMPORT_MEDIA" {
                         reply.push(source.as_ref().map(duration_field).unwrap_or_default());
                     }
+                    accepted.push(track);
+                }
+                if accepted.is_empty()
+                    && let Some(error) = failure
+                {
+                    return Err(error);
                 }
                 if !importing {
                     self.shutdown()?;
-                    self.tracks = tracks;
+                    self.tracks = accepted;
                 }
                 Ok(reply)
             }
