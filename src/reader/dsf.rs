@@ -9,6 +9,9 @@ use crate::reader::tags::{TrackTags, read_id3v2};
 const DSD_CHUNK_LEN: usize = 28;
 const FMT_CHUNK_LEN: usize = 52;
 const DATA_HEADER_LEN: usize = 12;
+// One standard DSF block per channel. A larger on-disk stride is read
+// in sections, so neither scratch nor caller planes scale with the header.
+const STANDARD_BLOCK: usize = 4096;
 const FORMAT_ID_RAW_DSD: u32 = 0;
 
 /// Reader for Sony's DSF container: fixed-size per-channel blocks, one channel after another.
@@ -97,6 +100,8 @@ impl<R: Read + Seek + Send + 'static> DsfReader<R> {
             other => bail!("unsupported bits-per-sample field {other}"),
         };
 
+        let rate = u32_at(&fmt, 28);
+        ensure!(rate > 0, "zero DSF sample rate");
         let sample_count = u64_at(&fmt, 36);
         let block_bytes = u32_at(&fmt, 44) as usize;
         ensure!(
@@ -127,6 +132,25 @@ impl<R: Read + Seek + Send + 'static> DsfReader<R> {
             audio_bytes_per_channel > 0 && data_end > data_start,
             "no audio in data chunk"
         );
+        // All preceding groups and the earlier planes of the last group
+        // have full strides. Padding after the final sample is optional.
+        let stride = block_bytes as u64;
+        let preceding = (audio_bytes_per_channel - 1) / stride;
+        let tail = (audio_bytes_per_channel - 1) % stride + 1;
+        let required = preceding
+            .checked_mul(u64::from(channels))
+            .and_then(|n| n.checked_add(u64::from(channels - 1)))
+            .and_then(|n| n.checked_mul(stride))
+            .and_then(|n| n.checked_add(tail))
+            .ok_or_else(|| anyhow::anyhow!("DSF block layout overflows"))?;
+        ensure!(
+            required <= data_end - data_start,
+            "DSF audio does not contain all declared channel samples"
+        );
+        let scratch_bytes = block_bytes
+            .min(STANDARD_BLOCK)
+            .checked_mul(channels as usize)
+            .ok_or_else(|| anyhow::anyhow!("DSF scratch size overflows"))?;
         let tags = if metadata_start == 0 {
             TrackTags::default()
         } else {
@@ -138,7 +162,7 @@ impl<R: Read + Seek + Send + 'static> DsfReader<R> {
         Ok(Self {
             inner,
             format: DsdFormat {
-                rate: DsdRate::new(u32_at(&fmt, 28)),
+                rate: DsdRate::new(rate),
                 channels,
             },
             bit_order,
@@ -148,7 +172,7 @@ impl<R: Read + Seek + Send + 'static> DsfReader<R> {
             data_start,
             data_end,
             emitted: 0,
-            scratch: vec![0; block_bytes * channels as usize],
+            scratch: vec![0; scratch_bytes],
             tags,
         })
     }
@@ -172,7 +196,7 @@ impl<R: Read + Seek + Send + 'static> DsdSource for DsfReader<R> {
     }
 
     fn chunk_bytes(&self) -> usize {
-        self.block_bytes
+        self.block_bytes.min(STANDARD_BLOCK)
     }
 
     fn tags(&self) -> &TrackTags {
@@ -186,20 +210,27 @@ impl<R: Read + Seek + Send + 'static> DsdSource for DsfReader<R> {
         }
 
         let channels = self.format.channels as usize;
-        // Each plane begins on a block boundary, even in the final group.
-        // Only padding after the last channel can be absent.
-        let count = remaining.min(self.block_bytes as u64) as usize;
-        let needed = (channels - 1) * self.block_bytes + count;
-        let offset = self.block_offset(self.emitted)?;
-        ensure!(
-            self.data_end.saturating_sub(offset) >= needed as u64,
-            "DSF audio ended after {} complete bytes per channel",
-            self.emitted
-        );
-        self.inner.read_exact(&mut self.scratch[..needed])?;
-
+        let stride = self.block_bytes as u64;
+        let within = self.emitted % stride;
+        let count = remaining
+            .min(stride - within)
+            .min(self.chunk_bytes() as u64) as usize;
+        if self.block_bytes <= STANDARD_BLOCK {
+            // Keep the single sequential read for standard planar groups.
+            let needed = (channels - 1) * self.block_bytes + count;
+            self.inner.read_exact(&mut self.scratch[..needed])?;
+        } else {
+            let group = self.block_offset(self.emitted - within)?;
+            for ch in 0..channels {
+                // The last channel's end was checked against data_end at open.
+                let offset = group + ch as u64 * stride + within;
+                self.inner.seek(SeekFrom::Start(offset))?;
+                let at = ch * STANDARD_BLOCK;
+                self.inner.read_exact(&mut self.scratch[at..at + count])?;
+            }
+        }
         for (channel, plane) in planes.iter_mut().enumerate().take(channels) {
-            let start = channel * self.block_bytes;
+            let start = channel * self.chunk_bytes();
             plane[..count].copy_from_slice(&self.scratch[start..start + count]);
             self.bit_order.normalize_to_msb_first(&mut plane[..count]);
         }
@@ -343,7 +374,7 @@ pub(crate) mod tests {
     #[test]
     fn impossible_dsf_extents_and_zero_rates_fail_on_open() {
         for (at, field) in [
-            (72, 65536u32.to_le_bytes().to_vec()),
+            (72, (u32::MAX-1).to_le_bytes().to_vec()),
             (64, u64::MAX.to_le_bytes().to_vec()),
             (84, u64::MAX.to_le_bytes().to_vec()),
             (56, 0u32.to_le_bytes().to_vec()),
