@@ -125,14 +125,30 @@ final class Player: ObservableObject {
     }
 
     @Published private(set) var selectedTracks: Set<UUID> = []
-    var selectedIndex: Int? { recordings.firstIndex { selectedTracks.contains($0.id) } }
+    // A heading targets a whole section for reordering. Its first track supplies
+    // idle details and Play, but is never a track selection for Delete.
+    @Published private(set) var selectedAlbumID: UUID?
+    var selectedIndex: Int? {
+        recordings.firstIndex { $0.id == selectedAlbumID || selectedTracks.contains($0.id) }
+    }
     var selection: UUID? {
         get { selectedIndex.map { recordings[$0].id } }
-        set { selectedTracks = newValue.map { [$0] } ?? [] }
+        set {
+            selectedAlbumID = nil
+            selectedTracks = newValue.map { [$0] } ?? []
+        }
+    }
+
+    func selectAlbum(_ id: UUID) {
+        guard selectedAlbumID != id, albums.contains(where: { $0.id == id }) else { return }
+        selectedTracks = []
+        selectedAlbumID = id
+        saveProgress()
     }
 
     func selectTracks(_ ids: Set<UUID>) {
         guard ids != selectedTracks else { return }
+        selectedAlbumID = nil
         selectedTracks = ids
         saveProgress()
     }
@@ -514,8 +530,11 @@ final class Player: ObservableObject {
     private func commit(_ next: SavedPlaylists, selectFirstIfEmpty: Bool = true) throws {
         let tracks = next.current.tracks
         var remaining = selectedTracks.intersection(tracks.map(\.id))
-        if selectFirstIfEmpty, remaining.isEmpty, let first = tracks.first { remaining.insert(first.id) }
-        let selected = tracks.first { remaining.contains($0.id) }?.id
+        let heading = selectedAlbumID.flatMap { id in
+            next.selected == saved.selected && AlbumGroup.group(tracks).contains { $0.id == id } ? id : nil
+        }
+        if selectFirstIfEmpty, heading == nil, remaining.isEmpty, let first = tracks.first { remaining.insert(first.id) }
+        let selected = heading ?? tracks.first { remaining.contains($0.id) }?.id
         var snapshot = next
         snapshot.playback = memory(selection: selected)
         // Persist the last acknowledged queue independently while an edit is
@@ -525,6 +544,7 @@ final class Player: ObservableObject {
         try snapshot.save(to: storeURL)
         queuedList = link
         saved = snapshot
+        selectedAlbumID = heading
         selectedTracks = remaining
     }
 
@@ -565,7 +585,15 @@ final class Player: ObservableObject {
         }
     }
 
-    func canMoveSelection(_ direction: Int) -> Bool {
+    func canMoveSelection(_ direction: Int, in groups: [AlbumGroup]) -> Bool {
+        if let id = selectedAlbumID {
+            guard let index = groups.firstIndex(where: { $0.id == id }) else { return false }
+            return groups.indices.contains(index + direction)
+        }
+        return canMoveTracks(direction)
+    }
+
+    private func canMoveTracks(_ direction: Int) -> Bool {
         let tracks = recordings
         return tracks.indices.contains { index in
             let neighbor = index + direction
@@ -575,7 +603,11 @@ final class Player: ObservableObject {
     }
 
     func moveSelection(_ direction: Int) {
-        guard canMoveSelection(direction) else { return }
+        if let id = selectedAlbumID {
+            moveAlbum(id, by: direction)
+            return
+        }
+        guard canMoveTracks(direction) else { return }
         var tracks = recordings
         // Move each selected run one place, preserving the order within it.
         let indices = direction < 0 ? Array(tracks.indices) : Array(tracks.indices.reversed())
@@ -674,6 +706,10 @@ final class Player: ObservableObject {
         }
     }
 
+    private var followsPlayingTrack: Bool {
+        showingQueue && selectedAlbumID == nil && selectedTracks.count <= 1
+    }
+
     private func setQueue(_ tracks: [Recording], list: UUID?) async throws {
         let previous = queueInstalled ? queued : []
         let old = Dictionary(uniqueKeysWithValues: previous.enumerated().map { ($0.element.id, String($0.offset)) })
@@ -684,7 +720,7 @@ final class Player: ObservableObject {
         queueInstalled = false
         let status = try await backend.request(fields)
         try apply(status, source: .queue(tracks, list))
-        if showingQueue, selectedTracks.count <= 1, let playing = playingRecording?.id, playing != oldPlaying { selection = playing }
+        if followsPlayingTrack, let playing = playingRecording?.id, playing != oldPlaying { selection = playing }
         saveProgress()
     }
 
@@ -917,7 +953,7 @@ final class Player: ObservableObject {
             queuedList = list
             queueInstalled = true
             if let bookmark, !tracks.contains(where: { $0.id == bookmark.track }) { self.bookmark = nil }
-        } else if showingQueue, selectedTracks.count <= 1, fields[1] != "stopped", queued.indices.contains(index),
+        } else if followsPlayingTrack, fields[1] != "stopped", queued.indices.contains(index),
            (!transport.active || transport.index != index) {
             selection = queued[index].id
         }

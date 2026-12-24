@@ -14,13 +14,21 @@ struct AlbumDragTitle: NSViewRepresentable {
         var title: AlbumDragTitle?
         private var origin: NSPoint?
 
+        // Keep the initial press when a title click or drag also activates the window.
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override var mouseDownCanMoveWindow: Bool { false }
+
         override func mouseDown(with event: NSEvent) {
             origin = event.locationInWindow
         }
 
         override func mouseUp(with event: NSEvent) {
             defer { origin = nil }
-            if origin != nil, event.clickCount == 2, let title {
+            guard origin != nil, let title, !title.player.busy,
+                  bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
+            if event.clickCount == 1 {
+                title.player.selectAlbum(title.album.id)
+            } else if event.clickCount == 2 {
                 title.player.playAlbum(title.album)
             }
         }

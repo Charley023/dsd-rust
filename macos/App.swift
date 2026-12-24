@@ -261,6 +261,9 @@ struct PlayerWindow: View {
     private var playlistPane: some View {
         let albums = player.albums
         let playingAlbum = AlbumGroup.playingAlbumID(for: player.playingRecording, in: albums)
+        let visible = editor.disclosure.visibleTracks(player.selectedTracks, in: albums)
+        let canEditTracks = !visible.isEmpty && visible == player.selectedTracks
+        let canMove = player.selectedAlbumID != nil || canEditTracks
         let expand = editor.disclosure.allCollapsed(albums)
         let action = expand ? "Expand all albums" : "Collapse all albums"
         return VStack(alignment: .leading, spacing: 6) {
@@ -300,7 +303,7 @@ struct PlayerWindow: View {
             if player.recordings.isEmpty {
                 Text("Drop files here to add tracks.").foregroundStyle(.secondary).padding(.horizontal)
             }
-            List(selection: Binding(get: { player.selectedTracks }, set: player.selectTracks)) {
+            List(selection: Binding(get: { visible }, set: player.selectTracks)) {
                 ForEach(albums, id: \.headingID) { album in
                     albumHeading(album, playing: album.id == playingAlbum)
                     if !editor.disclosure.isCollapsed(album) {
@@ -314,7 +317,7 @@ struct PlayerWindow: View {
                 }
             }
             .scrollContentBackground(.hidden)
-            .onDeleteCommand { player.removeSelection() }
+            .onDeleteCommand { if canEditTracks { player.removeSelection() } }
             .contextMenu(forSelectionType: UUID.self) { ids in
                 let tracks = player.recordings.filter { ids.contains($0.id) }
                 if let first = tracks.first {
@@ -337,11 +340,11 @@ struct PlayerWindow: View {
                 }
             }
             HStack {
-                control("Move up", "arrow.up", disabled: !player.canMoveSelection(-1)) { player.moveSelection(-1) }
-                control("Move down", "arrow.down", disabled: !player.canMoveSelection(1)) { player.moveSelection(1) }
-                control("Remove from playlist", "minus", disabled: player.selectedTracks.isEmpty) { player.removeSelection() }
-                if player.selectedTracks.count > 1 {
-                    Text("\(player.selectedTracks.count) selected").font(.caption).foregroundStyle(.secondary)
+                control("Move up", "arrow.up", disabled: !canMove || !player.canMoveSelection(-1, in: albums)) { player.moveSelection(-1) }
+                control("Move down", "arrow.down", disabled: !canMove || !player.canMoveSelection(1, in: albums)) { player.moveSelection(1) }
+                control("Remove from playlist", "minus", disabled: !canEditTracks) { player.removeSelection() }
+                if visible.count > 1 {
+                    Text("\(visible.count) selected").font(.caption).foregroundStyle(.secondary)
                 }
             }.padding([.horizontal, .bottom], 8)
         }.frame(minWidth: 280, idealWidth: 335, maxWidth: 370)
@@ -349,6 +352,7 @@ struct PlayerWindow: View {
 
     private func albumHeading(_ album: AlbumGroup, playing: Bool) -> some View {
         let collapsed = editor.disclosure.isCollapsed(album)
+        let selected = player.selectedAlbumID == album.id
         let paused = player.transport.state == "paused"
         return HStack(spacing: 6) {
             Button {
@@ -377,16 +381,17 @@ struct PlayerWindow: View {
                     AlbumDragTitle(player: player, album: album, disclosure: editor.disclosure)
                         .accessibilityHidden(true)
                 }
-                .help("Drag to reorder albums. Double-click to replace the queue and play this album.")
+                .help("Click to select, drag to reorder, or double-click to play this album.")
                 .accessibilityElement(children: .combine)
-                .accessibilityAddTraits(.isHeader)
+                .accessibilityAddTraits(selected ? [.isHeader, .isSelected] : .isHeader)
+                .accessibilityAction(named: "Select album") { player.selectAlbum(album.id) }
                 .accessibilityAction(named: "Play album") { player.playAlbum(album) }
             AlbumMenu(player: player, albumID: album.id)
                 .frame(width: 34, height: 24)
         }
         .padding(.vertical, 6)
         .modifier(RowHover())
-        .listRowBackground(playing ? Finish.selection : Color.clear)
+        .listRowBackground(selected ? Color(nsColor: .selectedContentBackgroundColor) : (playing ? Finish.selection : Color.clear))
     }
 
     private var detailsPane: some View {

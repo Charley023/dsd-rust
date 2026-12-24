@@ -1,5 +1,11 @@
 # Development status
 
+## Playlist controls · December 24, 2026 · local
+
+Albums open collapsed on each launch. Clicking an album title selects its whole section for the move arrows. The heading accepts the first press even when the window is inactive. Dragging still uses album boundaries and double-clicking still plays the album. Hidden selections and headings cannot trigger track removal. The queue, playlist file format and audio engine are unchanged.
+
+The local build based on v0.1.4 passed both locked offline Rust profiles (248 unit and 5 integration tests each), formatting, documented Clippy, Swift playlist checks, standalone verification and strict signing checks. An isolated AppKit window with four two-track albums showed four headings. Synthetic events selected C, then moving it up and dragging D above A produced D, A, C, B. A simulated native DSD256 linked queue retained its current track and bookmark when another album moved in both directions. The worker received queue edits only. Physical DAC playback and manual mouse testing remain open. See [reordering albums](TESTING.md#reordering-albums).
+
 ## Release 0.1.4 · December 24, 2026
 
 [0.1.4 release notes](releases/0.1.4.md) cover build 5, based on the verified 0.1.3 source. This release integrates the temporary diagnostic instrumentation and addresses a startup issue captured with a DC-Elite playing native stereo DSD512. The first asynchronous feedback submission took 12.048 ms against a 10 ms lead. The first output frame was already in the past. The delay's underlying driver or scheduling cause remains unknown.

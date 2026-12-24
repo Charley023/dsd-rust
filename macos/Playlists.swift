@@ -216,10 +216,20 @@ struct AlbumGroup: Identifiable {
 
 /// Window-local visibility follows track occurrences, even for albums with identical titles.
 struct AlbumDisclosure {
-    private var anchors: Set<UUID> = []
+    private var expanded: Set<UUID> = []
 
     func isCollapsed(_ album: AlbumGroup) -> Bool {
-        album.tracks.contains { anchors.contains($0.id) }
+        !album.tracks.contains { expanded.contains($0.id) }
+    }
+
+    // A restored or automatically followed track can be inside a closed section.
+    func visibleTracks(_ selection: Set<UUID>, in albums: [AlbumGroup]) -> Set<UUID> {
+        guard !selection.isEmpty, !expanded.isEmpty else { return [] }
+        var visible = selection
+        for album in albums where isCollapsed(album) {
+            visible.subtract(album.tracks.lazy.map(\.id))
+        }
+        return visible
     }
 
     func allCollapsed(_ albums: [AlbumGroup]) -> Bool {
@@ -229,9 +239,9 @@ struct AlbumDisclosure {
     mutating func setCollapsed(_ collapsed: Bool, for albums: [AlbumGroup]) {
         for album in albums {
             if collapsed {
-                anchors.insert(album.id)
+                expanded.subtract(album.tracks.lazy.map(\.id))
             } else {
-                anchors.subtract(album.tracks.lazy.map(\.id))
+                expanded.formUnion(album.tracks.lazy.map(\.id))
             }
         }
     }

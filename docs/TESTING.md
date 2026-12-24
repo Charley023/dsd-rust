@@ -82,6 +82,8 @@ Record the app revision, macOS version, DAC and file format, displayed carrier, 
 
 ## Reordering albums
 
+Open a saved playlist with several albums. Expect closed headings even if the previous session ended with albums open. Confirm that Delete and minus cannot remove a hidden selection. Click a title once, then use the arrows to move the entire section in both directions. Check the boundary buttons, try another album during playback and verify that the speaker icon stays with the current recording. Expand an album, select a track and verify the arrows return to track editing.
+
 1. In a test playlist with three or more albums, collapse one. Drag its title above the first heading, then below the last row. Verify the insertion line and the resulting order. Drop over an expanded album's tracks and check that the moved section follows the entire target album.
 2. Check that track order, multi-selection and disclosure states survive the move. Collapse all albums, reorder and expand again. No hidden tracks should become selected by the move. Relaunch and verify the saved order.
 3. On a long playlist, hold a title near the top and bottom edges to scroll. Cancel once with Escape and once by releasing outside the list. Neither should save a move. Check Finder imports, album menus, chevrons and double-click playback.
