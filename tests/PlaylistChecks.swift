@@ -138,6 +138,27 @@ struct PlaylistChecks {
         model.add(paths: [single.path])
         try await finish(model)
         precondition(Set(model.recordings.map(\.id)).count == 2)
+        // Playlist names may repeat. Reordering must use identities, preserve
+        // an empty selection and survive a restart without rebuilding the queue.
+        let duplicateName = model.saved.current.name
+        model.namePlaylist(duplicateName, create: true)
+        try await finish(model)
+        let third = model.saved.selected
+        model.selectPlaylist(second)
+        try await finish(model)
+        model.selectTracks([])
+        let beforeOrder = model.recordings.map(\.id)
+        try model.reorderPlaylists([third, first, second])
+        precondition(model.saved.selected == second && model.selectedTracks.isEmpty)
+        precondition(model.recordings.map(\.id) == beforeOrder)
+        precondition(model.saved.lists[0].tracks.isEmpty)
+        for invalid in [[third, first], [third, third, second], [third, first, UUID()]] {
+            do {
+                try model.reorderPlaylists(invalid)
+                preconditionFailure("An invalid playlist order was accepted.")
+            } catch is BridgeError {}
+        }
+        precondition(tryRead(store).lists.map(\.id) == [third, first, second])
         model.namePlaylist("Encore", create: false)
         try await finish(model)
         model.selectPlaylist(first)
@@ -147,6 +168,11 @@ struct PlaylistChecks {
         let restored = player()
         await restored.start()
         precondition(restored.ready && restored.saved.selected == first)
+        precondition(restored.saved.lists.map(\.id) == [third, first, second])
+        restored.selectPlaylist(third)
+        try await finish(restored)
+        restored.deletePlaylist()
+        try await finish(restored)
         precondition(restored.recordings.map(\.id) == [original[0], original[2]])
         restored.selectPlaylist(second)
         try await finish(restored)
@@ -437,6 +463,18 @@ struct PlaylistChecks {
 
         player.play(first)
         try await settle(player)
+        let commands = try Data(contentsOf: log)
+        player.selectAlbum(first)
+        try player.reorderPlaylists([other.id, source])
+        let moved = tryRead(store)
+        precondition(moved.selected == source && player.selectedAlbumID == first)
+        precondition(moved.playback?.linkedPlaylist == source && player.playingRecording?.id == first)
+        precondition(moved.playback?.queue.map(\.id) == tracks.map(\.id))
+        precondition(moved.playback?.bookmark?.track == first)
+        try player.reorderPlaylists([source, other.id])
+        let unchanged = try Data(contentsOf: log)
+        precondition(commands == unchanged)
+        player.selectTracks([first])
         let button = AlbumMenuButton(frame: .zero, pullsDown: true)
         button.player = player
         button.albumID = first
@@ -473,6 +511,12 @@ struct PlaylistChecks {
         precondition(linked.queuedList == source && linked.queued.map(\.id) == tracks.map(\.id))
         try FileManager.default.removeItem(at: store)
         try FileManager.default.createDirectory(at: store, withIntermediateDirectories: false)
+        do {
+            try linked.reorderPlaylists([other.id, source])
+            preconditionFailure("Saving to a directory should fail.")
+        } catch {
+            precondition(linked.saved.lists.map(\.id) == [source, other.id])
+        }
         linked.moveAlbum(other.tracks[0].id, from: other.id, to: source)
         try await settle(linked)
         precondition(!linked.error.isEmpty && linked.recordings.count == 1 && linked.queued.count == 4)

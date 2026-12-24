@@ -573,6 +573,20 @@ final class Player: ObservableObject {
         }
     }
 
+    func reorderPlaylists(_ order: [UUID]) throws {
+        guard ready, !busy else { throw BridgeError.message("Wait for the current operation to finish, then try again.") }
+        let current = saved.lists.map(\.id)
+        guard order != current else { return }
+        guard order.count == current.count, Set(order) == Set(current) else {
+            throw BridgeError.message("The playlists changed. Cancel and reopen Reorder Playlists.")
+        }
+        // Use the live contents, even if files arrived while the sheet was open.
+        let lists = Dictionary(uniqueKeysWithValues: saved.lists.map { ($0.id, $0) })
+        var next = saved
+        next.lists = order.compactMap { lists[$0] }
+        try commit(next, selectFirstIfEmpty: false)
+    }
+
     func deletePlaylist() {
         perform {
             let deletedQueue = self.showingQueue

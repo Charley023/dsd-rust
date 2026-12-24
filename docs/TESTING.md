@@ -82,6 +82,8 @@ Record the app revision, macOS version, DAC and file format, displayed carrier, 
 
 ## Reordering albums
 
+To reorder entire playlists, use the menu beside the playlist picker. With one playlist, verify **Reorder Playlists…** is disabled. With three, drag the last row to the top, then cancel and confirm the original order. Reopen, use Up and Down, check the end buttons, save and relaunch. Check the picker, Move Album to Playlist and Copy to playlist. Verify that the selected playlist, its track order, the active track and queue are unchanged.
+
 Open a saved playlist with several albums. Expect closed headings even if the previous session ended with albums open. Confirm that Delete and minus cannot remove a hidden selection. Click a title once, then use the arrows to move the entire section in both directions. Check the boundary buttons, try another album during playback and verify that the speaker icon stays with the current recording. Expand an album, select a track and verify the arrows return to track editing.
 
 1. In a test playlist with three or more albums, collapse one. Drag its title above the first heading, then below the last row. Verify the insertion line and the resulting order. Drop over an expanded album's tracks and check that the moved section follows the entire target album.

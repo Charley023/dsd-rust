@@ -113,6 +113,7 @@ private final class PlaylistEditor: ObservableObject {
     @Published var confirmingDelete = false
     @Published var dropTarget = false
     @Published var showingQueue = false
+    @Published var reorderingPlaylists = false
     @Published var disclosure = AlbumDisclosure()
 }
 
@@ -233,6 +234,9 @@ struct PlayerWindow: View {
                 }
             }.padding(20).frame(width: 320)
         }
+        .sheet(isPresented: $editor.reorderingPlaylists) {
+            PlaylistOrderView(player: player)
+        }
         .sheet(isPresented: $editor.showingQueue) {
             QueueView(player: player) { editor.showingQueue = false }
         }
@@ -275,6 +279,8 @@ struct PlayerWindow: View {
                 Menu {
                     Button("New playlist…") { editName(create: true) }
                     Button("Rename playlist…") { editName(create: false) }
+                    Button("Reorder Playlists…") { editor.reorderingPlaylists = true }
+                        .disabled(player.saved.lists.count < 2)
                     Button("Refresh playlist metadata") { player.refreshPlaylistMetadata() }
                         .disabled(player.recordings.isEmpty)
                     Button("Delete playlist…", role: .destructive) { editor.confirmingDelete = true }
@@ -612,6 +618,73 @@ private struct TrackRow: View {
                 let info = await MediaInfo.read(track, through: backend)
                 if !Task.isCancelled { loaded.info = info }
             }
+    }
+}
+
+private final class PlaylistOrderDraft: ObservableObject {
+    @Published var lists: [Playlist]
+    @Published var selection: UUID?
+    @Published var saveError = ""
+
+    init(_ saved: SavedPlaylists) {
+        lists = saved.lists
+        selection = saved.selected
+    }
+
+    var ids: [UUID] { lists.map(\.id) }
+}
+
+private struct PlaylistOrderView: View {
+    @ObservedObject var player: Player
+    @Environment(\.dismiss) private var dismiss
+    @StateObject private var draft: PlaylistOrderDraft
+
+    init(player: Player) {
+        self.player = player
+        _draft = StateObject(wrappedValue: PlaylistOrderDraft(player.saved))
+    }
+
+    var body: some View {
+        let index = draft.lists.firstIndex { $0.id == draft.selection }
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Reorder Playlists").font(.title3.bold())
+            Text("Drag playlists or select one and use Up and Down.")
+                .foregroundStyle(Finish.secondary)
+            List(selection: $draft.selection) {
+                ForEach(draft.lists) { list in
+                    HStack {
+                        Text(list.name).lineLimit(1).help(list.name)
+                        Spacer()
+                        Text(list.tracks.count == 1 ? "1 track" : "\(list.tracks.count) tracks")
+                            .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                    .tag(list.id)
+                }
+                .onMove { indices, destination in
+                    draft.lists.move(fromOffsets: indices, toOffset: destination)
+                }
+            }
+            if !draft.saveError.isEmpty { Text(draft.saveError).foregroundStyle(.red) }
+            HStack {
+                Button("Up") {
+                    if let index, index > 0 { draft.lists.swapAt(index, index - 1) }
+                }.disabled((index ?? 0) == 0)
+                Button("Down") {
+                    if let index, index + 1 < draft.lists.count { draft.lists.swapAt(index, index + 1) }
+                }.disabled(index.map { $0 + 1 >= draft.lists.count } ?? true)
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Save") {
+                    do {
+                        try player.reorderPlaylists(draft.ids)
+                        dismiss()
+                    } catch { draft.saveError = error.localizedDescription }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(!player.ready || player.busy || draft.ids == player.saved.lists.map(\.id))
+            }
+        }.padding(20).frame(width: 440, height: 390).background(Finish.graphite).preferredColorScheme(.dark)
     }
 }
 

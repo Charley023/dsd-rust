@@ -68,6 +68,11 @@ to continue from a saved position.
 
 ### Organize recordings
 
+Use **… → Reorder Playlists…** beside the playlist name to arrange your
+playlists. Drag a row or select it and use **Up** and **Down**, then click
+**Save**. The picker and playlist destination menus follow this order.
+The tracks in each playlist and the current queue stay in place.
+
 - Create playlists from the menu beside the playlist name. Albums start collapsed.
   Use the chevron to open one album or the playlist header button to open all.
 - Click an album title once and use the up and down arrows to move the whole
