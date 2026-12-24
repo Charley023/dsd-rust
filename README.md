@@ -12,9 +12,9 @@ and shares its playback engine with the command-line and terminal interfaces.
 
 ## macOS desktop player
 
-**[GitHub releases for Apple silicon](https://github.com/Charley023/dsd-rust/releases)**
+**[Download Rust in Peace 0.1.5 for Apple silicon](https://github.com/Charley023/dsd-rust/releases/download/v0.1.5/Rust-in-Peace-0.1.5-arm64.dmg)**
 
-Rust in Peace 0.1.4 · macOS 13 or later · 2.1 MiB · [Release notes](docs/releases/0.1.4.md)
+Rust in Peace 0.1.5 · macOS 13 or later · 2.1 MiB · [Release notes](docs/releases/0.1.5.md)
 
 1. Quit any running copy of Rust in Peace or DSD Player.
 2. Open the DMG and drag **Rust in Peace** onto **Applications**.
@@ -34,10 +34,10 @@ If you saved the DMG in Downloads, run this command in Terminal and compare the
 result with the checksum below.
 
 ```sh
-shasum -a 256 "$HOME/Downloads/Rust-in-Peace-0.1.4-arm64.dmg"
+shasum -a 256 "$HOME/Downloads/Rust-in-Peace-0.1.5-arm64.dmg"
 ```
 
-`812dd0e52cc70172b703269fe24fb71542e8ce27fafa4a2e0a4e2cbd99f7f7a7`
+`2fe72dfee02f2dc7121184e236e0a3603ef3bf75dfb6ea49de26b0f28126d758`
 
 </details>
 
@@ -68,9 +68,11 @@ to continue from a saved position.
 
 ### Organize recordings
 
-- Create playlists from the menu beside the playlist name. Drag an album by its
-  title to move all its tracks together. **Sort by Disc and Track** restores
-  the order recorded in the tags.
+- Create playlists from the menu beside the playlist name. Albums start collapsed.
+  Use the chevron to open one album or the playlist header button to open all.
+- Click an album title once and use the up and down arrows to move the whole
+  album, even while another album is playing. You can also drag the title.
+  **Sort by Disc and Track** restores the order recorded in the tags.
 - Open the menu beside an album title and choose **Move Album to Playlist**.
   Pick another playlist to move the entire section to its end in the same
   track order. Your audio files stay in place.

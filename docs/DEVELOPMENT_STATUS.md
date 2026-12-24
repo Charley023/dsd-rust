@@ -1,10 +1,12 @@
 # Development status
 
-## Playlist controls · December 24, 2026 · local
+## Release 0.1.5 · December 24, 2026
+
+[Release notes and installer checksum](releases/0.1.5.md) cover Apple silicon build 6. The compressed DMG passed verification and a lossless round trip. HFS+ extraction confirmed the Applications link, identical bundle contents and executable permissions. The extracted app passed strict signature verification and its helper started idle and quit cleanly. The baseline CLI hash is unchanged.
 
 Albums open collapsed on each launch. Clicking an album title selects its whole section for the move arrows. The heading accepts the first press even when the window is inactive. Dragging still uses album boundaries and double-clicking still plays the album. Hidden selections and headings cannot trigger track removal. The queue, playlist file format and audio engine are unchanged.
 
-The local build based on v0.1.4 passed both locked offline Rust profiles (248 unit and 5 integration tests each), formatting, documented Clippy, Swift playlist checks, standalone verification and strict signing checks. An isolated AppKit window with four two-track albums showed four headings. Synthetic events selected C, then moving it up and dragging D above A produced D, A, C, B. A simulated native DSD256 linked queue retained its current track and bookmark when another album moved in both directions. The worker received queue edits only. Physical DAC playback and manual mouse testing remain open. See [reordering albums](TESTING.md#reordering-albums).
+The 0.1.5 release build passed both locked offline Rust profiles (248 unit and 5 integration tests each), formatting, documented Clippy, Swift playlist checks, standalone verification and strict signing checks. An isolated AppKit window with four two-track albums showed four headings. Synthetic events selected C, then moving it up and dragging D above A produced D, A, C, B. A simulated native DSD256 linked queue retained its current track and bookmark when another album moved in both directions. The worker received queue edits only. Physical DAC playback and manual mouse testing remain open. See [reordering albums](TESTING.md#reordering-albums).
 
 ## Release 0.1.4 · December 24, 2026
 
