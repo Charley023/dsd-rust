@@ -16,6 +16,7 @@ use anyhow::{Context, Result, bail};
 use rtrb::Consumer;
 use tracing::debug;
 
+use super::trace::{NONE, Trace};
 use crate::dsd::DSD_SILENCE_BYTE;
 use crate::output::stream::PlaybackState;
 use crate::output::usb::device::Held;
@@ -24,7 +25,7 @@ use crate::output::usb::sys;
 /// Microframes per transfer: 4 ms of audio.
 const UFRAMES_PER_XFER: usize = 32;
 /// Cover the observed 90 ms completion gap with room for callback catch-up.
-const NUM_SLOTS: usize = 32;
+pub(super) const NUM_SLOTS: usize = 32;
 /// High-speed USB divides each 1 ms bus frame into 8 microframes.
 const UFRAMES_PER_MS: u64 = 8;
 const TRANSFER_MS: u64 = UFRAMES_PER_XFER as u64 / UFRAMES_PER_MS;
@@ -77,6 +78,7 @@ struct Token {
 }
 
 struct Engine {
+    trace: Trace,
     /// `None` once the DAC has been handed back to the caller of `run`.
     held: Option<Held>,
     /// The interface every transfer goes through, cached so the hot path does not reach
@@ -241,6 +243,13 @@ impl Engine {
 
     /// Size every microframe of one transfer and hand it to IOKit.
     fn submit(&mut self, slot: usize) {
+        self.trace.mark(
+            "prepare",
+            slot,
+            self.next_frame,
+            self.consumer.slots() as u64,
+            0,
+        );
         let data = self.slots[slot].data.cast::<u8>();
         let frames = self.slots[slot].frames;
         let mut offset = 0;
@@ -275,13 +284,27 @@ impl Engine {
             offset += bytes;
         }
 
+        // The optional interrupt timestamp is output-only. Clear the final
+        // descriptor while the slot is ours so an absent timestamp stays zero.
+        // SAFETY: this slot is writable until the first successful submission.
+        unsafe {
+            (*frames.add(UFRAMES_PER_XFER - 1)).frTimeStamp = sys::AbsoluteTime::default();
+        }
+        self.trace.mark(
+            "fill",
+            slot,
+            self.next_frame,
+            self.slots[slot].audio_frames,
+            0,
+        );
         let token = Box::into_raw(Box::new(Token {
             engine: ptr::from_mut(self),
             slot,
         }));
         let scheduled = schedule_output(self.next_frame, |frame| {
+            self.trace.mark("write_begin", slot, frame, 0, 0);
             // SAFETY: the interface is held open and the buffers outlive the transfer.
-            unsafe {
+            let result = unsafe {
                 call!(
                     self.streaming,
                     LowLatencyWriteIsochPipeAsync,
@@ -294,7 +317,9 @@ impl Engine {
                     Some(on_complete),
                     token.cast::<c_void>(),
                 )
-            }
+            };
+            self.trace.write(slot, frame, result);
+            result
         });
         match scheduled {
             Ok(next) => {
@@ -314,6 +339,10 @@ impl Engine {
         if !self.running || self.stop.load(Ordering::Relaxed) {
             return;
         }
+        // SAFETY: completion returns the descriptor to this thread. Its
+        // timestamp was initialized before submission, even on an error.
+        let at = unsafe { (*self.slots[slot].frames.add(UFRAMES_PER_XFER - 1)).frTimeStamp };
+        self.trace.complete(slot, at, result);
         if !succeeded(result) {
             self.fail(usb_error("output completion", result));
             return;
@@ -342,6 +371,13 @@ impl Engine {
         if !self.running || self.stop.load(Ordering::Relaxed) {
             return;
         }
+        self.trace.mark(
+            "feedback_callback",
+            NONE,
+            self.feedback_frame.saturating_sub(TRANSFER_MS),
+            self.feedback_updates,
+            result,
+        );
         if !tolerable(result) {
             self.fail(usb_error("feedback completion", result));
             return;
@@ -372,6 +408,41 @@ impl Engine {
         }
     }
 
+    fn prime(&mut self) {
+        if self.feedback_pipe.is_some() {
+            let Some(start) = self
+                .bus_frame()
+                .and_then(|frame| frame.checked_add(START_LEAD))
+            else {
+                self.fail("Cannot read USB bus frame for initial feedback".into());
+                return;
+            };
+            self.feedback_frame = start;
+            self.submit_feedback();
+            if !self.running {
+                return;
+            }
+        }
+
+        // Even an asynchronous feedback submission can consume the entire
+        // startup lead. Anchor audio only after it returns, before slot zero.
+        // Never move the timeline once an audio transfer has been submitted.
+        let Some(start) = self
+            .bus_frame()
+            .and_then(|frame| frame.checked_add(START_LEAD))
+        else {
+            self.fail("Cannot read USB bus frame for initial output".into());
+            return;
+        };
+        self.next_frame = start;
+        for slot in 0..NUM_SLOTS {
+            if !self.running {
+                break;
+            }
+            self.submit(slot);
+        }
+    }
+
     fn submit_feedback(&mut self) {
         let Some(feedback) = self.feedback.as_ref() else {
             return;
@@ -398,6 +469,13 @@ impl Engine {
                 engine: ptr::from_mut(self),
                 slot: 0,
             }));
+            self.trace.mark(
+                "read_begin",
+                NONE,
+                self.feedback_frame,
+                self.feedback_updates,
+                0,
+            );
             // SAFETY: as for the output chain.
             let result = unsafe {
                 call!(
@@ -413,6 +491,13 @@ impl Engine {
                     token.cast::<c_void>(),
                 )
             };
+            self.trace.mark(
+                "read_end",
+                NONE,
+                self.feedback_frame,
+                self.feedback_updates,
+                result,
+            );
             if succeeded(result) {
                 self.feedback_frame += TRANSFER_MS;
                 self.in_flight.fetch_add(1, Ordering::Relaxed);
@@ -425,7 +510,8 @@ impl Engine {
         self.fail("USB feedback endpoint stopped accepting transfers".into());
     }
 
-    fn bus_frame(&self) -> Option<u64> {
+    fn bus_frame(&mut self) -> Option<u64> {
+        self.trace.mark("bus_begin", NONE, self.next_frame, 0, 0);
         let mut frame = 0_u64;
         let mut at = sys::AbsoluteTime::default();
         // SAFETY: the interface is open.
@@ -437,7 +523,15 @@ impl Engine {
                 &raw mut at
             )
         };
+        self.trace.bus(frame, at, result);
         succeeded(result).then_some(frame)
+    }
+
+    fn retire_trace(&mut self, failed: bool) {
+        if failed {
+            // Even if drain timed out, stopped callbacks return before tracing.
+            crate::diagnostics::queue_usb_timing(std::mem::take(&mut self.trace));
+        }
     }
 
     fn transfer_returned(&self) {
@@ -626,6 +720,7 @@ fn run(
     }
     let streaming = held.streaming();
     let mut engine = Box::new(Engine {
+        trace: Trace::new((nominal * 8000.0) as u64),
         held: Some(held),
         streaming,
         out_pipe,
@@ -687,19 +782,7 @@ fn run(
             sys::kCFRunLoopDefaultMode,
         );
 
-        let start = engine.bus_frame().unwrap_or(0) + START_LEAD;
-        engine.next_frame = start;
-        engine.feedback_frame = start;
-
-        if engine.feedback_pipe.is_some() {
-            engine.submit_feedback();
-        }
-        for slot in 0..NUM_SLOTS {
-            if !engine.running {
-                break;
-            }
-            engine.submit(slot);
-        }
+        engine.prime();
 
         while engine.running && !stop.load(Ordering::Relaxed) {
             sys::CFRunLoopRunInMode(sys::kCFRunLoopDefaultMode, 0.05, 1);
@@ -710,16 +793,24 @@ fn run(
         }
         if !engine.running && !stop.load(Ordering::Relaxed) {
             // Capture timing after leaving the callback, before resetting the interface.
+            let observed = engine.bus_frame();
+            engine.trace.anchor();
             tracing::warn!(
                 "USB next_output_frame={} bus_frame={:?} last_completion_gap_us={} window_ms={} feedback_rejections={} feedback_updates={}",
                 engine.next_frame,
-                engine.bus_frame(),
+                observed,
                 engine.last_output_gap.as_micros(),
                 WINDOW_MS,
                 engine.feedback_rejections,
                 engine.feedback_updates
             );
         }
+        let failed = !engine.running
+            && engine
+                .failure
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some();
         engine.running = false;
         // Take back every transfer still on the wire and let its completion land. Freeing
         // the buffers or this engine with one outstanding hands IOKit a pointer into memory
@@ -740,6 +831,7 @@ fn run(
             sys::kCFRunLoopDefaultMode,
         );
         sys::CFRelease(source.cast());
+        engine.retire_trace(failed);
         debug!(
             "native DSD engine stopped after {} feedback updates",
             engine.feedback_updates
@@ -953,3 +1045,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/usb-deadline/replay.rs"]
+mod offline_deadline;

@@ -14,7 +14,7 @@ and shares its playback engine with the command-line and terminal interfaces.
 
 **[GitHub releases for Apple silicon](https://github.com/Charley023/dsd-rust/releases)**
 
-Rust in Peace 0.1.3 · macOS 13 or later · 2.1 MiB · [Release notes](docs/releases/0.1.3.md)
+Rust in Peace 0.1.4 · macOS 13 or later · 2.1 MiB · [Release notes](docs/releases/0.1.4.md)
 
 1. Quit any running copy of Rust in Peace or DSD Player.
 2. Open the DMG and drag **Rust in Peace** onto **Applications**.
@@ -34,10 +34,10 @@ If you saved the DMG in Downloads, run this command in Terminal and compare the
 result with the checksum below.
 
 ```sh
-shasum -a 256 "$HOME/Downloads/Rust-in-Peace-0.1.3-arm64.dmg"
+shasum -a 256 "$HOME/Downloads/Rust-in-Peace-0.1.4-arm64.dmg"
 ```
 
-`6263e40ed802faac8aa2e5aeeed95fb0e971d25489da4a27f7bf52dc05d0cbde`
+`812dd0e52cc70172b703269fe24fb71542e8ce27fafa4a2e0a4e2cbd99f7f7a7`
 
 </details>
 
@@ -148,7 +148,10 @@ The inspector retains the count.
 
 Use **Help → Copy Playback Diagnostics** for a snapshot or
 **Help → Show Diagnostic Logs in Finder** for local reports. Review logs before sharing them.
-They can contain filenames, paths, and device identifiers.
+They can contain filenames, paths, and device identifiers. A native USB stream
+failure can also include the last few seconds of transfer timing. The player
+records no audio in these traces and sends nothing off your Mac. It keeps up to
+30 playback reports and 30 USB acquisition logs separately.
 
 ## Keyboard and macOS controls
 

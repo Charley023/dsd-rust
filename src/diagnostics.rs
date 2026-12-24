@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::output::usb::trace::Trace;
 use crate::player::{DeviceInfo, Progress, TrackInfo};
 use crate::reader::TrackRef;
 
@@ -20,6 +21,7 @@ struct Session {
     pending: PathBuf,
     header: String,
     state: Mutex<State>,
+    timing: Mutex<Option<Trace>>,
 }
 
 #[derive(Default)]
@@ -69,21 +71,52 @@ fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)
 }
 
+// Acquisition traces and failure reports have separate budgets. Numeric
+// ordering also handles multiple saves within the same millisecond.
 fn prune(directory: &Path) -> io::Result<()> {
-    let mut reports: Vec<_> = fs::read_dir(directory)?
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            let name = name.to_str()?.strip_prefix("DSD-")?.strip_suffix(".log")?;
-            let (stamp, suffix) = name.split_once('-')?;
-            let (pid, _) = suffix.split_once('-')?;
-            pid.parse::<u32>().ok()?;
-            Some((stamp.parse::<u128>().ok()?, entry.path()))
-        })
-        .collect();
-    reports.sort();
-    for (_, old) in reports.iter().rev().skip(KEEP) {
-        let _ = fs::remove_file(old);
+    let mut reports = Vec::new();
+    let mut claims = Vec::new();
+    for entry in fs::read_dir(directory)?.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".log")) else {
+            continue;
+        };
+        let (group, tail, claim) = if let Some(tail) = stem.strip_prefix("USB-Events-") {
+            (&mut claims, tail, true)
+        } else if let Some(tail) = stem.strip_prefix("DSD-") {
+            (&mut reports, tail, false)
+        } else {
+            continue;
+        };
+        let mut parts = tail.splitn(3, '-');
+        let (Some(stamp), Some(pid), Some(suffix)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let (Ok(stamp), Ok(pid)) = (stamp.parse::<u128>(), pid.parse::<u32>()) else {
+            continue;
+        };
+        let sequence = if claim {
+            let Ok(number) = suffix.parse::<u64>() else {
+                continue;
+            };
+            if stem != format!("USB-Events-{stamp}-{pid}-{number}") {
+                continue;
+            }
+            number
+        } else {
+            0
+        };
+        group.push((stamp, pid, sequence, entry.path()));
+    }
+    for mut files in [reports, claims] {
+        files.sort_unstable();
+        for (_, _, _, old) in files.iter().rev().skip(KEEP) {
+            let _ = fs::remove_file(old);
+        }
     }
     Ok(())
 }
@@ -142,6 +175,7 @@ pub fn start(mode: &str) {
             std::env::consts::ARCH
         ),
         state: Mutex::new(State::default()),
+        timing: Mutex::new(None),
     };
     if let Err(error) = fs::DirBuilder::new()
         .recursive(true)
@@ -188,8 +222,10 @@ fn save_native(text: &str) {
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     );
-    if let Err(error) = write_private(&session.directory.join(name), text.as_bytes()) {
-        eprintln!("Could not save native trace: {error}");
+    if let Err(error) = write_private(&session.directory.join(name), text.as_bytes())
+        .and_then(|()| prune(&session.directory))
+    {
+        eprintln!("Could not save or rotate native trace: {error}");
     }
 }
 
@@ -200,9 +236,25 @@ fn flush_native() {
     }
 }
 
+// Only called after removing the USB run-loop source. Formatting and I/O
+// stay on the existing error-report path, after the worker returns the DAC.
+pub fn queue_usb_timing(trace: Trace) {
+    if let Some(session) = SESSION.get() {
+        *session.timing.lock().unwrap_or_else(|e| e.into_inner()) = Some(trace);
+    }
+}
+
 pub fn finish() {
     flush_native();
     if let Some(session) = SESSION.get() {
+        if session
+            .timing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            report("shutdown", "Native USB stream failed during shutdown");
+        }
         let _ = fs::remove_file(&session.pending);
     }
 }
@@ -362,10 +414,20 @@ pub fn report(kind: &str, reason: &str) {
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     );
-    let text = format!(
+    let mut text = format!(
         "Event = {kind}\nUTC = {}\nLast observed playback\n{context}\nReason: {reason}\n\nRecent helper messages:\n{warnings}",
         utc(now)
     );
+    if matches!(kind, "playback" | "shutdown") {
+        let pending = session
+            .timing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(timing) = pending {
+            timing.append(&mut text);
+        }
+    }
     if let Err(error) = write_private(&session.directory.join(name), text.as_bytes())
         .and_then(|()| prune(&session.directory))
     {
@@ -378,6 +440,51 @@ mod tests {
     use super::*;
     use crate::audio::AudioFormat;
     use crate::dsd::{DsdFormat, DsdRate};
+
+    #[test]
+    fn acquisition_logs_rotate_independently_and_leave_unrelated_files_alone() {
+        let tmp = crate::test_dir::tempdir().unwrap();
+        let dir = tmp.path();
+        for n in 0..35 {
+            fs::write(dir.join(format!("USB-Events-1000-55-{n}.log")), b"usb").unwrap();
+            fs::write(
+                dir.join(format!("DSD-{n}-55-playback-00000000.log")),
+                b"report",
+            )
+            .unwrap();
+        }
+        let unrelated = [
+            "USB-Events-1-55-x.log",
+            "USB-Events-1-55-1.backup",
+            "USB-Events-1-55-1-extra.log",
+            "session-55.pending",
+            "USB-Events--55-1.log",
+        ];
+        for name in unrelated {
+            fs::write(dir.join(name), b"keep").unwrap();
+        }
+        std::os::unix::fs::symlink(
+            dir.join("session-55.pending"),
+            dir.join("USB-Events-1-55-1.log"),
+        )
+        .unwrap();
+        prune(dir).unwrap();
+        for n in 0..35 {
+            assert_eq!(
+                dir.join(format!("USB-Events-1000-55-{n}.log")).exists(),
+                n >= 5
+            );
+            assert_eq!(
+                dir.join(format!("DSD-{n}-55-playback-00000000.log"))
+                    .exists(),
+                n >= 5
+            );
+        }
+        for name in unrelated {
+            assert_eq!(fs::read(dir.join(name)).unwrap(), b"keep");
+        }
+        assert!(dir.join("USB-Events-1-55-1.log").is_symlink());
+    }
 
     #[test]
     fn playback_reports() {

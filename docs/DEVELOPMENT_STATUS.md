@@ -1,5 +1,15 @@
 # Development status
 
+## Release 0.1.4 · December 24, 2026
+
+[0.1.4 release notes](releases/0.1.4.md) cover build 5, based on the verified 0.1.3 source. This release integrates the temporary diagnostic instrumentation and addresses a startup issue captured with a DC-Elite playing native stereo DSD512. The first asynchronous feedback submission took 12.048 ms against a 10 ms lead. The first output frame was already in the past. The delay's underlying driver or scheduling cause remains unknown.
+
+Before the correction the offline reproduction submitted frame 53,505,670 with −2.048 ms of modeled lead. Refreshing the bus clock before the first audio write produced frame 53,505,682 and all 32 consecutive writes. Tests cover native DSD256 and DSD512, unavailable clocks, feedback rejection, no feedback endpoint, trace wraparound, single-report delivery and separate retention budgets. USB acquisition, steady-state scheduling, decoding and transport selection remain unchanged.
+
+Both locked offline profiles passed 248 unit and 5 integration tests each. Rust formatting, documented Clippy, Swift checks, standalone verification and strict code signature verification passed. The compressed image passed verification and a lossless round trip. Direct HFS+ extraction confirmed file bytes, executable permissions and the Applications link. The extracted helper started idle and quit cleanly. Installed binaries and the baseline CLI retained their original hashes.
+
+Physical acceptance remains open. Follow the [hardware checks](TESTING.md#native-startup-and-failure-reporting-in-014). The separate mid-playback failure and startup rejections where the requested frame still appears ahead of the sampled bus frame remain unconfirmed cases. This release does not claim to resolve them.
+
 ## Release 0.1.3 · December 23, 2026
 
 The owner requested a formal release of Phase 6.4. The [0.1.3 release](releases/0.1.3.md) uses the isolated `macos-gui` checkpoint `5542f1a` with package version 0.1.3 and bundle build 4. The installed test app and helper matched the Phase 6.4 binaries before packaging. No playback code, album grouping rules, dependencies, bundle identifier or data paths changed during promotion.

@@ -13,6 +13,7 @@ mod macos {
     /// order comes from a chain of inherited macros. Generating the bindings keeps that
     /// order honest -- a hand-written vtable that is one entry out calls the wrong function.
     const HEADER: &str = r"
+        #include <mach/mach_time.h>
         #include <CoreFoundation/CoreFoundation.h>
         #include <IOKit/IOKitLib.h>
         #include <IOKit/IOCFPlugIn.h>
@@ -39,6 +40,9 @@ mod macos {
         let bindings = bindgen::Builder::default()
             .header_contents("usb.h", HEADER)
             .clang_args(["-isysroot", &sdk_path()])
+            .allowlist_function("mach_absolute_time")
+            .allowlist_function("mach_timebase_info")
+            .allowlist_type("mach_timebase_info_data_t")
             .allowlist_type("IOUSBDeviceInterface500")
             .allowlist_type("IOUSBInterfaceInterface500")
             .allowlist_type("IOCFPlugInInterface")

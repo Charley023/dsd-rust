@@ -142,3 +142,9 @@ Run the commands above in an isolated checkout to keep the accepted app in place
 | \`stereo-predictor-2.dst\` | 137 | 331 | 3/256 | 474 |
 
 As an independent fixture check, decode each compressed packet with FFmpeg's DST decoder and decode the byte-interleaved MSB-first original with its DSD decoder. Compare the resulting stereo float samples in the same order. This comparison was performed offline during fixture creation. The permanent tests require no FFmpeg installation and compare the Rust decoder's DSD bits directly.
+
+## Native startup and failure reporting in 0.1.4
+
+Run the full suites above. For focused coverage use `cargo test --locked --offline offline_deadline` with the same target directory. The in-memory interface exercises the real startup path without opening a DAC. A simulated 12.048 ms delay advances frame 53,505,660 to 53,505,672 before the first write. Expect all 32 output requests to start at 53,505,682 and successive four-frame offsets. Verify failed clock reads, feedback rejection and operation without feedback as well.
+
+On hardware, use ordinary recordings. Confirm ten explicit Stop and Play cycles on DC-Elite native DSD512 and RU7 native DSD256, including a start after the display wakes. Confirm actual progress, a natural compatible transition and device return on Stop. Check DC-Elite DoP256 separately. Record elapsed listening time for long native runs. If a stream fails, inspect the latest local playback report for the timing header. Track startup and mid-playback interruptions separately.
