@@ -1,10 +1,12 @@
 # Development status
 
-## Manual playlist order · December 24, 2026 · local
+## Release 0.1.6 · December 24, 2026
+
+[Release notes and installer checksum](releases/0.1.6.md) cover Apple silicon build 7. The compressed DMG passed verification and a lossless round trip. HFS+ extraction confirmed the Applications link, identical file contents and executable permissions. The extracted app passed strict signature verification and the helper started idle and quit cleanly. The original CLI hash is unchanged.
 
 The playlist menu now offers **Reorder Playlists…** when two or more playlists exist. Drag rows or use Up and Down, then Save or Cancel. Saving uses the existing playlist order on disk and preserves selection, contents, queue and playback. No migration or audio changes are required.
 
-The local build on top of 0.1.5 passed formatting, documented Clippy, both Rust profiles (248 unit and 5 integration tests each), Swift checks, standalone checks and strict signature verification. Tests covered duplicate names, invalid orders, persistence, failed writes and a simulated active linked queue with no playback messages. In an isolated AppKit window, Up moved Chopin ahead of Bach in the draft. Only Save changed the stored order. Physical drag gestures and DAC playback remain manual checks. The published 0.1.5 installer is unchanged.
+The 0.1.6 release build passed formatting, documented Clippy, both Rust profiles (248 unit and 5 integration tests each), Swift checks, standalone checks and strict signature verification. Tests covered duplicate names, invalid orders, persistence, failed writes and a simulated active linked queue with no playback messages. In an isolated AppKit window, Up moved Chopin ahead of Bach in the draft. Only Save changed the stored order. Physical drag gestures and DAC playback remain manual checks. The published 0.1.5 installer is unchanged.
 
 ## Release 0.1.5 · December 24, 2026
 
