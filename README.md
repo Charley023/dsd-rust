@@ -1,20 +1,36 @@
 <h1><img src="macos/branding/Wordmark.png" width="600" alt="Rust in Peace — Bit-perfect. World imperfect."></h1>
 
-**Rust in Peace** is a native macOS player for local DSD and FLAC collections.
-It grew out of a love of classical music. You can put a multi-disc recording in
-order, listen across movement boundaries without added gaps, and check what
-reaches the DAC interface, all in one window.
+**Rust in Peace** is a native DSD player for macOS and external USB DACs.
+It was built for listening to classical albums, from DSF downloads to SACD
+images with DST-compressed audio. Open an ISO directly and choose a movement,
+or play the entire album. Compatible tracks share one stream for gapless playback.
 
-**Built on [dsd-rust](https://github.com/xenide/dsd-rust) by A.L.**
-This fork builds on the original player’s file readers, lossless decoders, DSD
-packing, and Core Audio and USB output. The SwiftUI app bundles the Rust player
-and shares its playback engine with the command-line and terminal interfaces.
+The player sends the original DSD bits via DSD over PCM (DoP) or native USB.
+It never converts DSD to PCM, resamples, or applies DSP. You choose which
+recordings to add and when to take control of the DAC.
 
-## macOS desktop player
+Built on [A.L.’s dsd-rust](https://github.com/xenide/dsd-rust) with a native
+SwiftUI interface and a shared Rust playback engine.
 
 **[Download Rust in Peace 0.1.7 for Apple silicon](https://github.com/Charley023/rust-in-peace/releases/download/v0.1.7/Rust-in-Peace-0.1.7-build13-arm64.dmg)**
 
-Rust in Peace 0.1.7 · Build 13 · macOS 13 or later · 2.1 MiB · [Release notes](docs/releases/0.1.7.md)
+Build 13 · macOS 13 or later · 2.1 MiB · [Release notes](docs/releases/0.1.7.md)
+
+[First album](#play-your-first-album) · [Native DSD and DoP](#native-dsd-and-dop) · [DAC examples](#read-the-signal-path) · [Troubleshooting](#if-playback-is-interrupted) · [Build from source](#build-from-source)
+
+## What changed in 0.1.7
+
+- **Native DSD is optional.** Keep automatic transport selection or limit DSD
+  playback to DoP. Click **Experimental** or the circled exclamation mark beside
+  it to read about direct USB access while you listen.
+- **More time to recover from delays.** Native playback now queues 256 ms of
+  USB audio and buffers up to 1.5 seconds from disk. This helps when a drive
+  is slow to respond after a pause. Startup and seek prefill targets are unchanged.
+- **SACD playback fix.** Some valid DST frames could stop playback mid-track.
+  After the fix, all 21 stereo DSD64 tracks on the affected test image matched
+  the corresponding DSF files bit for bit in an offline comparison.
+
+## Install
 
 1. Quit any running copy of Rust in Peace or DSD Player.
 2. Open the DMG and drag **Rust in Peace** onto **Applications**.
@@ -41,14 +57,19 @@ shasum -a 256 "$HOME/Downloads/Rust-in-Peace-0.1.7-build13-arm64.dmg"
 
 </details>
 
-### Play your first album
+## Play your first album
 
-1. Choose **Add folder…** and select the folder containing the tracks. You can
-   also drag files from Finder or use **Open With → Rust in Peace**.
-2. Choose your DAC under **Output**. Opening the app, adding music, and
-   connecting a DAC all leave playback stopped.
-3. Double-click the album title to play it in playlist order. Press **⌘I**
-   to inspect the active signal path.
+1. Connect a DSD-capable DAC, set a comfortable volume on your hardware,
+   and select the DAC under **Output**.
+2. Choose **Add folder…** for a folder of DSF tracks or **Add files…** for
+   an SACD ISO. The disc opens as individual tracks. You can also drag files
+   from Finder or use **Open With → Rust in Peace**.
+3. Double-click the album title to play it, even when the album is collapsed.
+   Press **⌘I** to see the source rate, active transport, and output device.
+
+Launching the app, opening files, and connecting a DAC never start playback
+or claim the device. The app restores your queue and position silently.
+Choose **Resume at …** to continue listening.
 
 ### Choose what plays next
 
@@ -63,107 +84,114 @@ How you start a recording determines where playback stops.
 
 Right-click a track or open an album’s menu to play it next or append it to the
 queue. Open **Queue** to reorder or remove upcoming tracks. **Repeat** can loop
-one track or the whole queue. When you reopen the app, choose **Resume at …**
-to continue from a saved position.
+one track or the whole queue.
 
 ### Organize recordings
 
-Use **… → Reorder Playlists…** beside the playlist name to arrange your
-playlists. Drag a row or select it and use **Up** and **Down**, then click
-**Save**. The picker and playlist destination menus follow this order.
-The tracks in each playlist and the current queue stay in place.
-
-- Create playlists from the menu beside the playlist name. Albums start collapsed.
-  Use the chevron to open one album or the playlist header button to open all.
-- Click an album title once and use the up and down arrows to move the whole
-  album, even while another album is playing. You can also drag the title.
-  **Sort by Disc and Track** restores the order recorded in the tags.
-- Open the menu beside an album title and choose **Move Album to Playlist**.
-  Pick another playlist to move the entire section to its end in the same
-  track order. Your audio files stay in place.
-- The playlist and queue show each track’s duration beside its format.
-  For older playlists, times appear as you scroll with the files available.
-  Choose **Refresh playlist metadata** to save the times for offline viewing.
-- Select a track to see embedded or local cover art and available credits,
-  including composer, work, movement, conductor, orchestra, and soloist.
-  Use **Refresh playlist metadata** after editing tags.
-- **Add folder…** reads supported files directly inside the chosen folder in
-  filename order. It skips subfolders. The player never scans your music library.
-- Playlists store file references. Removing an entry leaves the recording on
-  disk. Ejecting an external drive leaves the entry in place. If playback fails
-  because the file is unavailable, reconnect the drive at the same path and retry.
+- **Playlists.** Use **…** beside the playlist name to create or rename a
+  playlist. With two or more playlists, choose **Reorder Playlists…**, drag
+  rows or use **Up** and **Down**, then click **Save**.
+- **Albums.** Albums start collapsed. Expand one with its chevron or use the
+  playlist header to expand all. Drag an album title to reorder it, or select
+  it and use the arrow buttons. The album menu offers **Sort by Disc and Track**
+  and **Move Album to Playlist**. Moving an album leaves the audio files in place.
+- **Credits and artwork.** Select a track to see available cover art, composer,
+  work, movement, conductor, orchestra, and soloist. The playlist and queue
+  show each track’s format, rate, and duration. Use **Refresh playlist metadata**
+  after editing tags or to store missing durations before ejecting a drive.
+- **Folders and drives.** **Add folder…** reads supported files directly inside
+  the chosen folder in filename order. It skips subfolders. The player never
+  scans your library. Playlists reference files by path, so reconnect an
+  external drive at the same path before playing its tracks.
 
 ## Formats and playback
 
-| File | What the player reads |
+| Source | Playback |
 | --- | --- |
 | DSF (`.dsf`) | DSD64 through DSD512, up to six channels |
-| DSDIFF (`.dff`) | Uncompressed DSD. DST-compressed DFF files are unsupported. |
-| SACD image (`.iso`) | DSD64, including losslessly compressed DST, with individual disc tracks |
-| FLAC (`.flac`) | PCM up to 24 bits and eight channels |
+| SACD image (`.iso`) | DSD64, raw or losslessly compressed with DST. The player prefers the stereo area when available. |
+| DSDIFF (`.dff`) | Uncompressed DSD only. DST-compressed DFF is unsupported. |
+| FLAC (`.flac`) | PCM at the original rate and precision, up to 24 bits and eight channels |
 | Cue sheet (`.cue`) | Track boundaries and titles for DSF, DFF, or FLAC recordings |
 
-Your output must support the recording’s rate and channel count. Rust in Peace
-does no resampling, downmixing, software volume adjustment, or conversion between
-DSD and PCM. If the player cannot open a compatible path, it reports an error.
-
-**DSD over PCM (DoP)** carries the original DSD bits inside marked PCM frames.
-The player uses DoP through Core Audio when the DAC can carry the required rate.
-Otherwise it tries **native DSD** over USB if **Allow Native DSD** is on
-(the default). Click **Experimental** or the circled exclamation mark for
-details. Stop playback to change the setting. With the switch off, tracks
-that require native DSD report an error.
-
-**FLAC** decodes to PCM at the
-recording’s original sample rate and precision.
+The output must support the recording’s rate and channel count. The player
+reports an error if it cannot open a compatible path. It never downmixes or
+adjusts the volume in software.
 
 **Gapless playback** keeps compatible consecutive tracks on one stream without
-adding silence or a crossfade. Silence already in the recording remains.
-A change of rate or transport can require the player to reopen the stream.
+adding silence or a crossfade. Silence in the recording remains. A change of
+rate, channel layout, or transport can require a new stream.
 
-**Pause** keeps the stream open. **Stop** releases the output for other apps.
-During native USB playback the DAC may disappear from the macOS output list
-until you stop. If you see **Next output**, that choice applies to the next
-playback start. The signal path identifies the device currently playing.
+## Native DSD and DoP
+
+Rust in Peace tries **DoP first**, even with **Allow Native DSD** switched on.
+The standard macOS Core Audio path does not send raw DSD. With DoP, the player
+packs the original DSD bits into specially marked PCM frames and the DAC
+extracts them unchanged.
+
+A DAC can support a higher DSD rate over native USB than it can carry over
+DoP. For example, DSD512 requires a 1,411.2 kHz PCM carrier over DoP. If that
+rate is unavailable, Rust in Peace can use dsd-rust to bypass Core Audio and
+temporarily take direct control of a compatible DAC’s USB interfaces.
+
+| Allow Native DSD | DoP available at this rate | DoP unavailable at this rate |
+| --- | --- | --- |
+| On (default) | Play via DoP | Try native DSD over USB |
+| Off | Play via DoP | Report an unsupported rate |
+
+Both paths preserve the DSD payload. Stop playback to change the switch.
+
+> **Experimental.** Native USB playback can encounter connection failures or
+> interruptions. Future macOS updates may affect or prevent direct USB access.
+> The DAC may temporarily disappear from the macOS output list while in use.
+
+**Pause** holds the stream open. **Stop** releases the output for other apps.
+If you see **Next output**, that selection applies to the next playback start.
 
 ## Read the signal path
 
-Click the summary above the seek bar or press **⌘I**. The inspector follows the
-recording through the Rust engine, transport, output interface, and active DAC.
+Click the summary above the seek bar or press **⌘I** during playback. The
+[signal path](docs/SIGNAL_PATH.md) shows what the player is sending to the
+DAC interface. It cannot measure processing inside the DAC or its analogue output.
 
-**Why can DSD256 and DSD512 both show 705,600 Hz?** The carrier rate counts
-frames. Each DoP frame carries 16 DSD bits per channel, while a native USB frame
-in this player carries 32. Read the rate alongside the transport.
+These are examples from listening tests across development builds using
+stereo DSF recordings. Other DACs and macOS versions may behave differently.
 
-| Recording | Transport | Carrier rate |
-| --- | --- | ---: |
-| DSD256 · 11.2896 MHz | Native DSD | 352,800 Hz |
-| DSD256 · 11.2896 MHz | DoP | 705,600 Hz |
-| DSD512 · 22.5792 MHz | Native DSD | 705,600 Hz |
+| DAC | Recording | Active transport | Carrier rate |
+| --- | --- | --- | ---: |
+| Cayin RU7 | DSD256 · 11.2896 MHz | Native DSD | 352,800 Hz |
+| iBasso DC-Elite | DSD256 · 11.2896 MHz | DoP | 705,600 Hz |
+| iBasso DC-Elite | DSD512 · 22.5792 MHz | Native DSD | 705,600 Hz |
 
-Listening tests have included the **Cayin RU7** and **iBasso DC-Elite**.
-The [hardware notes](docs/DEVELOPMENT_STATUS.md) distinguish observed playback
-from published device limits. In particular, treat DSD256 as the RU7’s specified
-USB ceiling. The app reported native DSD512 on one RU7, but that observation
-does not establish how the DAC handled the signal internally.
+**Why does the DC-Elite show 705,600 Hz twice?** Each DoP frame carries
+16 DSD bits per channel. The native USB path packs 32. The same carrier rate
+can therefore carry twice as many DSD bits. Read the transport alongside the rate.
 
-**Engineering diagnostics** shows the stream ID, continuous transitions, buffered
-frames, and underruns. These are observations from the player. The inspector
-cannot measure the DAC’s internal processing or verify its analogue output.
+Treat **DSD256** as the RU7’s specified USB limit. See the
+[hardware notes](docs/DEVELOPMENT_STATUS.md) for the test history.
 
 ### If playback is interrupted
 
-An orange **Buffer underrun** warning means the player ran short of audio and
-inserted silence. The count accumulates across tracks on the same stream.
-Click **×** to dismiss the current warning. A new underrun can bring it back.
-The inspector retains the count.
+- **A track won’t start.** Check **Output** and confirm the drive is connected.
+  If DoP cannot carry the track, stop playback and check **Allow Native DSD**.
+  The setting only helps if the DAC supports that rate over native USB.
+- **The DAC is unavailable to another app.** Press **Stop**. A paused stream
+  still holds the device. If the DAC fails to return after stopping, reconnect it.
+- **An orange Buffer underrun warning appears.** The player ran short of audio
+  and inserted silence. The count accumulates across tracks on the same stream.
+  Click **×** to dismiss the current warning. **Engineering diagnostics** retains
+  the count, stream ID, buffered frames, and continuous transition count.
 
 Use **Help → Copy Playback Diagnostics** for a snapshot or
-**Help → Show Diagnostic Logs in Finder** for local reports. Review logs before sharing them.
-They can contain filenames, paths, and device identifiers. A native USB stream
-failure can also include the last few seconds of transfer timing. The player
-records no audio in these traces and sends nothing off your Mac. It keeps up to
-30 playback reports and 30 USB acquisition logs separately.
+**Help → Show Diagnostic Logs in Finder** for local reports. For problems after a pause,
+the native DSD reports include file read timing and buffer levels around
+resume. If you share a report, include the app version and build from
+**About Rust in Peace**, macOS version, DAC, recording format, and transport.
+
+Review reports before sharing. They can contain filenames, paths, device
+identifiers, and USB transfer timing. The player records no audio in these
+traces and sends nothing off your Mac. It keeps up to 30 playback reports
+and 30 USB acquisition logs separately.
 
 ## Keyboard and macOS controls
 

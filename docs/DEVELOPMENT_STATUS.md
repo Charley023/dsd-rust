@@ -1,5 +1,11 @@
 # Development status
 
+## README refresh · December 29, 2026
+
+The [README](../README.md) now leads with DSF and SACD album playback, explains DoP selection and experimental USB access, and summarizes the 0.1.7 buffering, diagnostics and DST changes. The DAC table describes stereo DSF listening examples across development builds. It makes no new hardware claims for build 13.
+
+Checked the download filename, checksum, version, minimum macOS version, local links, section anchors and shell examples. The release DMG passed verification. Formatting, documented Clippy, 259 unit and 5 integration tests per Rust profile, and Swift checks against the installed build 13 helper passed. Documentation only. No new application build, hardware playback or release asset changes.
+
 ## Repository rename · December 29, 2026
 
 [Charley023/rust-in-peace](https://github.com/Charley023/rust-in-peace) now opens on `main`, the former `macos-gui` branch. The branch pointed to the published 0.1.7 commit at the time of the rename. The original `dev` branch, release tags, upstream credits, MIT license and `dsd-rust` executable remain unchanged. Older notes use the branch name that applied at the time.
