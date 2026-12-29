@@ -82,6 +82,13 @@ struct DSDPlayerApp: App {
 
 private struct AboutView: View {
     private let silver = Color(red: 225/255, green: 227/255, blue: 229/255)
+    private var version: String {
+        let info = Bundle.main.infoDictionary
+        guard let version = info?["CFBundleShortVersionString"] as? String else { return "" }
+        guard let build = info?["CFBundleVersion"] as? String else { return "Version \(version)" }
+        return "Version \(version) (Build \(build))"
+    }
+
     private let artwork = Bundle.main.url(forResource: "The-Analogue-Within", withExtension: "png")
         .flatMap { NSImage(contentsOf: $0) }
 
@@ -100,9 +107,69 @@ private struct AboutView: View {
                 .frame(width: 36, height: 1.5).position(x: 180, y: 338)
             Text("Native DSD Player for macOS").font(.system(size: 11.5))
                 .foregroundStyle(silver.opacity(0.56)).position(x: 180, y: 363.5)
+            Text(version).font(.system(size: 11.5)).monospacedDigit()
+                .foregroundStyle(silver.opacity(0.72)).position(x: 180, y: 386)
         }
         .foregroundStyle(silver)
         .frame(width: 360, height: 432)
+    }
+}
+
+private struct NativeDSDControl: View {
+    @Binding var allowed: Bool
+    let canChange: Bool
+    @StateObject private var help = HelpPresentation()
+
+    private final class HelpPresentation: ObservableObject {
+        @Published var isPresented = false
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 1) {
+                Button("Allow Native DSD") { allowed.toggle() }
+                    .font(.system(size: 12, weight: .medium))
+                    .buttonStyle(.plain)
+                    .disabled(!canChange)
+                    .accessibilityHidden(true)
+                Button { help.isPresented.toggle() } label: {
+                    HStack(spacing: 4) {
+                        Text("Experimental")
+                        Image(systemName: "exclamationmark.circle").font(.system(size: 12))
+                    }
+                    .font(.caption).foregroundStyle(Finish.secondary)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("About experimental Native DSD playback")
+                .help("Learn how Native DSD works and why it’s experimental")
+                .popover(isPresented: $help.isPresented, arrowEdge: .bottom) {
+                    NativeDSDHelp()
+                }
+            }
+            Toggle("Allow Native DSD over USB (Experimental)", isOn: $allowed)
+                .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                .help("DoP is preferred. Allow native USB when DoP is unavailable. Turn off for DoP only. Stop playback to change.")
+                .disabled(!canChange)
+        }
+        .fixedSize()
+    }
+}
+
+private struct NativeDSDHelp: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Native DSD").font(.headline)
+            Text("macOS Core Audio does not support Native DSD playback. Instead, DSD is typically transmitted using DSD over PCM (DoP), which may limit the maximum playable DSD rate even on fully compatible DACs.")
+            Text("Powered by dsd-rust, Rust in Peace bypasses Core Audio by temporarily taking direct control of the DAC’s USB interfaces, enabling Native DSD playback at higher rates.")
+            Text("DoP remains the preferred method whenever available. Both methods preserve bit-perfect audio.")
+            Finish.rule
+            Text("**Experimental:** Native DSD playback may experience interruptions or device connection issues. Future macOS updates may affect or prevent its operation.")
+            Text("Disable this option to use DoP exclusively.").foregroundStyle(Finish.secondary)
+        }
+        .font(Finish.value).foregroundStyle(Finish.silver)
+        .frame(width: 360).fixedSize(horizontal: false, vertical: true)
+        .padding(Finish.inset)
     }
 }
 
@@ -156,6 +223,10 @@ struct PlayerWindow: View {
                 }
                 .frame(maxWidth: 345)
                 .disabled(active)
+                NativeDSDControl(
+                    allowed: Binding(get: { player.allowNativeDSD }, set: player.setNativeDSD),
+                    canChange: player.ready && !active
+                )
                 Button { player.refreshDevices() } label: { Image(systemName: "arrow.clockwise") }
                     .accessibilityLabel("Refresh outputs").help("Refresh outputs").disabled(active)
             }.padding(.horizontal, Finish.inset).padding(.vertical, 12).background(Finish.panel).disabled(player.busy)

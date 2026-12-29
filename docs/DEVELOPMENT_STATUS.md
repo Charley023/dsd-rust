@@ -1,5 +1,94 @@
 # Development status
 
+## Release 0.1.7 · December 29, 2026 · build 13
+
+**Physical acceptance.** The owner reported a passing physical test and approved build 13 for GitHub. The report did not specify the recording format, DAC, transport or individual scenarios. Earlier test entries describe their respective builds. See the [release notes and installer checksum](releases/0.1.7.md).
+
+**Packaging.** The approved DMG passed verification again. The installed copy passed normal signature verification and matched the staged files byte for byte. Strict verification of the installed copy flagged Finder metadata on the helper, while the staged app passed strict verification. The approved disk image is unchanged.
+
+### Build 13 software checks
+
+**Native DSD help.** The Experimental caption and circled exclamation mark open the approved SwiftUI popover about Core Audio, DoP, direct USB access through dsd-rust, bit preservation and compatibility risks. The title and switch still change the preference only when idle and ready. Help is independent of that setting. No changes to the worker, transport selection, device acquisition or stored preferences.
+
+**Verification.** Synthetic clicks on the isolated SwiftUI control in an offscreen AppKit window opened the popover from the icon while locked and the caption while idle, with zero binding writes in each case. The title changed the binding once when idle and never while locked. Checked the rendered caption and complete popover. Debug and release each passed 259 Rust unit and 5 integration tests. Formatting, documented Clippy, Swift checks, standalone lifecycle and strict signing passed. The automated checks used no DAC. See [manual checks](TESTING.md#native-dsd-preference) for full-window interaction during playback and pause.
+
+The build 13 arm64 DMG passed checksum verification, decompression comparison and app payload checks. SHA-256 `2cd1f09b2e05cd8a83f247f61daa1b628ac825424e00c624df87eefdd96315d5`. The build 12 image and baseline CLI hashes are unchanged.
+
+## 0.1.7 build 12 · December 29, 2026 · local candidate
+
+**SACD DST.** Replaced the final 12-bit cutoff with a check for premature exhaustion before the last 64 residual decisions across all channels. Retained structural checks, required a complete arithmetic seed and rejected a seed outside the starting interval. No changes to USB, transport selection, the build 11 read buffer, playlists or the interface.
+
+**Evidence.** A temporary offline probe on Arion found that the old check would reject 78,712 of 873,600 frames of the Czech Music ISO. Valid endings needed up to 29 bits of lookahead and up to 63 decisions after exceeding the 12-bit allowance. The three-byte cut of the first predictor fixture needed 1,548 further decisions. The new synthetic frame needs 61 when whole and 114 after a one-byte cut. The 64-decision policy separates these cases. It is an empirical bound, with possible false positives on other encodings and false negatives on damaged packets. No checksum is inferred.
+
+**Full comparison.** A second pass with the ordinary SACD reader compared each track with its adjacent DSF in per-channel MSB-first order, including disc frames 153 and 67,635. All 21 stereo DSD64 tracks matched in format, sample count, payload and end of stream. Zero mismatches across 65,750,630,400 DSD bits. The DSFs' independent provenance is unknown. No recording is included in the tests. The [DC-Elite DoP check](TESTING.md) remains open. No audio went to a DAC.
+
+**Verification.** Debug and release each passed 259 unit and 5 integration tests, including truncated packets, synthetic DST output, seek and gapless joins, DoP markers and the shared format suites. Formatting, documented Clippy, Swift checks, standalone lifecycle and strict signing checks passed. The arm64 DMG passed checksum verification, decompression comparison and app file byte checks. SHA-256 `cb57b4fb6238d4c0dc7b676be653f7db744da567d2cc6d236085e050dd4f9a1b`. The build 11 image and baseline CLI hashes were unchanged. No installation or publication.
+
+## SACD ISO playback investigation · December 29, 2026
+
+**Confirmed false rejection in the DST decoder.** On December 28 at 21:32 JST four local reports for the same 21-track Czech Music image recorded stereo SACD DSD64, integer DoP at 176,400 Hz on Primary Play Interface (DC-Elite), and zero underrun frames. Track 1 failed once at disc frame 153. Track 2 failed three times at 67,635. The ordinary reader at build 11 commit `01cc2e1` reproduced both errors offline after 3 and 27 successful frames respectively. The native reader capacity change does not address this path.
+
+**Evidence.** Commit `9e1dcb6` added a final check in `src/reader/sacd/dst.rs` that rejects a decoded frame if arithmetic lookahead exceeds 12 bits beyond the packet. In a temporary copy, instrumentation recorded this position and compared the decoder's scratch planes with the adjacent DSF tracks before discarding a rejected frame. The two logged frames needed 17 and 14 bits respectively. Both matched in both channels. No rejected data was played or saved.
+
+All 21 track lengths agreed. The first 750 frames (10 seconds) of each track yielded 15,750 frames with zero differing bits across both channels. The check rejected 1,421 of those frames, with lookahead from 13 to 23 bits. This sample demonstrates a false positive on every track. It does not establish integrity for the unsampled remainder or the provenance of the DSFs.
+
+**Regression risk and next step.** Removing three final bytes from the synthetic `stereo-predictor.dst` fixture produced 21 bits of lookahead and 300 incorrect DSD bits. A 23-bit threshold would accept that damaged payload. Test a termination check against independently generated valid long-lookahead packets and damaged controls. Preserve header, seed, sector and packet checks, fail closed on known corruption and verify the complete album against the DSFs before shipping. Do not substitute silence, skip failed frames or relax the limit based on the observed maximum alone.
+
+**Checks.** The 19 existing SACD tests passed. An initial suite run reused a temporary test binary without its input variable. After confirming source equality and forcing recompilation, the locked offline release suite passed all 257 unit and 5 integration tests. No application, media, playlist or output changes. No hardware playback test.
+
+## 0.1.7 build 11 · December 29, 2026 · local candidate
+
+**Change.** Native DSD defaults to 1,500 ms of reader capacity on every DAC. The initial and post-seek prefill targets stay at 264 ms. Explicit CLI and TUI buffer sizes retain their original minimums and proportional thresholds. Stereo DSD512 uses an additional 5.38 MiB of ring storage. Core Audio DoP and PCM retain their 500 ms defaults. USB acquisition, the 256 ms transfer window, packet preparation, audio data and playback controls are unchanged.
+
+**Arion comparison.** The same stereo DSD512 DSF was read from the external drive at a native carrier rate of 705,600 Hz. A temporary harness used the native feeder, sought to 53.162 s and consumed two seconds before each pause. Each ring filled, then remained idle for 60 seconds. A simulated consumer resumed in 4 ms steps for four seconds. The first run selected 500 ms explicitly and the second used the new default. No DAC or audio output was involved.
+
+| Reader capacity | Peak file read after resume | Minimum remaining frames | Missing frames |
+| --- | ---: | ---: | ---: |
+| 500 ms | 965.817 ms | 0 | 331,417 (469.695 ms) |
+| 1,500 ms | 965.125 ms | 372,647 (528.128 ms) | 0 |
+
+Both runs reached the same byte position. In 12 additional warm release trials per size with alternating order, median time to startup prefill was 2.53 ms versus 2.52 ms. Median seek through refill took 10.29 ms versus 10.05 ms. These reader measurements exclude device acquisition, the real USB flush, UI and audible latency. A longer stall or a partially filled ring can still exhaust the reserve. [Physical DAC checks](TESTING.md#native-dsd-pause-and-refill-diagnostics) remain open.
+
+**Verification.** Debug and release each passed 257 Rust unit and 5 integration tests, including the new stall and ring wrap regression, existing format and gapless suites. Formatting, documented Clippy, Swift checks, standalone lifecycle and strict signature verification passed. The arm64 image passed checksum, decompression and bundle byte checks. SHA-256 `eabd66e6f668d0aceedaa90fe7dc72ddf1168a6d6c94f3a6b83ba1727e86965e`. The installed build 10, previous DMGs and baseline CLI were preserved. No publication.
+
+## 0.1.7 build 10 · December 28, 2026 · local diagnostics candidate
+
+**Incident.** At 21:04:29.823 JST the DC-Elite native DSD512 session on a stereo DSF reported 2,713 missing carrier frames at 55.162 seconds. The subsequent UI total was 332,951 frames, equivalent to 471.869 ms at 705,600 Hz. The earlier build saved only the initial snapshot. Its log cannot establish the exact pause duration or the cause. The separate build 8 USB scheduling investigation had zero reader underruns.
+
+**Comparison without a DAC.** A temporary test drove two real native feeders with the same passage from Arion and a temporary internal SSD copy. Both started near 53.162 s, ran for two seconds, filled to 352,800 frames, paused consumption for 60 seconds and resumed for four seconds. A simulated consumer requested stereo frames every 4 ms at 705,600 Hz. No output hardware, Swift, USB transfers or audible playback were involved. Initial overlapping trial runs were excluded because the second copy accessed Arion during the first pause. The following measured runs were sequential. The cache option applied only to the test descriptors.
+
+| Read policy | Arion peak source read | Internal peak source read | Arion missing frames | Internal missing frames |
+| --- | ---: | ---: | ---: | ---: |
+| Normal | 965.729 ms | 0.872 ms | 328,595 (465.696 ms) | 0 |
+| F_NOCACHE requested | 964.466 ms | 0.815 ms | 331,417 (469.695 ms) | 0 |
+| Normal with file timing | 965.061 ms | 0.961 ms | 331,417 (469.695 ms) | 0 |
+
+The final run measured 965.031 ms inside an Arion file read versus 0.879 ms for the internal SSD. Arion's longest interval outside a source read was 2.736 ms. Both rings were full at resume. Only Arion reached zero. This reproduces the shortage within about 2.2 ms of the reported silence without using the DC-Elite. It strongly implicates a delayed external file read after idle. The timing includes any descheduling during the call and cannot isolate the SSD, enclosure, USB link or macOS. Temporary music copies and the test harness were removed.
+
+**Decision.** Keep the 500 ms reader ring and the existing USB schedule for this measurement build. The findings support testing a 1.5 s reader buffer separately. For stereo native DSD512 this adds about 5.38 MiB per active stream. Check startup and seek prefill thresholds, responsiveness, memory, payload continuity and both DACs before adoption. Keep the change independent of DAC model. No power configuration, transport policy or acquisition changes.
+
+**Diagnostics.** Build 10 records the pause and reader timing described in [Architecture](ARCHITECTURE.md) and appends final silence totals to the initial report. See [manual checks](TESTING.md#native-dsd-pause-and-refill-diagnostics). Physical playback on this build remains unverified.
+
+**Verification.** Both locked offline profiles passed 256 unit and 5 integration tests each, including delayed reads, pause sampling, burst accounting, native queue occupancy and existing format suites. Formatting, Clippy with the documented exception, Swift checks, standalone idle lifecycle and strict signing passed. The separate arm64 DMG passed checksum, decompression and payload checks. SHA-256 `df48fd8570a2e4255f269da809ec67d130b36b8a17e7529e331c719b6feb3db2`. Installed build 9, its DMG, and the validated CLI remain unchanged. No publication.
+
+## 0.1.7 build 9 · December 28, 2026 · local candidate
+
+About displays the marketing version and build from the bundle. The **Allow Native DSD** switch beside Output marks direct USB playback as experimental. It defaults to on, including older stores. Changes are saved while idle without sending a playback command. Off keeps the DoP capability checks and rejects unsupported DSD before native acquisition. Both modes retain exclusive Core Audio, original PCM settings and the existing USB timing changes. The signal path still reports the actual transport.
+
+The debug and release suites each passed 252 unit and 5 integration tests. Rust formatting, Clippy with the documented exception, Swift, standalone and strict signature checks passed. New cases cover older stores, preference persistence, a simulated DoP resume, active playback protection, same-device policy changes and rejection before native acquisition. Offscreen AppKit rendering verified About and the 760-point toolbar. The arm64 installer passed checksum, decompression and bundle byte checks. SHA-256 `6a41d6408b015816d602e1dc4225ceb2b57cd7959c1019bed03e183a1bdba041`.
+
+The installed 0.1.7 build 8 was left untouched. [Physical checks](TESTING.md#native-dsd-preference) and publication remain open.
+
+## 0.1.7 build 8 · December 28, 2026 · local candidate
+
+**Observed on 0.1.6.** At 20:26:56 JST a stereo DSD512 DSF on the iBasso DC-Elite (native DSD, 705600 Hz carrier) stopped after a 129.664 ms callback gap. Output frame 1122434 expired. The bus sample immediately afterwards was 1122439. The helper recorded zero reader underruns and zero feedback rejections. Descriptor timestamps remained about 4 ms apart. Earlier asynchronous write calls took up to 58.819 ms of wall time. The final gap occurred between a successful write return and the next callback. These observations cannot separate thread descheduling from driver or event delivery delays.
+
+**Decision.** Schedule 64 four-millisecond native transfers for all DACs. Keep user-initiated QoS on the dedicated USB thread. The trace cannot establish CPU starvation or justify a higher priority throughout playback. Keep writes on that thread to preserve ownership and ordering. No changes to acquisition, packet preparation, transport selection, DoP or PCM. Budget for 32 additional transfer buffers and descriptor lists per native stream. The minimum prefill becomes 264 ms and the closing wait becomes 278 ms. Pause, resume, seek and track changes may take up to 128 ms longer to hear.
+
+**Software verification.** The new regression failed on the old schedule. The same modeled timeline at 352800 and 705600 Hz went from 4.993 ms late to 123.007 ms early with consecutive submissions, including catch-up. A further 128 ms delay still fails closed. A second test checks pause, resume, seek flushing and slot accounting. Both locked offline profiles passed 250 unit and 5 integration tests each. Formatting, documented Clippy, Swift checks, standalone lifecycle and strict signature verification passed. The arm64 image passed checksum verification and a byte-identical decompression round trip. The original CLI hash is unchanged.
+
+**Handoff.** The [hardware checks](TESTING.md#native-startup-and-failure-reporting) remain open. Verify the controller accepts the deeper queue and evaluate control response on both DACs before publication. No DAC was acquired for testing. The installed app remains 0.1.6.
+
 ## Release 0.1.6 · December 24, 2026
 
 [Release notes and installer checksum](releases/0.1.6.md) cover Apple silicon build 7. The compressed DMG passed verification and a lossless round trip. HFS+ extraction confirmed the Applications link, identical file contents and executable permissions. The extracted app passed strict signature verification and the helper started idle and quit cleanly. The original CLI hash is unchanged.
@@ -24,7 +113,7 @@ Before the correction the offline reproduction submitted frame 53,505,670 with �
 
 Both locked offline profiles passed 248 unit and 5 integration tests each. Rust formatting, documented Clippy, Swift checks, standalone verification and strict code signature verification passed. The compressed image passed verification and a lossless round trip. Direct HFS+ extraction confirmed file bytes, executable permissions and the Applications link. The extracted helper started idle and quit cleanly. Installed binaries and the baseline CLI retained their original hashes.
 
-Physical acceptance remains open. Follow the [hardware checks](TESTING.md#native-startup-and-failure-reporting-in-014). The separate mid-playback failure and startup rejections where the requested frame still appears ahead of the sampled bus frame remain unconfirmed cases. This release does not claim to resolve them.
+Physical acceptance remains open. Follow the [hardware checks](TESTING.md#native-startup-and-failure-reporting). The separate mid-playback failure and startup rejections where the requested frame still appears ahead of the sampled bus frame remain unconfirmed cases. This release does not claim to resolve them.
 
 ## Release 0.1.3 · December 23, 2026
 

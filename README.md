@@ -12,9 +12,9 @@ and shares its playback engine with the command-line and terminal interfaces.
 
 ## macOS desktop player
 
-**[Download Rust in Peace 0.1.6 for Apple silicon](https://github.com/Charley023/dsd-rust/releases/download/v0.1.6/Rust-in-Peace-0.1.6-arm64.dmg)**
+**[Download Rust in Peace 0.1.7 for Apple silicon](https://github.com/Charley023/dsd-rust/releases/download/v0.1.7/Rust-in-Peace-0.1.7-build13-arm64.dmg)**
 
-Rust in Peace 0.1.6 · macOS 13 or later · 2.1 MiB · [Release notes](docs/releases/0.1.6.md)
+Rust in Peace 0.1.7 · Build 13 · macOS 13 or later · 2.1 MiB · [Release notes](docs/releases/0.1.7.md)
 
 1. Quit any running copy of Rust in Peace or DSD Player.
 2. Open the DMG and drag **Rust in Peace** onto **Applications**.
@@ -34,10 +34,10 @@ If you saved the DMG in Downloads, run this command in Terminal and compare the
 result with the checksum below.
 
 ```sh
-shasum -a 256 "$HOME/Downloads/Rust-in-Peace-0.1.6-arm64.dmg"
+shasum -a 256 "$HOME/Downloads/Rust-in-Peace-0.1.7-build13-arm64.dmg"
 ```
 
-`0a23c9be520933ab7daa68d64f79975ea7879d33d4eaecc1c5c8380b883b3d25`
+`2cd1f09b2e05cd8a83f247f61daa1b628ac825424e00c624df87eefdd96315d5`
 
 </details>
 
@@ -109,7 +109,12 @@ DSD and PCM. If the player cannot open a compatible path, it reports an error.
 
 **DSD over PCM (DoP)** carries the original DSD bits inside marked PCM frames.
 The player uses DoP through Core Audio when the DAC can carry the required rate.
-Otherwise it tries **native DSD** over USB. **FLAC** decodes to PCM at the
+Otherwise it tries **native DSD** over USB if **Allow Native DSD** is on
+(the default). Click **Experimental** or the circled exclamation mark for
+details. Stop playback to change the setting. With the switch off, tracks
+that require native DSD report an error.
+
+**FLAC** decodes to PCM at the
 recording’s original sample rate and precision.
 
 **Gapless playback** keeps compatible consecutive tracks on one stream without

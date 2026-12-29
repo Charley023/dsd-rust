@@ -22,8 +22,8 @@ use crate::player::{DeviceInfo, PARK, PREFILL_TIMEOUT, Progress, SeekPosition, T
 use crate::reader::DsdSource;
 use crate::sequence::Sequence;
 
-/// How long the DAC keeps receiving DSD silence after the music ends, so it does not pop.
-const TAIL: Duration = Duration::from_millis(150);
+/// Let already submitted audio drain and preserve the original 22 ms silence margin.
+const TAIL: Duration = Duration::from_millis(super::stream::WINDOW_MS + 22);
 /// Smallest ring worth having, whatever `--buffer-ms` says.
 const MIN_RING: usize = 1 << 16;
 
@@ -31,14 +31,39 @@ fn minimum_prefill(rate: u32) -> u64 {
     (u64::from(rate) * PREFILL_MS).div_ceil(1000)
 }
 
-fn ring_frames(rate: u32, frame_bytes: usize, buffer_ms: u32) -> u64 {
-    (u64::from(rate) * u64::from(buffer_ms) / 1000)
-        .max(minimum_prefill(rate))
-        .max(MIN_RING.div_ceil(frame_bytes) as u64)
+// A sleeping source took about 965 ms to return the first read after resume.
+// Extra capacity must not make Play or Seek wait for a larger prefill.
+const DEFAULT_READER_MS: u32 = 1_500;
+
+pub(super) struct ReaderBuffer {
+    pub(super) frames: u64,
+    startup: u64,
+    seek: u64,
+}
+
+impl ReaderBuffer {
+    pub(super) fn new(rate: u32, frame_bytes: usize, override_ms: Option<u32>) -> Self {
+        let minimum = minimum_prefill(rate);
+        let ms = override_ms.unwrap_or(DEFAULT_READER_MS);
+        let frames = (u64::from(rate) * u64::from(ms) / 1000)
+            .max(minimum)
+            .max(MIN_RING.div_ceil(frame_bytes) as u64);
+        // Preserve the proportional prefill for explicit --buffer-ms values.
+        let (startup, seek) = match override_ms {
+            Some(_) => ((frames / 2).max(minimum), (frames / 4).max(minimum)),
+            None => (minimum, minimum),
+        };
+        Self {
+            frames,
+            startup,
+            seek,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 struct FeedState {
+    timing: super::refill::ReaderTiming,
     frames_written: AtomicU64,
     finished: Arc<AtomicBool>,
     /// Set to park the reader, so a seek can take the source and drop the queue knowing
@@ -100,6 +125,7 @@ impl Drop for Feeder {
 }
 
 pub struct NativeSession {
+    pauses: super::refill::Pauses,
     cancel: Arc<AtomicBool>,
     stream_id: u64,
     usb: super::device::ClaimDetails,
@@ -110,7 +136,7 @@ pub struct NativeSession {
     feeder: Feeder,
     feed: Arc<FeedState>,
     state: Arc<PlaybackState>,
-    queue_frames: u64,
+    buffer: ReaderBuffer,
     pub info: NativeInfo,
 }
 
@@ -206,7 +232,7 @@ impl NativeSession {
     pub fn open(
         sequence: &Sequence,
         target: &mut Target,
-        buffer_ms: u32,
+        buffer_ms: Option<u32>,
         stop: &Arc<AtomicBool>,
         seconds: f64,
     ) -> Result<Self> {
@@ -235,8 +261,8 @@ impl NativeSession {
 
         let frame_bytes = native::frame_bytes(channels);
         let frame_rate = format.rate.native_frame_rate();
-        let queue_frames = ring_frames(frame_rate, frame_bytes, buffer_ms);
-        let (producer, consumer) = RingBuffer::<u8>::new(queue_frames as usize * frame_bytes);
+        let buffer = ReaderBuffer::new(frame_rate, frame_bytes, buffer_ms);
+        let (producer, consumer) = RingBuffer::<u8>::new(buffer.frames as usize * frame_bytes);
 
         let info = NativeInfo {
             name: target.name.clone(),
@@ -256,9 +282,9 @@ impl NativeSession {
         let feeder = Feeder::spawn(Arc::clone(&source), producer, Arc::clone(&feed));
 
         // Prefill before taking the device, so the first transfers carry music.
-        let prefill = (queue_frames / 2).max(minimum_prefill(frame_rate));
         crate::player::wait_prefill(stop, || {
-            feed.frames_written.load(Ordering::Relaxed) >= initial_frame.saturating_add(prefill)
+            feed.frames_written.load(Ordering::Relaxed)
+                >= initial_frame.saturating_add(buffer.startup)
                 || feed.finished.load(Ordering::Relaxed)
                 || feeder.handle.as_ref().is_some_and(JoinHandle::is_finished)
         })?;
@@ -300,6 +326,7 @@ impl NativeSession {
         .with_context(|| format!("{name} cannot play {} natively", format.rate))?;
 
         Ok(Self {
+            pauses: Default::default(),
             stream_id: crate::player::next_stream_id(),
             usb,
             sequence: sequence.clone(),
@@ -309,14 +336,25 @@ impl NativeSession {
             feeder,
             feed,
             state,
-            queue_frames,
+            buffer,
             info,
         })
+    }
+
+    pub(crate) fn refill_sample(&self) -> super::refill::Sample {
+        let ring = self.state.native_ring_frames.load(Ordering::Relaxed);
+        self.feed.timing.sample(ring, self.pauses.sample(ring))
     }
 
     /// Hold the queue where it is. The engine keeps sending DSD silence, so the DAC stays
     /// locked and resuming costs no relock.
     pub fn set_paused(&self, paused: bool) {
+        if self.is_paused() != paused {
+            self.pauses.change(
+                paused,
+                self.state.native_ring_frames.load(Ordering::Relaxed),
+            );
+        }
         self.state.paused.store(paused, Ordering::Relaxed);
     }
 
@@ -363,8 +401,7 @@ impl NativeSession {
     /// an underrun. Bounded, because a seek to the end of the file never fills the queue.
     fn await_prefill(&self) {
         let deadline = Instant::now() + PREFILL_TIMEOUT;
-        let prefill = (self.queue_frames / 4).max(minimum_prefill(self.info.frame_rate));
-        while self.progress().queued_frames < prefill
+        while self.progress().queued_frames < self.buffer.seek
             && !self.feed.finished.load(Ordering::Relaxed)
             && !self.cancel.load(Ordering::Acquire)
             && Instant::now() < deadline
@@ -400,7 +437,7 @@ impl NativeSession {
             frames_played,
             underrun_frames: self.underrun_frames(),
             queued_frames: written.saturating_sub(frames_played),
-            queue_frames: self.queue_frames,
+            queue_frames: self.buffer.frames,
         }
     }
 
@@ -446,6 +483,7 @@ impl NativeSession {
         self.state.silence.store(true, Ordering::Relaxed);
         thread::sleep(TAIL);
         let held = self.stream.stop();
+        crate::diagnostics::end_episode(Some((self.underrun_frames(), self.refill_sample())));
         let result = self
             .feeder
             .join()
@@ -502,10 +540,14 @@ fn feed_loop(
         // Recheck the seek flag after acquiring the repositioned source.
         if feed.seeking.load(Ordering::Relaxed) {
             drop(source);
+            feed.timing.queue_step(false);
             thread::sleep(PARK);
             continue;
         }
-        let count = source.read(planes)?;
+        feed.timing.begin_read();
+        let read = source.read(planes);
+        feed.timing.end_read();
+        let count = read?;
         if count == 0 {
             // The end of the file, not the end of the thread: a seek back into the track
             // still has to find a reader.
@@ -538,12 +580,14 @@ fn queue(
         }
         let free = producer.slots() / frame_bytes * frame_bytes;
         if free == 0 {
+            feed.timing.queue_step(false);
             thread::sleep(Duration::from_millis(2));
             continue;
         }
         let take = free.min(packed.len() - offset);
         let chunk = producer.write_chunk_uninit(take)?;
         chunk.fill_from_iter(packed[offset..offset + take].iter().copied());
+        feed.timing.queue_step(true);
         offset += take;
         feed.frames_written
             .fetch_add((take / frame_bytes) as u64, Ordering::Relaxed);
@@ -558,13 +602,21 @@ mod tests {
 
     #[test]
     fn short_native_buffers_can_prefill_the_entire_usb_window() {
-        use super::{TAIL, minimum_prefill, ring_frames};
+        use super::{ReaderBuffer, TAIL, minimum_prefill};
         use crate::output::usb::stream::WINDOW_MS;
         for rate in [88_200, 176_400, 352_800, 705_600] {
             let minimum = minimum_prefill(rate);
             assert!(minimum > (u64::from(rate) * WINDOW_MS).div_ceil(1000));
-            assert!(ring_frames(rate, 8, 20) >= minimum);
-            assert_eq!(ring_frames(rate, 8, 500), u64::from(rate) / 2);
+            assert!(ReaderBuffer::new(rate, 8, Some(20)).frames >= minimum);
+            let old = ReaderBuffer::new(rate, 8, Some(500));
+            let default = ReaderBuffer::new(rate, 8, None);
+            assert_eq!(old.frames, u64::from(rate) / 2);
+            assert_eq!(default.frames, 3 * old.frames);
+            assert_eq!((default.startup, default.seek), (old.startup, old.seek));
+            assert_eq!((default.startup, default.seek), (minimum, minimum));
+            let custom = ReaderBuffer::new(rate, 8, Some(2000));
+            assert_eq!(custom.startup, u64::from(rate));
+            assert_eq!(custom.seek, u64::from(rate) / 2);
         }
         assert!(TAIL.as_millis() > u128::from(WINDOW_MS));
     }

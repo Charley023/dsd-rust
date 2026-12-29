@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::output::usb::refill::Sample;
 use crate::output::usb::trace::Trace;
 use crate::player::{DeviceInfo, Progress, TrackInfo};
 use crate::reader::TrackRef;
@@ -32,7 +33,109 @@ struct State {
     paused: bool,
     active: bool,
     progress: Option<Progress>,
-    last_underrun: Option<Instant>,
+    episode: Option<Episode>,
+}
+
+// Keep the original private file open for one final write. A crash still
+// leaves the first observation, and we never reopen a path to append to it.
+struct Episode {
+    file: Option<fs::File>,
+    last_increase: Instant,
+    baseline: u64,
+    total: u64,
+    hz: u32,
+    reader: Option<Sample>,
+}
+
+fn reader_details(sample: Option<Sample>) -> String {
+    let Some(s) = sample else {
+        return String::new();
+    };
+    let mut text = format!(
+        "reader_ring_frames = {}\nread_in_progress_us = {}\nsince_reader_commit_us = {}\ninterval_peak_read_us = {}\ninterval_peak_outside_read_us = {}\n",
+        s.ring, s.reading_us, s.since_commit_us, s.peak_read_us, s.peak_outside_us
+    );
+    if s.peak_file_us != 0 {
+        text.push_str(&format!(
+            "interval_peak_file_read_us = {}\n",
+            s.peak_file_us
+        ));
+    }
+    if let Some(r) = s.resume {
+        let when = utc(r
+            .when
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis());
+        text.push_str(&format!(
+            "resume_utc = {when}\npause_ms = {}\nring_before_resume_frames = {}\n",
+            r.paused_ms, r.before
+        ));
+        if let Some((ring, delay)) = r.after {
+            text.push_str(&format!(
+                "ring_after_resume_frames = {ring}\nafter_resume_sample_us = {delay}\n"
+            ));
+        }
+    }
+    text
+}
+
+impl Episode {
+    fn sample(&mut self, total: u64, sample: Option<Sample>, now: Instant) {
+        if total > self.total {
+            self.last_increase = now;
+            self.total = total;
+        }
+        if let Some(s) = sample {
+            let peak = self.reader.get_or_insert(s);
+            peak.peak_file_us = peak.peak_file_us.max(s.peak_file_us);
+            peak.peak_read_us = peak.peak_read_us.max(s.peak_read_us);
+            peak.peak_outside_us = peak.peak_outside_us.max(s.peak_outside_us);
+            if let (Some(first), Some(latest)) = (&mut peak.resume, s.resume)
+                && first.when == latest.when
+            {
+                first.after = latest.after;
+            }
+        }
+    }
+
+    fn close(self, reason: &str) {
+        let Some(mut file) = self.file else { return };
+        let missing = self.total.saturating_sub(self.baseline);
+        let ms = missing as f64 * 1000.0 / self.hz.max(1) as f64;
+        let mut summary = format!(
+            "\nUnderrun summary ({reason})\nepisode_frames = {missing}\nepisode_silence_ms = {ms:.3}\nstream_underrun_frames = {}\n",
+            self.total
+        );
+        if let Some(s) = self.reader {
+            summary.push_str(&format!(
+                "episode_peak_read_us = {}\nepisode_peak_outside_read_us = {}\n",
+                s.peak_read_us, s.peak_outside_us
+            ));
+            if s.peak_file_us != 0 {
+                summary.push_str(&format!("episode_peak_file_read_us = {}\n", s.peak_file_us));
+            }
+            if let Some((ring, delay)) = s.resume.and_then(|r| r.after) {
+                summary.push_str(&format!(
+                    "resume_sample_frames = {ring}\nresume_sample_delay_us = {delay}\n"
+                ));
+            }
+        }
+        if let Err(error) = file.write_all(summary.as_bytes()) {
+            eprintln!("Could not finish underrun report: {error}");
+        }
+    }
+}
+
+pub(crate) fn end_episode(final_sample: Option<(u64, Sample)>) {
+    let Some(session) = SESSION.get() else { return };
+    let Some(mut episode) = session.state.lock().ok().and_then(|mut s| s.episode.take()) else {
+        return;
+    };
+    if let Some((total, sample)) = final_sample {
+        episode.sample(total, Some(sample), Instant::now());
+    }
+    episode.close("stream ended");
 }
 
 fn timestamp() -> u128 {
@@ -63,12 +166,17 @@ fn utc(ms: u128) -> String {
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    create_report(path, bytes).map(drop)
+}
+
+fn create_report(path: &Path, bytes: &[u8]) -> io::Result<fs::File> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)?;
-    file.write_all(bytes)
+    file.write_all(bytes)?;
+    Ok(file)
 }
 
 // Acquisition traces and failure reports have separate budgets. Numeric
@@ -245,6 +353,7 @@ pub fn queue_usb_timing(trace: Trace) {
 }
 
 pub fn finish() {
+    end_episode(None);
     flush_native();
     if let Some(session) = SESSION.get() {
         if session
@@ -310,11 +419,11 @@ fn checkpoint(context: String, progress: Option<Progress>) {
 }
 
 pub fn opening(track: &TrackRef, index: usize, device: &str) {
+    end_episode(None);
     let Some(session) = SESSION.get() else { return };
     if let Ok(mut state) = session.state.lock() {
         state.active = true;
         state.index = None;
-        state.last_underrun = None;
     }
     checkpoint(
         format!(
@@ -326,6 +435,7 @@ pub fn opening(track: &TrackRef, index: usize, device: &str) {
 }
 
 pub fn stopped() {
+    end_episode(None);
     flush_native();
     if let Some(session) = SESSION.get()
         && let Ok(mut state) = session.state.lock()
@@ -344,19 +454,26 @@ pub fn observe(
     device: &DeviceInfo,
     progress: Progress,
     paused: bool,
+    reader: Option<Sample>,
 ) {
     let Some(session) = SESSION.get() else { return };
     let Ok(mut state) = session.state.lock() else {
         return;
     };
-    // Group a continuous starvation episode into one report, then re-arm.
-    let underrun = progress.underrun_frames > state.progress.unwrap_or_default().underrun_frames
-        && state
-            .last_underrun
-            .replace(Instant::now())
-            .is_none_or(|at| at.elapsed() >= Duration::from_secs(1));
+    let now = Instant::now();
+    let previous = state.progress.unwrap_or_default().underrun_frames;
+    let finished = state
+        .episode
+        .as_ref()
+        .is_some_and(|e| now.duration_since(e.last_increase) >= Duration::from_secs(1));
+    let closed = if finished { state.episode.take() } else { None };
+    let underrun = progress.underrun_frames > previous && state.episode.is_none();
+    if let Some(episode) = state.episode.as_mut() {
+        episode.sample(progress.underrun_frames, reader, now);
+    }
     state.progress = Some(progress);
     if !underrun
+        && !finished
         && state.index == Some(index)
         && state.paused == paused
         && state
@@ -368,9 +485,13 @@ pub fn observe(
     state.index = Some(index);
     state.paused = paused;
     drop(state);
+    if let Some(episode) = closed {
+        episode.close("one second stable");
+    }
+    let details = reader_details(reader);
     checkpoint(
         format!(
-            "state = {}\ntrack = {}\nqueue_index = {index}\nsource = {} {}\noutput = {}\ncarrier = {} {} Hz {}\nexclusive = {}\nmixing_disabled = {}\nbuffer_frames = {}",
+            "state = {}\ntrack = {}\nqueue_index = {index}\nsource = {} {}\noutput = {}\ncarrier = {} {} Hz {}\nexclusive = {}\nmixing_disabled = {}\nbuffer_frames = {}\n{details}",
             if paused { "paused" } else { "playing" },
             track.label(),
             info.container,
@@ -386,7 +507,21 @@ pub fn observe(
         Some(progress),
     );
     if underrun {
-        report("underrun", "Playback buffer ran dry");
+        // Even a failed write should suppress retries until the next episode.
+        let file = save_report("underrun", "Playback buffer ran dry");
+        let Ok(mut state) = session.state.lock() else {
+            return;
+        };
+        let mut episode = Episode {
+            file,
+            last_increase: now,
+            baseline: previous,
+            total: previous,
+            hz: device.pcm_rate,
+            reader: None,
+        };
+        episode.sample(progress.underrun_frames, reader, now);
+        state.episode = Some(episode);
     }
 }
 
@@ -396,8 +531,12 @@ pub fn output_error(message: String) {
 }
 
 pub fn report(kind: &str, reason: &str) {
+    save_report(kind, reason);
+}
+
+fn save_report(kind: &str, reason: &str) -> Option<fs::File> {
     flush_native();
-    let Some(session) = SESSION.get() else { return };
+    let session = SESSION.get()?;
     let context = session
         .state
         .try_lock()
@@ -428,11 +567,13 @@ pub fn report(kind: &str, reason: &str) {
             timing.append(&mut text);
         }
     }
-    if let Err(error) = write_private(&session.directory.join(name), text.as_bytes())
-        .and_then(|()| prune(&session.directory))
-    {
-        eprintln!("Could not save playback report: {error}");
+    let file = create_report(&session.directory.join(name), text.as_bytes())
+        .inspect_err(|error| eprintln!("Could not save playback report: {error}"))
+        .ok()?;
+    if let Err(error) = prune(&session.directory) {
+        eprintln!("Could not rotate playback reports: {error}");
     }
+    Some(file)
 }
 
 #[cfg(test)]
@@ -487,6 +628,43 @@ mod tests {
     }
 
     #[test]
+    fn native_episode_counts_only_this_burst_and_keeps_peak_delays() {
+        let dir = crate::test_dir::tempdir().unwrap();
+        let path = dir.path().join("event");
+        let now = Instant::now();
+        let mut episode = Episode {
+            file: Some(create_report(&path, b"initial snapshot\n").unwrap()),
+            last_increase: now,
+            baseline: 77,
+            total: 77,
+            hz: 705_600,
+            reader: None,
+        };
+        let mut sample = Sample {
+            peak_read_us: 950_000,
+            ..Sample::default()
+        };
+        episode.sample(77 + 2_713, Some(sample), now);
+        sample.peak_read_us = 972_000;
+        sample.peak_file_us = 960_000;
+        episode.sample(77 + 332_951, Some(sample), now + Duration::from_millis(470));
+        sample.peak_read_us = 31;
+        sample.peak_file_us = 0;
+        sample.peak_outside_us = 2_500;
+        episode.sample(77 + 332_951, Some(sample), now + Duration::from_secs(1));
+        assert_eq!(episode.last_increase, now + Duration::from_millis(470));
+        episode.close("one second stable");
+        let text = fs::read_to_string(path).unwrap();
+        assert!(text.starts_with("initial snapshot"));
+        assert!(text.contains("episode_frames = 332951"));
+        assert!(text.contains("episode_silence_ms = 471.869"));
+        assert!(text.contains("stream_underrun_frames = 333028"));
+        assert!(text.contains("episode_peak_read_us = 972000"));
+        assert!(text.contains("episode_peak_file_read_us = 960000"));
+        assert!(text.contains("episode_peak_outside_read_us = 2500"));
+    }
+
+    #[test]
     fn playback_reports() {
         // Install the real process-wide hook in an isolated copy of this test.
         if std::env::var_os("DSD_TEST_PANIC").is_none() {
@@ -508,10 +686,11 @@ mod tests {
                 && text.contains("DoP 176400 Hz")
                 && text.contains("simulated warning")
                 && !text.contains("/private/test.iso")));
-            assert!(
-                reports.iter().any(|text| text.contains("Event = underrun")
-                    && text.contains("underrun_frames = 8"))
-            );
+            assert!(reports.iter().any(|text| text.contains("Event = underrun")
+                && text.contains("underrun_frames = 8")
+                && text.contains("episode_frames = 12")
+                && text.contains("episode_silence_ms = 0.068")
+                && !text.contains("episode_peak_read_us")));
             assert!(reports.iter().any(|text| text.contains("Event = panic")
                 && text.contains("synthetic failure")
                 && text.contains("underrun_frames = 12")));
@@ -557,6 +736,7 @@ mod tests {
                     ..Progress::default()
                 },
                 false,
+                None,
             );
         }
         let _ = std::panic::catch_unwind(|| panic!("synthetic failure"));

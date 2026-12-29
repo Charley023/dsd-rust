@@ -209,14 +209,16 @@ fn startup_rejection_retains_positive_lead_and_no_completions() {
 }
 
 fn replay(rate: usize, fill: bool, first_us: i64, gap_us: i64, after_check_us: i64) -> (i64, u64) {
-    assert_eq!((NUM_SLOTS, TRANSFER_MS, WINDOW_MS), (32, 4, 128));
+    // Reconstruct the December 24 reports at their original depth.
+    const HISTORICAL_SLOTS: usize = 32;
+    assert_eq!(TRANSFER_MS, 4);
     BUS.set(Bus {
         now_us: -142_000,
         evaluation_delay_us: after_check_us,
         ..Default::default()
     });
     with_engine(rate, fill, |engine| {
-        for slot in 0..NUM_SLOTS {
+        for slot in 0..HISTORICAL_SLOTS {
             engine.submit(slot);
         }
         assert_eq!(engine.next_frame, TARGET - 4);
@@ -446,7 +448,7 @@ fn first_audio_window_follows_feedback_submission_even_when_the_call_outlasts_st
                         "attempts={:?}",
                         b.attempts
                     );
-                    assert_eq!(b.attempts.len(), 32);
+                    assert_eq!(b.attempts.len(), NUM_SLOTS);
                     assert!(
                         b.attempts
                             .iter()
@@ -456,7 +458,7 @@ fn first_audio_window_follows_feedback_submission_even_when_the_call_outlasts_st
                     assert!(engine.running);
                     assert_eq!(engine.state.underrun_frames.load(Ordering::Relaxed), 0);
                     assert_eq!(engine.slots[0].audio_frames, rate as u64 / 250);
-                    assert_eq!(engine.next_frame, first + 128);
+                    assert_eq!(engine.next_frame, first + WINDOW_MS);
                 },
             );
         }
@@ -526,7 +528,7 @@ fn output_without_feedback_samples_the_clock_only_once() {
         engine.prime();
         BUS.with_borrow(|b| {
             assert_eq!(b.clock_reads, 1);
-            assert_eq!(b.attempts.len(), 32);
+            assert_eq!(b.attempts.len(), NUM_SLOTS);
             assert_eq!(b.attempts[0], (53_505_670, 10_000));
         });
         engine.running = false;
@@ -534,4 +536,198 @@ fn output_without_feedback_samples_the_clock_only_once() {
             callback(0);
         }
     });
+}
+
+// Dec 28, native DSD512. Replay the last 22 write returns relative to the
+// rejected frame. Approximate the post-error bus sample as exactly +5 ms.
+// This includes two long writes, catch-up, then a 129.664 ms callback gap.
+// Only relative timing matters here. The mock evaluates each write at return.
+fn december_gap(rate: usize, depth: usize, extra_delay_us: i64) -> i64 {
+    const RETURNS_US: [i64; 22] = [
+        -175502, -175285, -175224, -127908, -126122, -126051, -125960, -125744, -125665, -125599,
+        -125561, -125508, -125397, -125352, -125237, -125129, -125057, -124887, -124823, -124778,
+        -124686, 4993,
+    ];
+    BUS.set(Bus {
+        now_us: -222_000,
+        ..Default::default()
+    });
+    with_engine(rate, true, |engine| {
+        // The first completed slot started 212 ms before the rejected frame.
+        engine.next_frame = TARGET - 212;
+        for slot in 0..depth {
+            engine.submit(slot);
+        }
+        for (i, time) in RETURNS_US.into_iter().enumerate() {
+            assert!(engine.running);
+            callback(if i == RETURNS_US.len() - 1 {
+                time + extra_delay_us
+            } else {
+                time
+            });
+        }
+        let lead = BUS.with_borrow(|bus| bus.attempts.last().unwrap().1);
+        assert_eq!(engine.running, lead > 0);
+        if engine.running {
+            // Return the remaining overdue completions in order, allowing
+            // 100 us of service per callback while the bus keeps advancing.
+            for i in 1..=32 {
+                callback(RETURNS_US.last().unwrap() + extra_delay_us + i * 100);
+                assert!(engine.running);
+            }
+            assert_eq!(engine.in_flight.load(Ordering::Relaxed), depth);
+        } else {
+            assert!(
+                engine
+                    .failure
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .contains("0xe00002ee")
+            );
+        }
+        BUS.with_borrow(|bus| {
+            assert!(
+                bus.attempts
+                    .windows(2)
+                    .all(|pair| pair[1].0 == pair[0].0 + 4)
+            );
+        });
+        assert_eq!(engine.state.underrun_frames.load(Ordering::Relaxed), 0);
+        engine.running = false;
+        while BUS.with_borrow(|b| !b.accepted.is_empty()) {
+            callback(0);
+        }
+        assert_eq!(engine.in_flight.load(Ordering::Relaxed), 0);
+        lead
+    })
+}
+
+#[test]
+fn december_deadline_and_catch_up() {
+    for rate in [352_800, 705_600] {
+        assert_eq!(december_gap(rate, 32, 0), -4993);
+        assert_eq!(december_gap(rate, NUM_SLOTS, 0), 123_007);
+        // A longer stall must still stop, never skip to a later frame.
+        assert_eq!(december_gap(rate, NUM_SLOTS, 128_000), -4993);
+    }
+}
+
+#[test]
+fn pause_drains_only_submitted_audio_then_resume_and_seek_preserve_accounting() {
+    for rate in [352_800, 705_600] {
+        BUS.set(Bus {
+            feedback_delay_us: Some(0),
+            ..Default::default()
+        });
+        with_engine(rate, true, |engine| {
+            engine.prime();
+            let submitted: u64 = engine.slots.iter().map(|s| s.audio_frames).sum();
+            assert_eq!(submitted, rate as u64 * WINDOW_MS / 1000);
+            let remaining = engine.consumer.slots();
+            engine.state.paused.store(true, Ordering::Relaxed);
+            let mut now = START_LEAD as i64 * 1000;
+            let mut step = || {
+                now += TRANSFER_MS as i64 * 1000;
+                callback(now);
+            };
+            for _ in 0..=NUM_SLOTS {
+                step();
+            }
+            assert_eq!(engine.consumer.slots(), remaining);
+            assert_eq!(
+                engine.state.native_ring_frames.load(Ordering::Relaxed),
+                (engine.consumer.slots() / engine.frame_bytes) as u64
+            );
+            assert_eq!(
+                engine.state.frames_played.load(Ordering::Relaxed),
+                submitted
+            );
+            assert!(engine.slots.iter().all(|s| s.audio_frames == 0));
+            engine.state.paused.store(false, Ordering::Relaxed);
+            step();
+            assert!(engine.consumer.slots() < remaining);
+            assert_eq!(
+                engine.state.native_ring_frames.load(Ordering::Relaxed),
+                (engine.consumer.slots() / engine.frame_bytes) as u64
+            );
+            assert_eq!(
+                engine.state.frames_played.load(Ordering::Relaxed),
+                submitted
+            );
+            engine.state.seeking.store(true, Ordering::Relaxed);
+            engine.state.flush.store(true, Ordering::Release);
+            step();
+            assert!(!engine.state.flush.load(Ordering::Acquire));
+            assert_eq!(engine.consumer.slots(), 0);
+            assert_eq!(
+                engine.state.native_ring_frames.load(Ordering::Relaxed),
+                (engine.consumer.slots() / engine.frame_bytes) as u64
+            );
+            assert!(engine.slots.iter().all(|s| s.audio_frames == 0));
+            assert_eq!(engine.state.underrun_frames.load(Ordering::Relaxed), 0);
+            assert!(engine.running);
+            engine.running = false;
+            while BUS.with_borrow(|b| !b.accepted.is_empty()) {
+                callback(0);
+            }
+            assert_eq!(engine.in_flight.load(Ordering::Relaxed), 0);
+        });
+    }
+}
+
+#[test]
+fn native_resume_covers_the_measured_file_stall_and_preserves_payload() {
+    use crate::output::usb::session::ReaderBuffer;
+    // Round the 965.031 ms read up to a whole transfer. No wall clock,
+    // device or actual media are needed. Start with a full paused ring.
+    const STALL_US: u64 = 965_031;
+    let stall_ms = STALL_US.div_ceil(TRANSFER_MS * 1000) * TRANSFER_MS;
+    let rate = 705_600;
+    let requested = rate * stall_ms / 1000;
+    for override_ms in [Some(500), None] {
+        with_engine(rate as usize, false, |engine| {
+            let capacity = ReaderBuffer::new(rate as u32, engine.frame_bytes, override_ms).frames;
+            let bytes = capacity as usize * engine.frame_bytes;
+            let (mut producer, consumer) = rtrb::RingBuffer::new(bytes);
+            engine.consumer = consumer;
+            // Distinct left/right bytes across the wrap point.
+            let payload: Vec<u8> = (0..bytes + 8).map(|i| (i % 251) as u8).collect();
+            producer
+                .write_chunk_uninit(bytes)
+                .unwrap()
+                .fill_from_iter(payload[..bytes].iter().copied());
+            engine.state.paused.store(true, Ordering::Relaxed);
+            assert_eq!(engine.fill(&mut [0; 8]), 0);
+            assert_eq!(engine.consumer.slots(), bytes);
+            engine.state.paused.store(false, Ordering::Relaxed);
+
+            let mut out = vec![0; requested as usize * engine.frame_bytes];
+            let audio = engine.fill(&mut out);
+            let missing = engine.state.underrun_frames.load(Ordering::Relaxed);
+            if override_ms.is_some() {
+                assert_eq!(missing, requested - rate / 2);
+                assert!(out[bytes..].iter().all(|&b| b == DSD_SILENCE_BYTE));
+            } else {
+                assert_eq!(missing, 0);
+                assert_eq!(audio, requested);
+                assert_eq!(engine.consumer.slots(), bytes - out.len());
+            }
+            let played = audio as usize * engine.frame_bytes;
+            assert_eq!(out[..played], payload[..played]);
+            // The first new frame goes at the head of the wrapped ring.
+            producer
+                .write_chunk_uninit(8)
+                .unwrap()
+                .fill_from_iter(payload[bytes..].iter().copied());
+            let mut tail = vec![0; bytes - played + 8];
+            assert_eq!(engine.fill(&mut tail), capacity - audio + 1);
+            assert_eq!(tail, payload[played..]);
+            assert_eq!(
+                engine.state.underrun_frames.load(Ordering::Relaxed),
+                missing
+            );
+        });
+    }
 }

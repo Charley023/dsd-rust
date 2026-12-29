@@ -33,6 +33,8 @@ pub struct PlaybackState {
     pub callbacks: AtomicU64,
     pub eof: Arc<AtomicBool>,
     pub underrun_frames: AtomicU64,
+    /// Native reader occupancy at the end of the last transfer fill, excluding USB.
+    pub native_ring_frames: AtomicU64,
     /// Set to drop whatever is queued and send carrier silence, so playback ends without a pop.
     pub silence: AtomicBool,
     /// Set to hold the queue where it is and send carrier silence, so a DSD stream keeps lock.

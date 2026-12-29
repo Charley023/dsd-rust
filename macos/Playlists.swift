@@ -266,6 +266,7 @@ struct Bookmark: Codable {
 
 struct PlaybackMemory: Codable {
     var output = ""
+    var allowNativeDSD: Bool? // Absent in older stores, which used automatic fallback.
     var repeatMode: RepeatMode = .off
     var selection: UUID?
     var queue: [Recording] = []

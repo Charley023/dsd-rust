@@ -874,12 +874,8 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn a_bad_dst_packet_cannot_escape_as_payload() {
-        // One stereo track with a single audio sector. Check the valid packet
-        // first so a broken miniature TOC cannot masquerade as decoder failure.
-        let dir = crate::test_dir::tempdir().unwrap();
-        let path = dir.path().join("one.iso");
+    fn dst_image(frame: &[u8]) -> Vec<u8> {
+        assert!(frame.len() <= 2048 - 7);
         let mut image = vec![0u8; 524 * 2048];
         let mut put = |sector: usize, offset: usize, data: &[u8]| {
             let start = sector * 2048 + offset;
@@ -897,10 +893,54 @@ pub(crate) mod tests {
         put(521, 1028, &1u32.to_be_bytes());
         put(522, 0, b"SACDTRL2");
         put(522, 1030, &[1]);
-        let frame = include_bytes!("../tests/fixtures/stereo-predictor.dst");
-        put(523, 0, &[0x25, 0x90, frame.len() as u8, 0, 0, 0, 4]);
+        let head = 0x90 | (frame.len() >> 8) as u8;
+        put(523, 0, &[0x25, head, frame.len() as u8, 0, 0, 0, 4]);
         put(523, 7, frame);
-        for len in [frame.len(), 2, frame.len() - 1] {
+        image
+    }
+
+    #[test]
+    fn terminated_dst_survives_a_seek_and_gapless_join() {
+        let dir = crate::test_dir::tempdir().unwrap();
+        let path = dir.path().join("tail.iso");
+        let frame = include_bytes!("../tests/fixtures/stereo-termination.dst");
+        fs::write(&path, dst_image(frame)).unwrap();
+        let track = TrackRef::of_disc(path, 1);
+        for width in [16, 32] {
+            let run = Sequence::new(&[track.clone(), track.clone()], 0, Repeat::Off);
+            let mut src = run.source(width).unwrap().into_dsd().unwrap();
+            let mut planes = vec![vec![0; src.chunk_bytes()].into_boxed_slice(); 2];
+            assert_eq!(src.seek(4).unwrap(), 4);
+            let mut offset = 32;
+            loop {
+                let n = src.read(&mut planes).unwrap();
+                if n == 0 {
+                    break;
+                }
+                for (plane, period) in planes.iter().zip([72, 167]) {
+                    for i in 0..n * 8 {
+                        let sample = (offset + i) % 37_632 + 1;
+                        let expected = ((sample - sample / period) & 1) as u8;
+                        assert_eq!((plane[i / 8] >> (7 - i % 8)) & 1, expected);
+                    }
+                }
+                offset += n * 8;
+            }
+            assert_eq!(offset, 2 * 37_632);
+            assert_eq!(run.locate(37_631).index, 0);
+            assert_eq!(run.locate(37_632).index, 1);
+            assert_eq!(run.joins(), 1);
+        }
+    }
+
+    #[test]
+    fn a_bad_dst_packet_cannot_escape_as_payload() {
+        // Check the full packet first to distinguish decoder and TOC failures.
+        let dir = crate::test_dir::tempdir().unwrap();
+        let path = dir.path().join("one.iso");
+        let frame = include_bytes!("../tests/fixtures/stereo-predictor.dst");
+        let mut image = dst_image(frame);
+        for len in [frame.len(), 2, frame.len() - 1, frame.len() - 3] {
             image[523 * 2048 + 2] = len as u8;
             fs::write(&path, &image).unwrap();
             let track = TrackRef::of_disc(path.clone(), 1);

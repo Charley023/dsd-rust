@@ -569,6 +569,7 @@ impl Worker {
                     &device,
                     progress,
                     paused,
+                    session.refill_sample(),
                 );
             }
             next.state = if paused {
@@ -621,8 +622,9 @@ mod tests {
         let mut worker = Worker {
             target: crate::player::tests::offline_target(),
             options: PlayOptions {
+                dop_only: false,
                 exclusive: true,
-                buffer_ms: 500,
+                buffer_ms: None,
                 buffer_frames: None,
             },
             status: status.clone(),

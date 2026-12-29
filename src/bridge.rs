@@ -249,6 +249,7 @@ struct Bridge {
     pending: Option<std::sync::mpsc::Receiver<()>>,
     acquisition_error: Option<String>,
     uid: String,
+    dop_only: bool,
     repeat: Repeat,
 }
 
@@ -476,7 +477,12 @@ impl Bridge {
                 }
                 self.snapshot()
             }
-            [action @ ("PLAY" | "START"), uid, index, offset @ ..] if offset.len() <= 1 => {
+            [action @ ("PLAY" | "START"), uid, index, offset @ ..] => {
+                let dop_only = match offset {
+                    [] | [_] => false,
+                    [_, "dop-only"] => true,
+                    _ => bail!("invalid DSD transport preference"),
+                };
                 let seconds = offset
                     .first()
                     .map_or(Ok(0.0), |value| value.parse::<f64>())?;
@@ -487,7 +493,9 @@ impl Bridge {
                 let index: usize = index.parse()?;
                 ensure!(index < self.tracks.len(), "track index out of range");
                 self.acquisition_error = None;
-                if self.engine.is_none() || self.uid != *uid {
+                // The worker keeps its options across automatic track changes.
+                // A stopped worker for the same DAC may have the old policy.
+                if self.engine.is_none() || self.uid != *uid || self.dop_only != dop_only {
                     self.shutdown()
                         .inspect_err(|e| self.acquisition_error = Some(format!("{e:#}")))?;
                     crate::diagnostics::opening(&self.tracks[index], index, uid);
@@ -504,12 +512,14 @@ impl Bridge {
                     self.engine = Some(Engine::spawn(
                         target,
                         PlayOptions {
+                            dop_only,
                             exclusive: true,
-                            buffer_ms: 500,
+                            buffer_ms: None,
                             buffer_frames: None,
                         },
                     ));
                     self.uid = uid.to_string();
+                    self.dop_only = dop_only;
                 }
                 let engine = self.engine.as_ref().unwrap();
                 engine.set_repeat(self.repeat);
@@ -1078,6 +1088,33 @@ mod import_tests {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    #[test]
+    fn transport_change_invalidates_the_cached_worker_before_opening() {
+        for previous in [false, true] {
+            // An empty UID makes the replacement fail before device lookup.
+            let mut bridge = Bridge {
+                tracks: vec![TrackRef::file("unused.dsf".into())],
+                engine: Some(crate::player::tests::offline_engine()),
+                dop_only: previous,
+                ..Bridge::default()
+            };
+            assert!(bridge.request(&["START", "", "0", "0", "invalid"]).is_err());
+            assert!(bridge.engine.is_some());
+            let mut command = vec!["START", "", "0", "0"];
+            if !previous {
+                command.push("dop-only");
+            }
+            assert!(
+                bridge
+                    .request(&command)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Select an output")
+            );
+            assert!(bridge.engine.is_none());
+        }
+    }
 
     #[test]
     fn pending_album_can_be_replaced_without_replaying_its_reply() {

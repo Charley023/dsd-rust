@@ -118,6 +118,14 @@ final class Player: ObservableObject {
     var canResume: Bool { !transport.active && hasOutput && bookmark != nil }
     var albums: [AlbumGroup] { AlbumGroup.group(recordings) }
 
+    @Published private(set) var allowNativeDSD = true
+
+    func setNativeDSD(_ allowed: Bool) {
+        guard ready, !busy, !transport.active, allowed != allowNativeDSD else { return }
+        allowNativeDSD = allowed
+        saveProgress()
+    }
+
     func selectDevice(_ uid: String) {
         guard !transport.active, uid != selectedDevice else { return }
         selectedDevice = uid
@@ -221,6 +229,7 @@ final class Player: ObservableObject {
             loadedPlaylists = true
             if let memory = saved.playback {
                 selectedDevice = memory.output
+                allowNativeDSD = memory.allowNativeDSD ?? true
                 repeatMode = memory.repeatMode
                 queued = memory.queue
                 queuedList = memory.linkedPlaylist
@@ -511,7 +520,8 @@ final class Player: ObservableObject {
     }
 
     private func memory(selection: UUID?) -> PlaybackMemory {
-        PlaybackMemory(output: selectedDevice, repeatMode: repeatMode, selection: selection,
+        PlaybackMemory(output: selectedDevice, allowNativeDSD: allowNativeDSD,
+                       repeatMode: repeatMode, selection: selection,
                        queue: queued, linkedPlaylist: queuedList, bookmark: bookmark)
     }
 
@@ -798,7 +808,9 @@ final class Player: ObservableObject {
                 _ = try await backend.request(["REPEAT", repeatMode.rawValue])
                 try Task.checkCancellation()
                 playbackOutput = selectedDevice
-                reply = try await backend.request(["START", playbackOutput, String(index), String(seconds)])
+                var request = ["START", playbackOutput, String(index), String(seconds)]
+                if !allowNativeDSD { request.append("dop-only") }
+                reply = try await backend.request(request)
             }
             while reply == ["PENDING"] {
                 try await Task.sleep(nanoseconds: 20_000_000)

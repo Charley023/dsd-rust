@@ -164,8 +164,11 @@ impl SeekPosition {
 }
 
 pub struct PlayOptions {
+    /// Restrict DSD to Core Audio DoP, leaving PCM and exclusive mode independent.
+    pub dop_only: bool,
     pub exclusive: bool,
-    pub buffer_ms: u32,
+    /// An explicit CLI override. Otherwise use the selected transport's default.
+    pub buffer_ms: Option<u32>,
     pub buffer_frames: Option<u32>,
 }
 
@@ -519,7 +522,8 @@ impl Session {
         let device = target.device;
         // Room for the queue the reader fills, and never less than a few of its chunks: a
         // chunk that cannot fit would leave the reader waiting for room that never comes.
-        let capacity = (pcm_rate as usize * channels * options.buffer_ms as usize / 1000)
+        let capacity = (pcm_rate as usize * channels * options.buffer_ms.unwrap_or(500) as usize
+            / 1000)
             .max(1 << 14)
             .max(source.chunk_frames() * channels * 4);
         let (producer, consumer) = RingBuffer::<i32>::new(capacity);
@@ -801,6 +805,11 @@ impl Playback {
             let session = Session::open_retrying(&sequence, target, options, stop, seconds)?;
             return Ok(Self::CoreAudio(Box::new(session)));
         }
+        anyhow::ensure!(
+            !options.dop_only,
+            "{} cannot carry {format} over DoP. Turn on “Allow Native DSD” or choose another output.",
+            target.name
+        );
         // The native path takes both audio interfaces away from usbaudiod for the whole
         // track, which is heavier than hog mode and cannot be shared. Say so rather than
         // quietly doing the opposite of what was asked.
@@ -892,6 +901,13 @@ impl Playback {
         progress.elapsed = (samples as f64 / (self.device().pcm_rate as f64 * width as f64))
             .min(segment.info.duration);
         (segment, progress)
+    }
+
+    pub(crate) fn refill_sample(&self) -> Option<crate::output::usb::refill::Sample> {
+        match self {
+            Self::Native(session) => Some(session.refill_sample()),
+            Self::CoreAudio(_) => None,
+        }
     }
 
     fn raw_progress(&self) -> Progress {
@@ -1053,6 +1069,7 @@ pub fn play(
             &device,
             progress,
             false,
+            session.refill_sample(),
         );
         if current != index {
             let track = session.track();
@@ -1332,6 +1349,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn dop_only_rejects_an_unavailable_carrier_before_native_acquisition() {
+        use super::*;
+        let dir = crate::test_dir::tempdir().unwrap();
+        let path = dir.path().join("dsd512.dsf");
+        let mut file = reader::dsf::tests::dsf_file(8, 64, 1);
+        file[56..60].copy_from_slice(&22_579_200u32.to_le_bytes());
+        std::fs::write(&path, file).unwrap();
+        let mut target = offline_target();
+        target.stale = false;
+        target.dop_rates = vec![705_600];
+        target.unprobed_rates = Some(vec![]);
+        let stop = Arc::new(AtomicBool::new(false));
+        assert!(target.carries_dop(DsdRate::new(11_289_600), &stop).unwrap());
+        let options = PlayOptions {
+            dop_only: true,
+            exclusive: true,
+            buffer_ms: None,
+            buffer_frames: None,
+        };
+        let result = Playback::open_at(
+            &[TrackRef::file(path)],
+            0,
+            Repeat::Off,
+            &mut target,
+            &options,
+            &stop,
+            0.0,
+        );
+        let error = result
+            .err()
+            .expect("DoP cannot carry this rate")
+            .to_string();
+        assert!(
+            error.contains("DSD512") && error.contains("Allow Native DSD"),
+            "{error}"
+        );
+        assert!(!target.stale && target.dac.is_none());
+    }
+
+    #[test]
     fn restart_wait_tracks_startup_and_restoration_with_a_finite_limit() {
         use super::*;
         let fast = Restart {
@@ -1489,8 +1546,9 @@ pub(crate) mod tests {
         crate::engine::Engine::spawn(
             offline_target(),
             PlayOptions {
+                dop_only: false,
                 exclusive: true,
-                buffer_ms: 10,
+                buffer_ms: Some(10),
                 buffer_frames: None,
             },
         )

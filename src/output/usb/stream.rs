@@ -24,8 +24,8 @@ use crate::output::usb::sys;
 
 /// Microframes per transfer: 4 ms of audio.
 const UFRAMES_PER_XFER: usize = 32;
-/// Cover the observed 90 ms completion gap with room for callback catch-up.
-pub(super) const NUM_SLOTS: usize = 32;
+/// Keep a quarter second queued across delayed callbacks and slow USB writes.
+pub(super) const NUM_SLOTS: usize = 64;
 /// High-speed USB divides each 1 ms bus frame into 8 microframes.
 const UFRAMES_PER_MS: u64 = 8;
 const TRANSFER_MS: u64 = UFRAMES_PER_XFER as u64 / UFRAMES_PER_MS;
@@ -284,6 +284,10 @@ impl Engine {
             offset += bytes;
         }
 
+        self.state.native_ring_frames.store(
+            (self.consumer.slots() / self.frame_bytes) as u64,
+            Ordering::Relaxed,
+        );
         // The optional interrupt timestamp is output-only. Clear the final
         // descriptor while the slot is ours so an absent timestamp stays zero.
         // SAFETY: this slot is writable until the first successful submission.
@@ -725,7 +729,7 @@ fn run(
         streaming,
         out_pipe,
         feedback_pipe,
-        slots: Vec::new(),
+        slots: Vec::with_capacity(NUM_SLOTS),
         feedback: None,
         next_frame: 0,
         feedback_frame: 0,

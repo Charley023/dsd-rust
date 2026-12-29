@@ -20,6 +20,10 @@ const MAX_COEFFICIENTS: usize = 128;
 /// The arithmetic coder renormalises whenever its range falls below half of 4096.
 const RANGE_FLOOR: u32 = 2048;
 const CODE_BITS: u32 = 12;
+/// Conservative player policy for a zero-terminated arithmetic stream. After
+/// the code register has shifted past the packet, allow at most eight bytes
+/// of residual decisions across all channels. This is not a DST checksum.
+const MAX_TAIL_BITS: usize = 64;
 
 /// Coefficients for predicting a filter coefficient from the ones before it, by method.
 const FILTER_PREDICTORS: [[i32; 3]; 3] = [[-8, 0, 0], [-16, 8, 0], [-9, -5, 6]];
@@ -312,14 +316,7 @@ impl Decoder {
             "truncated DST header or arithmetic seed"
         );
         self.build_taps()?;
-        self.run(&mut bits, planes);
-        // At most one code word of lookahead may lie beyond the packet.
-        // Callers discard the scratch planes on failure.
-        ensure!(
-            bits.position <= end + CODE_BITS as usize,
-            "truncated DST arithmetic data"
-        );
-        Ok(())
+        self.run(&mut bits, planes)
     }
 
     /// A frame the encoder could not compress carries plain DSD, one byte per channel in
@@ -405,14 +402,23 @@ impl Decoder {
     /// Decode every bit of the frame. One pass over the arithmetic-coded data, predicting
     /// each channel's next DSD bit from its own history and correcting it by the coded
     /// residual.
-    fn run(&mut self, bits: &mut Bits, planes: &mut [Box<[u8]>]) {
+    fn run(&mut self, bits: &mut Bits, planes: &mut [Box<[u8]>]) -> Result<()> {
         self.history = [0xAAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA; MAX_CHANNELS];
         let mut coder = Coder::new(bits);
+        ensure!(coder.code < coder.range, "invalid DST arithmetic seed");
         // The first coded bit says whether the frame was coded at all, which the flag at the
         // top of the frame has already answered. It still has to come out of the coder.
         coder.decode(bits, half_byte_probability(self.filters.coefficients[0][0]));
 
         let channels = self.channels;
+        // A terminating code may omit low zero bits. The number of shifts
+        // needed for the last symbols varies with their probabilities. Check
+        // the monotone input cursor just before the final bounded suffix,
+        // rather than imposing a fixed shift count after the last symbol.
+        let before_tail = self
+            .samples_per_frame
+            .saturating_sub(MAX_TAIL_BITS / channels);
+        let lookahead = bits.data.len() * 8 + CODE_BITS as usize;
         for sample in 0..self.samples_per_frame {
             for (channel, plane) in planes.iter_mut().enumerate().take(channels) {
                 let element = self.filter_of[channel];
@@ -440,7 +446,11 @@ impl Decoder {
                 plane[sample >> 3] |= (value as u8) << (7 - (sample & 7));
                 self.history[channel] = (self.history[channel] << 1) | u128::from(value);
             }
+            if sample + 1 == before_tail {
+                ensure!(bits.position <= lookahead, "truncated DST arithmetic data");
+            }
         }
+        Ok(())
     }
 }
 
@@ -510,7 +520,11 @@ mod tests {
         }
     }
 
+    // An independent interval encoder emitted the shortest whole-byte prefix
+    // of this frame. The last 17 input bits are implicit zeroes.
+    const TERMINATED: &[u8] = include_bytes!("../../../tests/fixtures/stereo-termination.dst");
     const COMPRESSED: &[(&[u8], [usize; 2])] = &[
+        (TERMINATED, [72, 167]),
         (
             include_bytes!("../../../tests/fixtures/stereo-predictor.dst"),
             [1009, 2017],
@@ -546,13 +560,37 @@ mod tests {
         let mut decoder = Decoder::new(2, 37_632).unwrap();
         let mut planes = planes(2, 4704);
         for &(frame, _) in COMPRESSED {
-            for len in [2, 4, 6, 7, frame.len() / 2, frame.len() - 1] {
+            for len in [
+                2,
+                4,
+                6,
+                7,
+                frame.len() / 2,
+                frame.len() - 3,
+                frame.len() - 2,
+                frame.len() - 1,
+            ] {
                 assert!(
                     decoder.decode(&frame[..len], &mut planes).is_err(),
                     "accepted {len} bytes"
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_seed_outside_the_initial_range_is_invalid() {
+        let mut frame = TERMINATED.to_vec();
+        let mut decoder = Decoder::new(2, 37_632).unwrap();
+        let mut bits = Bits::new(&frame);
+        assert_eq!(bits.bit(), 1);
+        decoder.read_header(&mut bits).unwrap();
+        let start = bits.position;
+        for pos in start..start + super::CODE_BITS as usize {
+            frame[pos / 8] |= 1 << (7 - pos % 8);
+        }
+        let err = decoder.decode(&frame, &mut planes(2, 4704)).unwrap_err();
+        assert!(err.to_string().contains("arithmetic seed"));
     }
 
     #[test]

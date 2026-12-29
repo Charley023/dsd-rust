@@ -7,6 +7,7 @@ pub mod sacd;
 mod seek_tests;
 pub mod span;
 pub mod tags;
+pub(crate) mod timing;
 
 use std::fmt;
 use std::fs::File;
@@ -276,7 +277,7 @@ pub fn open(track: &TrackRef) -> Result<Source> {
 
     let path = track.path.as_path();
     let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
-    let mut reader = BufReader::with_capacity(1 << 16, file);
+    let mut reader = BufReader::with_capacity(1 << 16, timing::TimedFile(file));
 
     let mut magic = [0_u8; 4];
     reader

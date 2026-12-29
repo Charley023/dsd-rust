@@ -46,6 +46,15 @@ Record source, transport and rate, stream ID before and after, joins, underrun f
 3. Open **Rust in Peace → About Rust in Peace**. Check the silver waveform, name, tagline and descriptor. Close and reopen the panel. The main window should stay available and the transport should remain unchanged.
 4. Check that **Help → Show Diagnostic Logs in Finder** still opens the original DSD Player log directory.
 
+## Native DSD pause and refill diagnostics
+
+The offline `native_resume_covers_the_measured_file_stall_and_preserves_payload` test withholds reads for the measured 965.031 ms rounded up to 968 ms. It checks that a full 500 ms ring reports the deficit, that a full default ring stays continuous and that the first frame after wrap follows the original payload exactly. Buffer sizing tests compare startup and seek thresholds across four carrier rates.
+
+1. Use a stereo DSD512 DSF on the iBasso DC-Elite. Confirm native DSD at 705600 Hz with a ring capacity of 1,058,400 frames in the signal path. Use a fresh stream, play to about 0:55, pause for 60 seconds, resume and allow several seconds of playback. Record any audible gap and its local time. Intentional pause silence should leave the underrun counter unchanged.
+2. If the warning appears, wait at least two seconds after the counter stops increasing. Open **Help → Show Diagnostic Logs in Finder**. Keep the first snapshot and summary in the newest underrun report together. Compare `pause_ms`, `resume_utc`, ring occupancy, sample delay, in-progress read, peak source/file read and peak time outside reads. Check the episode delta against the change in the visible stream total. Stop during recovery should still finalize an open report. A clean run produces no underrun report.
+3. To compare storage, repeat with a byte-identical temporary copy on the internal SSD, holding the DAC, transport, passage, pause duration and starting conditions fixed. Repeat in reverse order. Record the actual device results separately from software tests. Avoid accessing the external drive during the pause. Do not change sleep settings or purge caches.
+4. Check a fresh start, seek while playing and paused, a compatible gapless transition, Stop and Quit. Verify there is no extra wait for the entire 1.5 seconds to fill. Repeat with the RU7 at a supported native rate when available. For a separate DoP or PCM control, expect the previous Core Audio queue capacity.
+
 ## Automatic diagnostics
 
 The Rust tests exercise error reports, permissions, retention, panic capture, grouped underruns, clean shutdown, managed EOF, concurrent sessions and recovery after a killed helper. The Swift checks use a disposable helper that kills only itself and a missing helper executable. These fixtures write to temporary folders.
@@ -56,12 +65,20 @@ The Rust tests exercise error reports, permissions, retention, panic capture, gr
 4. If an unexpected exit occurs, reopen the player and check for a recovered report. For native crash details also check macOS DiagnosticReports for the same time and process. Review any paths or device identifiers before sharing.
 5. With the RU7 disconnected, try the Schubert SACD track on the built-in output and dismiss the missing-DAC error. Repeat once to confirm a new failure still appears, then dismiss it. Connect the RU7 and start a different track, such as Bin Hu's DSD256 DSF. Check that the old banner stays hidden while the queue changes and the clock advances on native DSD at 352800 Hz. The original reports should remain available.
 
+## Native DSD preference
+
+At the minimum window width, click the circled exclamation mark beside **Experimental**. Check that all five paragraphs fit, including the macOS compatibility warning. Dismiss by clicking outside and reopen using the caption. Repeat while playing and paused. Help should remain available with the switch locked. Opening or dismissing it must leave the setting, output and playback unchanged.
+
+1. Check About for the version and build from the installed Info.plist. With an older playlist store, **Allow Native DSD** should be on.
+2. Stop, switch it off, quit and reopen. Check that it remains off and startup is silent. On a DC-Elite, check stereo DSD256 over DoP at 705600 Hz, then a DSD512 track beyond the available DoP rates. Expect an explicit error without a native claim. Also check automatic progression to an unsupported rate.
+3. With the same DAC selected, turn it back on and confirm native DSD512 playback. Check that the switch is disabled during playback and pause. Check PCM separately in both settings.
+
 ## Native USB deadline regression
 
 1. Quit the old app and open the rebuilt Rust in Peace. Select Cayin RU7 Playback. Use **Resume at 1:58** if still available, or start track 4 of the same album. Confirm stereo DSD256 and native DSD at 352800 Hz.
 2. Let the display turn off during playback while the Mac stays awake, then wake the display. Repeat three times without pausing playback. Note the local times, sound, RU7 indication and underrun counter. Check that the elapsed time keeps advancing and no new error report appears.
-3. Play the album for at least 20 minutes, including a natural transition. Check pause, seek, resume, Stop and handoff to another player. Up to 128 ms of submitted audio can still play after a manual control change.
-4. If another deadline is missed, save the newest report from **Help → Show Diagnostic Logs in Finder**. Verify `window_ms=128` and compare `next_output_frame` with `bus_frame` sampled after the error. Note `last_completion_gap_us`, `feedback_rejections` and `feedback_updates`. Record any display or device changes. Playback should remain stopped until explicitly restarted.
+3. Play the album for at least 20 minutes, including a natural transition. Check pause, seek, resume, Stop and handoff to another player. Up to 256 ms of submitted audio can still play after a manual control change. Compare pause, resume, seek and double-click response with 0.1.6. Repeat with the DC-Elite using a native stereo DSD512 DSF at 705600 Hz.
+4. If another deadline is missed, save the newest report from **Help → Show Diagnostic Logs in Finder**. Verify `window_ms=256` and compare `next_output_frame` with `bus_frame` sampled after the error. Note `last_completion_gap_us`, `feedback_rejections` and `feedback_updates`. Record any display or device changes. Playback should remain stopped until explicitly restarted.
 
 ## Manual application and hardware checks
 
@@ -135,7 +152,7 @@ Record revision, macOS version, connection path, source file and format, queue a
 
 Run the commands above in an isolated checkout to keep the accepted app in place. The new tests use synthetic recordings, temporary playlist stores and a scripted helper. Never route a damaged fixture to an output device.
 
-- **DST** — \`tests/fixtures/stereo-predictor.dst\` and \`stereo-predictor-2.dst\` each contain one compressed stereo DSD64 frame. They were produced with a separate integer interval encoder. The predictor has one coefficient of −1, the channels share a table with two equal probabilities, and the initial coded bit is one. For one-based sample number *n*, each channel's original bit is the parity of *n − floor(n / period)*. The Rust test calculates that value directly for every bit. The two files exercise five and eleven trailing lookahead bits. The one-sector audio test in \`src/sequence.rs\` checks a full packet, a two-byte prefix and a packet missing its final byte.
+- **DST** — The three files in the table each contain one compressed stereo DSD64 frame from a separate integer interval encoder. The predictor has one coefficient of −1, the channels share a table with two equal probabilities, and the initial coded bit is one. For one-based sample number *n*, each channel's original bit is the parity of *n − floor(n / period)*. The Rust test calculates that value directly for every bit. The fixtures exercise five, eleven and seventeen trailing lookahead bits respectively. The last fixture uses the shortest whole-byte prefix whose zero extension falls inside the final coding interval. Test short headers, an out-of-range seed, half packets and removal of the last one, two or three bytes. The one-sector ISO tests in `src/sequence.rs` check that damaged packets yield no payload and verify both channels after a 32-sample seek and across a gapless join at both 16- and 32-bit carrier widths.
 - **DSF** — Missing planes at the declared data end, ID3 offset, declared file end and physical EOF must fail before copying a block. Seek to a 77-sample tail in both bit orders and distinguish omitted padding from a missing byte.
 - **FLAC** — Mutate only STREAMINFO on the existing ramps. The decoder must preserve any valid prefix and publish none of the conflicting block. Generated CRC-valid left/side frames also check signed extrema, inherited and explicit sample rates and reconstructed samples beyond source precision.
 - **Queue** — The Swift checks force a write failure, reject a deletion and a subsequent play request, then permit a retry. Inspect the persisted link before validation, the full queue command, the start index, the selected occurrence and a stale relaunch with duplicate paths.
@@ -144,11 +161,16 @@ Run the commands above in an isolated checkout to keep the accepted app in place
 | --- | ---: | ---: | ---: | ---: |
 | \`stereo-predictor.dst\` | 1,009 | 2,017 | 1/256 | 114 |
 | \`stereo-predictor-2.dst\` | 137 | 331 | 3/256 | 474 |
+| `stereo-termination.dst` | 72 | 167 | 12/256 | 1,052 |
 
-As an independent fixture check, decode each compressed packet with FFmpeg's DST decoder and decode the byte-interleaved MSB-first original with its DSD decoder. Compare the resulting stereo float samples in the same order. This comparison was performed offline during fixture creation. The permanent tests require no FFmpeg installation and compare the Rust decoder's DSD bits directly.
+As an independent fixture check, decode each compressed packet with FFmpeg's DST decoder and decode the byte-interleaved MSB-first original with its DSD decoder. Compare the resulting stereo float samples in the same order. The two original predictor fixtures received this offline comparison. The permanent tests require no FFmpeg installation and compare the Rust decoder's DSD bits directly.
 
-## Native startup and failure reporting in 0.1.4
+**SACD playback check.** With the DC-Elite selected, start track 1 of the Czech Music ISO and allow playback to advance to track 2. Also start track 2 directly, seek back to the beginning and pause and resume. Check both tracks beyond the first ten seconds, including disc frames 153 and 67,635. Confirm stereo DSD64 via DoP at 176,400 Hz, uninterrupted playback, correct track positions and no new DST errors. Keep this hardware check separate from the offline per-channel comparison with the DSFs.
 
-Run the full suites above. For focused coverage use `cargo test --locked --offline offline_deadline` with the same target directory. The in-memory interface exercises the real startup path without opening a DAC. A simulated 12.048 ms delay advances frame 53,505,660 to 53,505,672 before the first write. Expect all 32 output requests to start at 53,505,682 and successive four-frame offsets. Verify failed clock reads, feedback rejection and operation without feedback as well.
+## Native startup and failure reporting
+
+Run the full suites above. For focused coverage use `cargo test --locked --offline offline_deadline` with the same target directory. The in-memory interface exercises the real startup path without opening a DAC. A simulated 12.048 ms delay advances frame 53,505,660 to 53,505,672 before the first write. Expect all 64 output requests to start at 53,505,682 and successive four-frame offsets. Verify failed clock reads, feedback rejection and operation without feedback as well.
+
+The December 28 replay uses the last 22 write return times relative to the rejected frame, anchored to the bus sample taken just after the error. It models evaluation at write return. At both carrier rates expect −4.993 ms with the historical 32 slots and +123.007 ms with 64 slots, then consecutive catch-up and no reader underrun. Adding 128 ms to the last delay must still stop the stream. These are simulated margins. The model does not run IOKit or reproduce thread scheduling.
 
 On hardware, use ordinary recordings. Confirm ten explicit Stop and Play cycles on DC-Elite native DSD512 and RU7 native DSD256, including a start after the display wakes. Confirm actual progress, a natural compatible transition and device return on Stop. Check DC-Elite DoP256 separately. Record elapsed listening time for long native runs. If a stream fails, inspect the latest local playback report for the timing header. Track startup and mid-playback interruptions separately.

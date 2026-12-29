@@ -49,9 +49,9 @@ enum Command {
         /// Leave the device shared with other apps instead of claiming it exclusively
         #[arg(long)]
         shared: bool,
-        /// Size of the queue between the reader and the audio callback
-        #[arg(long, default_value_t = 500, value_parser = clap::value_parser!(u32).range(20..=10000))]
-        buffer_ms: u32,
+        /// Reader queue in ms (default 1500 for native DSD, 500 for DoP and PCM)
+        #[arg(long, value_parser = clap::value_parser!(u32).range(20..=10000))]
+        buffer_ms: Option<u32>,
         /// Override the device IO buffer size, in frames
         #[arg(long)]
         buffer_frames: Option<u32>,
@@ -66,9 +66,9 @@ enum Command {
         /// Leave the device shared with other apps instead of claiming it exclusively
         #[arg(long)]
         shared: bool,
-        /// Size of the queue between the reader and the audio callback
-        #[arg(long, default_value_t = 500, value_parser = clap::value_parser!(u32).range(20..=10000))]
-        buffer_ms: u32,
+        /// Reader queue in ms (default 1500 for native DSD, 500 for DoP and PCM)
+        #[arg(long, value_parser = clap::value_parser!(u32).range(20..=10000))]
+        buffer_ms: Option<u32>,
         /// Override the device IO buffer size, in frames
         #[arg(long)]
         buffer_frames: Option<u32>,
@@ -131,6 +131,7 @@ fn run(command: Command) -> Result<()> {
             buffer_frames,
         } => {
             let options = PlayOptions {
+                dop_only: false,
                 exclusive: !shared,
                 buffer_ms,
                 buffer_frames,
@@ -145,6 +146,7 @@ fn run(command: Command) -> Result<()> {
             buffer_frames,
         } => {
             let options = PlayOptions {
+                dop_only: false,
                 exclusive: !shared,
                 buffer_ms,
                 buffer_frames,

@@ -18,7 +18,6 @@ struct Row {
     pending: u32,
 }
 
-#[derive(Default)]
 pub(crate) struct Trace {
     rows: Vec<Row>,
     total: u64,
@@ -27,6 +26,22 @@ pub(crate) struct Trace {
     rate: u64,
     anchor: u64,
     unix_us: u128,
+}
+
+// The empty replacement used at teardown must not allocate. Arrays longer
+// than 32 elements cannot derive Default on the supported toolchain.
+impl Default for Trace {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            total: 0,
+            frames: [0; super::stream::NUM_SLOTS],
+            pending: 0,
+            rate: 0,
+            anchor: 0,
+            unix_us: 0,
+        }
+    }
 }
 
 fn ticks(at: sys::AbsoluteTime) -> u64 {

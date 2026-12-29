@@ -525,6 +525,40 @@ struct PlaylistChecks {
         await linked.shutdown()
     }
 
+    @MainActor private static func checkNativePreference(in folder: URL, spy: URL, log: URL,
+                                                        saved: SavedPlaylists) async throws {
+        let store = folder.appendingPathComponent("native-preference.json")
+        try saved.save(to: store)
+        let initial = Player(backend: Backend(executable: spy), storeURL: store)
+        await initial.start()
+        precondition(initial.allowNativeDSD && tryRead(store).playback?.allowNativeDSD == nil)
+        let before = try Data(contentsOf: log)
+        initial.setNativeDSD(false)
+        let after = try Data(contentsOf: log)
+        precondition(before == after && tryRead(store).playback?.allowNativeDSD == false)
+        await initial.shutdown()
+
+        let player = Player(backend: Backend(executable: spy), storeURL: store)
+        await player.start()
+        precondition(!player.allowNativeDSD && player.canResume)
+        func settle() async throws {
+            for _ in 0..<200 where player.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+            precondition(!player.busy)
+        }
+        player.resumeSaved()
+        try await settle()
+        let commands = try String(contentsOf: log, encoding: .utf8)
+        precondition(commands.contains("START\tTest Output\t0\t27.25\tdop-only\n"))
+        precondition(player.transport.active && player.transport.carrier == "DoP")
+        player.setNativeDSD(true)
+        precondition(!player.allowNativeDSD)
+        player.command(["STOP"])
+        try await settle()
+        player.setNativeDSD(true)
+        precondition(player.allowNativeDSD && tryRead(store).playback?.allowNativeDSD == true)
+        await player.shutdown()
+    }
+
     @MainActor private static func checkRejectedQueue(in folder: URL, spy: URL, log: URL,
                                                        saved: SavedPlaylists) async throws {
         let store = folder.appendingPathComponent("rejection.json")
@@ -815,11 +849,16 @@ struct PlaylistChecks {
                 else printf 'BYE\n'; fi
                 break ;;
                 START_STATUS*) if test -e "$(dirname "$0")/pending"; then printf 'PENDING\n'; continue; fi
+                    if test "$dop_only" = yes; then
+                        printf 'STATUS\tplaying\t0\t27.25\t120\tDSD256\tTest Output\tDoP\t705600\t\tinteger\t\n'
+                        continue
+                    fi
                     if test -n "$last_error"; then
                         printf 'STATUS\tstopped\t0\t0\t0\t\t\t\t0\t%s\t\t\n' "$last_error"
                         continue
                     fi
                     printf 'STATUS\tplaying\t0\t27.25\t120\tDSD256\tTest Output\tnative DSD\t352800\t\tinteger\t\n' ;;
+                START*dop-only) dop_only=yes; printf 'PENDING\n' ;;
                 START*built-in*) last_error='Encore: no attached USB DAC'; printf 'PENDING\n' ;;
                 START*) last_error=''; printf 'PENDING\n' ;;
                 PAUSE*) printf 'STATUS\tpaused\t0\t27.25\t120\tDSD256\tTest Output\tnative DSD\t352800\t\tinteger\t\n' ;;
@@ -854,6 +893,8 @@ struct PlaylistChecks {
         try await checkReplies(in: folder, spy: spy, saved: saved)
         try FileManager.default.removeItem(at: log)
         try await checkAlbumMove(in: folder, spy: spy, log: log, saved: saved)
+        try FileManager.default.removeItem(at: log)
+        try await checkNativePreference(in: folder, spy: spy, log: log, saved: saved)
         try FileManager.default.removeItem(at: log)
         try await checkRejectedQueue(in: folder, spy: spy, log: log, saved: saved)
         try FileManager.default.removeItem(at: log)
