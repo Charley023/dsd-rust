@@ -1,5 +1,11 @@
 # Development status
 
+## Repository rename · December 29, 2026
+
+[Charley023/rust-in-peace](https://github.com/Charley023/rust-in-peace) now opens on `main`, the former `macos-gui` branch. The branch pointed to the published 0.1.7 commit at the time of the rename. The original `dev` branch, release tags, upstream credits, MIT license and `dsd-rust` executable remain unchanged. Older notes use the branch name that applied at the time.
+
+The README now uses the new download and clone URLs. Existing clones tracking `macos-gui` need to fetch and track `origin/main`. Preserve local work and check for divergent history before merging. This documentation update changes no application code or release assets.
+
 ## Release 0.1.7 · December 29, 2026 · build 13
 
 **Physical acceptance.** The owner reported a passing physical test and approved build 13 for GitHub. The report did not specify the recording format, DAC, transport or individual scenarios. Earlier test entries describe their respective builds. See the [release notes and installer checksum](releases/0.1.7.md).

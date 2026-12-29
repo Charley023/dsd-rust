@@ -12,7 +12,7 @@ and shares its playback engine with the command-line and terminal interfaces.
 
 ## macOS desktop player
 
-**[Download Rust in Peace 0.1.7 for Apple silicon](https://github.com/Charley023/dsd-rust/releases/download/v0.1.7/Rust-in-Peace-0.1.7-build13-arm64.dmg)**
+**[Download Rust in Peace 0.1.7 for Apple silicon](https://github.com/Charley023/rust-in-peace/releases/download/v0.1.7/Rust-in-Peace-0.1.7-build13-arm64.dmg)**
 
 Rust in Peace 0.1.7 · Build 13 · macOS 13 or later · 2.1 MiB · [Release notes](docs/releases/0.1.7.md)
 
@@ -182,13 +182,13 @@ and waking the Mac leaves it stopped.
 
 ## Build from source
 
-The desktop app lives on the **`macos-gui` branch**. To build it, use a Mac with
-Xcode, the macOS SDK, and a current stable Rust toolchain with Cargo.
+To build the desktop app from `main`, use a Mac with Xcode, the macOS SDK,
+and a current stable Rust toolchain with Cargo.
 The app targets macOS 13 or later and builds for the architecture of your Mac.
 
 ```sh
-git clone --branch macos-gui https://github.com/Charley023/dsd-rust.git
-cd dsd-rust
+git clone https://github.com/Charley023/rust-in-peace.git
+cd rust-in-peace
 ./macos/build.sh
 open "target/gui-build/Rust in Peace.app"
 ```
