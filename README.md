@@ -248,6 +248,16 @@ covers the upstream terminal controls and audio design.
 - [Development status](docs/DEVELOPMENT_STATUS.md) records build checks, DAC observations, and known issues.
 - [The Analogue Within](docs/BRANDING.md) tells the story behind the name and artwork.
 
+## Development
+
+Rust in Peace began with a classical music listener’s wish to play DSD albums
+on a Mac at their original rates, without gaps between movements.
+
+| Contributor | Role |
+| --- | --- |
+| [Charley023](https://github.com/Charley023) | Sets the product direction, defines the listening experience and visual identity, tests playback on physical DACs, and approves releases. |
+| [OpenAI Codex](https://openai.com/codex/) | Assists with software architecture, Rust and SwiftUI implementation, playback engineering, debugging, automated tests, and documentation. |
+
 ## Credits and license
 
 Rust in Peace started from [A.L.’s dsd-rust at `1701fd0`](https://github.com/xenide/dsd-rust/commit/1701fd01eddad49dfdc75bb3226f26e2476abf91).

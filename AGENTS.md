@@ -24,3 +24,15 @@ Keep FLAC, CUE, DFF and general PCM working and run their regression suites ever
 - Build with `./macos/build.sh`. Use `CARGO_TARGET_DIR=target/gui-build` for Rust tests and checks. Preserve the validated baseline executable at `target/release/dsd-rust`.
 - Run the targeted checks in [TESTING.md](docs/TESTING.md) after each increment. Record hardware observations separately from automated tests. Include the recording format, DAC, and transport when reporting playback results.
 - Record completed work, decisions, limitations, and handoff items in [DEVELOPMENT_STATUS.md](docs/DEVELOPMENT_STATUS.md). Create a local Git checkpoint. Publishing to GitHub requires the user's approval.
+
+## Commit attribution
+
+For work that Charley023 develops with Codex, keep Charley023 as the primary author. For local commits, use `Charley023 <62004198+Charley023@users.noreply.github.com>` for that work. When publishing through GitHub, use the authenticated Charley023 account.
+
+End each such commit message, including messages sent through GitHub tools, with the following trailer exactly once. Leave a blank line before the trailer block and preserve any other contributors’ trailers.
+
+```text
+Co-authored-by: Codex <noreply@openai.com>
+```
+
+Preserve the authorship of upstream and third-party contributions. Do not rewrite published history to add attribution.

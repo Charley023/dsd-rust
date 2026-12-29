@@ -1,5 +1,11 @@
 # Development status
 
+## Development credits · December 29, 2026
+
+The [README](../README.md#development) describes Charley023’s role in design, hardware testing and release decisions, and Codex’s role in engineering and documentation. [Commit attribution](../AGENTS.md#commit-attribution) records the convention for future joint work. The original upstream credits, MIT license and published history remain intact. GitHub controls how co-authors appear in its contributor lists.
+
+Formatting, documented Clippy, 259 unit and 5 integration tests in each Rust profile, and Swift checks with the build 13 helper passed. No playback, application or installer changes.
+
 ## README refresh · December 29, 2026
 
 The [README](../README.md) now leads with DSF and SACD album playback, explains DoP selection and experimental USB access, and summarizes the 0.1.7 buffering, diagnostics and DST changes. The DAC table describes stereo DSF listening examples across development builds. It makes no new hardware claims for build 13.
