@@ -16,6 +16,13 @@ shasum -a 256 target/release/dsd-rust
 
 The existing SACD DST decoder triggers `clippy::needless_range_loop` in a strict run on Rust 1.100. Compare the baseline executable hash with the value in [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md). Use the GUI build's bundled helper when checking new behavior.
 
+## Metadata editing
+
+1. Use disposable copies and keep a separate backup. With playback stopped, select a DSF, click the pencil next to Recording details and cancel a draft. Confirm the file is unchanged. Repeat while paused and check that editing is disabled.
+2. Save a Unicode title, arranger, track number and JPEG or PNG front cover on a test copy. Inspect the result in another reader and compare the audio chunk with the original. Confirm the existing playlist, another playlist containing the same track, and a detached queue all show the edit. Check Finder tags and permissions on the target volume.
+3. Change only album-level fields on a multi-file album. Check the confirmation count, per-file progress and remaining track-specific values. Test a stale source and insufficient space using a disposable volume. Each completed file stays saved if the batch stops.
+4. Edit one track on an SACD image. Refresh, restart, reimport, then restore the original metadata. Check another track and the source image for changes. Verify no DAC claim during editing. Record any later listening test separately with format, DAC and transport.
+
 ## Phase 4 acceptance
 
 The automated Swift checks use a real idle helper, temporary stores and scripted playback snapshots. They cover the inspector request sequence, metadata across a simulated join, DSD and PCM displays, stale remote actions, Finder imports, sleep token lifetime, Stop and failure cleanup. The standalone script checks signature, resources, system-only dependencies and an idle helper round trip. It does not open the GUI or play audio.

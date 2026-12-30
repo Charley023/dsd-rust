@@ -1,5 +1,15 @@
 # Development status
 
+## Metadata editing · December 30, 2026 · 0.1.8 build 14 local candidate
+
+The pencil beside Recording details opens a scrollable dark editor while playback is stopped. It offers classical credits, work and movement, publication fields, existing custom text, and direct DSF front cover replacement or removal. File information and unsupported frames are read-only. Shared fields can be applied to the distinct files or image tracks in the current album group. Changing the album or album artist on just one DSF can change its grouping.
+
+DSF saves require confirmation and space for a temporary copy on the source volume. The writer validates boundaries, preserves untouched frames, verifies the generated tag and compares every audio byte before replacing the original. It accepts tagless files and plain ID3v2.3 or v2.4 tags up to 8 MiB. Flagged, malformed and linked files are rejected. Repeated or multi-value fields are locked. There is no retained backup or album-wide rollback. SACD edits are stored in the playlist JSON by path and source track, survive refresh and reimport, and can be reset from the mounted image. Moving the image changes that identity. FLAC, CUE and DFF remain read-only.
+
+Formatting and documented Clippy passed. Debug and release each passed 264 unit and 5 integration tests, including FLAC, CUE, DFF, PCM, payload and DoP marker checks. Swift checks with the bundled helper passed, including a two-file DSF edit, queue and playlist copies, artwork, stale saves and local ISO changes using a synthetic playlist entry. A separate comparison verified the header, exact frames and unchanged 8 MiB data payload of a synthetic stereo DSD256 DSF. Rendered the editor in an isolated offscreen window. Standalone and strict codesign checks passed. Baseline CLI checksum unchanged.
+
+No personal music, DAC playback, installed app, installer or GitHub changes. Test with disposable copies on the external drive and a real SACD image before release. See [metadata checks](TESTING.md#metadata-editing).
+
 ## Development credits · December 29, 2026
 
 The [README](../README.md#development) describes Charley023’s role in design, hardware testing and release decisions, and Codex’s role in engineering and documentation. [Commit attribution](../AGENTS.md#commit-attribution) records the convention for future joint work. The original upstream credits, MIT license and published history remain intact. GitHub controls how co-authors appear in its contributor lists.

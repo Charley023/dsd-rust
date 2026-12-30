@@ -481,7 +481,7 @@ struct PlayerWindow: View {
                             ArtworkView(recording: recording, backend: player.backend) { id, image in
                                 player.onArtwork?(id, image)
                             }
-                                .id(recording.id).frame(width: cover, height: cover)
+                                .id("\(recording.id)-\(player.tagRevision)").frame(width: cover, height: cover)
                             VStack(alignment: .leading, spacing: 9) {
                                 CaptionLabel(active ? "Now playing" : "Selected recording")
                                 Text(recording.title).font(area.size.width < 550 ? .title2.weight(.semibold) : Finish.title)
@@ -512,11 +512,8 @@ struct PlayerWindow: View {
                                 .foregroundStyle(.orange)
                             }
                         }
-                        if let fields = recording.metadata?.details, !fields.isEmpty {
-                            Finish.rule
-                            CaptionLabel("Recording details")
-                            RecordingFields(rows: fields)
-                        }
+                        Finish.rule
+                        RecordingDetails(player: player, track: recording).id(recording.id)
                     } else {
                         VStack(spacing: 12) {
                             Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 128, height: 128).accessibilityHidden(true)

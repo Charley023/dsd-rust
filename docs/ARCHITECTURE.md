@@ -11,6 +11,8 @@ The native SwiftUI app bundles a single long-lived Rust helper. SwiftUI manages 
 | `DEVICES` / `OUTPUTS` | List Core Audio outputs by UID and name. `OUTPUTS` also returns the default output UID, or an empty field while unavailable. Both queries are passive. |
 | `IMPORT_MEDIA` / `DETAILS_MEDIA` | Import tracks or refresh exact track references. Each `MEDIA_DETAIL` record has 20 fields including media type, source rate and optional duration in seconds. |
 | `MEDIA_INFO` | Read the container, source rate and duration for a single path and track number. Older clients can still use `IMPORT_DETAIL`, `DETAILS` and `MEDIA_RATE` without the new field. |
+| `DSF_TAGS` / `FILE_INFO` | Interruptible reads of a DSF revision and tag triples (name, value, lock), or source channels and file size. |
+| `SAVE_DSF` | Stopped-only write with path, expected revision and changed key/value pairs. Runs in the FIFO dispatcher so cancellation cannot leave a detached writer. |
 | `SOURCE` | Resolve the playlist entry to its media file for Finder, following the FILE reference of a cue track. |
 | `ARTWORK` | Read the selected recording's embedded cover on demand and return hex-encoded bytes and the path of the underlying audio file for a cue entry. |
 | `QUEUE` | Replace the ordered queue. Each entry contains its path, optional source track number, and optional index of a surviving occurrence in the previous queue. |
@@ -87,6 +89,10 @@ After the USB event source is removed, a failed stream transfers its history to 
 In `USB-Timing v1`, convert host tick differences with the recorded timebase. A callback row carries the completed slot, original start frame and optional final-packet timestamp. Zero means unavailable. Verify clock alignment before comparing device and host timestamps. Output pending counts accepted writes whose completions have yet to be processed. Prepare reports available bytes, fill reports audio frames copied and each write attempt has separate entry and result rows. Feedback rows include cumulative accepted feedback updates. Bus samples include status, frame number and raw timestamp.
 
 ## Metadata and album artwork
+
+The DSF editor validates the source independently of the tolerant playback reader. It retains unedited ID3 frame bytes, builds the new tag, streams a sibling temporary file, copies filesystem metadata and syncs it. The helper reopens the data through the DSF reader, compares every byte between the header and tag against the source, and checks file identity, size and timestamps before rename. The check is optimistic and cannot exclude concurrent writes by other applications. Saves commit per file. A confirmed replacement followed by a playlist save failure requires a refresh.
+
+Swift preserves occurrence IDs and playback addresses when updating every playlist and queue copy. SACD overrides use the source path and original track number, separate from editable display numbers. Refresh and import overlay the stored changes. Reset reads the original through DETAILS_MEDIA. No playback command is required to apply an edit.
 
 Rust reads DSF ID3, DSDIFF DIIN and ID3, FLAC Vorbis comments, cue-sheet text, and the SACD table of contents. It carries album artist, composer, conductor, ensemble or orchestra, soloist, work, movement and movement number, disc and track numbers, date, and genre when the source supplies them. Cue entries take their sheet's metadata and fill missing fields from the referenced file. SACD metadata is limited to the available disc and track fields.
 

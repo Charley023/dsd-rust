@@ -1,3 +1,4 @@
+pub(crate) mod edit;
 use std::io::{Read, Seek, SeekFrom};
 
 use anyhow::{Result, bail, ensure};

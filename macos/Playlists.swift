@@ -9,6 +9,7 @@ struct Recording: Identifiable, Codable {
     let album: String
     var metadata: ClassicalMetadata?
     var media: MediaInfo?
+    var extraTags: TagValues?
     var sourceURL: URL { URL(fileURLWithPath: path) }
 
     func copyForQueue() -> Self {
@@ -284,6 +285,7 @@ struct SavedPlaylists: Codable {
     var lists: [Playlist]
     var selected: UUID
     var playback: PlaybackMemory?
+    var discEdits: [String: TagValues]?
 
     init() {
         let first = Playlist(name: "My Playlist")

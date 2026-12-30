@@ -53,6 +53,7 @@ struct PlaylistChecks {
         number(UInt64(24576 + 12))
         dsf.append(Data(repeating: 0x69, count: 24576))
         try dsf.write(to: side)
+        try await checkMetadata(in: folder, helper: helper, dsf: dsf)
         let cue = folder.appendingPathComponent("楽章.cue")
         try """
         FILE "100% side.dsf" WAVE
@@ -388,6 +389,68 @@ struct PlaylistChecks {
         stream.warning = volume
         player.transport = stream
         precondition(player.visibleUnderrun == nil && player.transport.warnings.other == volume)
+    }
+
+    @MainActor private static func checkMetadata(in folder: URL, helper: URL, dsf: Data) async throws {
+        let store = folder.appendingPathComponent("tag-test.json")
+        let one = folder.appendingPathComponent("tag1.dsf")
+        let two = folder.appendingPathComponent("tag2.dsf")
+        let image = folder.appendingPathComponent("disc.iso")
+        let isoBytes = Data("An image which must stay untouched".utf8)
+        try isoBytes.write(to: image)
+        try dsf.write(to: one)
+        try dsf.write(to: two)
+        let first = Recording(path: one.path, trackNumber: "", title: "One", artist: "", album: "")
+        let second = Recording(path: two.path, trackNumber: "", title: "Two", artist: "", album: "")
+        let disc1 = Recording(path: image.path, trackNumber: "1", title: "Allegro", artist: "", album: "Suite")
+        let disc2 = Recording(path: image.path, trackNumber: "2", title: "Adagio", artist: "", album: "Suite")
+        var saved = SavedPlaylists()
+        saved.lists[0].tracks = [first, second, disc1, disc2]
+        saved.lists.append(Playlist(name: "Copy", tracks: [first.copyForQueue(), disc1.copyForQueue()]))
+        saved.playback = PlaybackMemory(selection: first.id, queue: [first.copyForQueue(), disc1.copyForQueue()])
+        try saved.save(to: store)
+        let player = Player(backend: Backend(executable: helper), storeURL: store)
+        await player.start()
+        let info = try await player.backend.request(["FILE_INFO", one.path, ""])
+        precondition(info == ["FILE_INFO", "2", String(dsf.count)])
+        let original = try await TagSnapshot.read(first, backend: player.backend)
+        let ids = player.queued.map(\.id)
+        try await player.saveTags(first, snapshot: original, edits: ["Composer": "Schubert", "Album": "歌集"], album: true)
+        precondition(player.recordings.prefix(2).allSatisfy { $0.album == "歌集" && $0.metadata?.composer == "Schubert" })
+        precondition(player.saved.lists[1].tracks.first?.album == "歌集")
+        precondition(player.queued.first?.album == "歌集" && player.queued.map(\.id) == ids)
+        do {
+            try await player.saveTags(first, snapshot: original, edits: ["Title": "Stale"])
+            preconditionFailure("A stale tag editor overwrote a newer save")
+        } catch { precondition(error.localizedDescription.contains("changed")) }
+        let edited = try await TagSnapshot.read(first, backend: player.backend)
+        let cover = folder.appendingPathComponent("test-cover.png")
+        let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")!
+        try png.write(to: cover)
+        try await player.saveTags(first, snapshot: edited, edits: [
+            "Title": "Lob der Thränen", "Arranger": "Mertz", "Comments": "100%\tA\nB", "Front cover": cover.path])
+        let result = try await TagSnapshot.read(first, backend: player.backend)
+        precondition(result.values["Title"] == "Lob der Thränen" && result.values["Comments"] == "100%\tA\nB")
+        precondition(result.values["Arranger"] == "Mertz" && result.values["Front cover"] != nil)
+        let art = try await player.backend.request(["ARTWORK", first.path, ""])
+        precondition(art.last == png.map { String(format: "%02x", $0) }.joined())
+        for file in [one, two] {
+            let updated = try Data(contentsOf: file)
+            precondition(updated[28..<dsf.count] == dsf[28...])
+        }
+        let local = try await TagSnapshot.read(disc1, backend: player.backend)
+        try await player.saveTags(disc1, snapshot: local, edits: ["Title": "I", "Track": "9", "Arranger": "Test"])
+        precondition(player.recordings[2].trackNumber == "1" && player.recordings[2].trackIndex == 9)
+        precondition(player.recordings[3].title == "Adagio" && player.queued[1].title == "I")
+        precondition(!player.transport.active && !player.busy)
+        await player.shutdown()
+        let reloaded = try SavedPlaylists.read(from: store)
+        precondition(reloaded.withLocalEdits(disc1).extraTags?["Arranger"] == "Test")
+        precondition(reloaded.withLocalEdits(disc2).title == "Adagio")
+        precondition(reloaded.lists[1].tracks[1].title == "I" && reloaded.playback?.queue[1].title == "I")
+        let unchanged = try Data(contentsOf: image)
+        precondition(unchanged == isoBytes)
+        print("Metadata editing, DSF audio, embedded artwork, stale saves, album, queue and local ISO checks passed")
     }
 
     private static func checkOutputNames() {

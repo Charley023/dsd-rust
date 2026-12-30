@@ -334,7 +334,7 @@ fn collect_frames(
     picture
 }
 
-fn split_encoded(encoding: u8, text: &[u8]) -> Option<(&[u8], &[u8])> {
+pub(super) fn split_encoded(encoding: u8, text: &[u8]) -> Option<(&[u8], &[u8])> {
     let width = if matches!(encoding, 1 | 2) { 2 } else { 1 };
     let end = text
         .chunks_exact(width)
@@ -343,7 +343,7 @@ fn split_encoded(encoding: u8, text: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((&text[..end], &text[end + width..]))
 }
 
-fn id3_picture(version: u8, frame: &[u8]) -> Option<(u8, &[u8])> {
+pub(super) fn id3_picture(version: u8, frame: &[u8]) -> Option<(u8, &[u8])> {
     let (&encoding, rest) = frame.split_first()?;
     let (mime, rest) = if version == 2 {
         rest.split_at_checked(3)?
@@ -358,7 +358,7 @@ fn id3_picture(version: u8, frame: &[u8]) -> Option<(u8, &[u8])> {
     (!bytes.is_empty()).then_some((kind, bytes))
 }
 
-fn frame_size(version: u8, bytes: &[u8]) -> usize {
+pub(super) fn frame_size(version: u8, bytes: &[u8]) -> usize {
     match version {
         2 => usize::from(bytes[0]) << 16 | usize::from(bytes[1]) << 8 | usize::from(bytes[2]),
         3 => u32::from_be_bytes(bytes.try_into().expect("4 bytes")) as usize,

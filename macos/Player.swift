@@ -85,6 +85,7 @@ final class Player: ObservableObject {
     }
 
     @Published private(set) var saved = SavedPlaylists()
+    @Published private(set) var tagRevision = 0
     var recordings: [Recording] { saved.current.tracks }
     @Published private(set) var queuedList: UUID?
     private(set) var queued: [Recording] = []
@@ -494,15 +495,16 @@ final class Player: ObservableObject {
         try await replaceTracks(AlbumGroup.importing(additions, into: recordings))
     }
 
-    private func decodeRecordings(_ fields: [String]) throws -> [Recording] {
+    private func decodeRecordings(_ fields: [String], applyingEdits: Bool = true) throws -> [Recording] {
         let width = 20
         guard fields.first == "MEDIA_DETAIL", (fields.count - 1).isMultiple(of: width) else { throw invalidReply }
         return stride(from: 1, to: fields.count, by: width).map {
-            Recording(path: fields[$0], trackNumber: fields[$0 + 1], title: fields[$0 + 2],
+            let raw = Recording(path: fields[$0], trackNumber: fields[$0 + 1], title: fields[$0 + 2],
                       artist: fields[$0 + 3], album: fields[$0 + 4],
                       metadata: ClassicalMetadata(fields[($0 + 5)..<($0 + 17)]),
                       media: MediaInfo(fileType: fields[$0 + 17], rate: fields[$0 + 18],
                                        duration: fields[$0 + 19]))
+            return applyingEdits ? saved.withLocalEdits(raw) : raw
         }
     }
 
@@ -1006,6 +1008,101 @@ final class Player: ObservableObject {
             lastFailure = error
         } else if transport.active || wasActive {
             lastFailure = nil
+        }
+    }
+}
+
+extension Player {
+    func editTargets(_ track: Recording) -> [Recording] {
+        let group = albums.first { $0.ids.contains(track.id) }?.tracks ?? [track]
+        var seen = Set<String>()
+        return group.filter {
+            $0.canEditTags && $0.isDiscImage == track.isDiscImage && seen.insert($0.tagIdentity).inserted
+        }
+    }
+
+    private func commitTags(_ updated: [String: Recording], to next: SavedPlaylists) throws {
+        func replace(_ item: Recording) -> Recording {
+            guard var replacement = updated[item.tagIdentity] else { return item }
+            replacement.id = item.id
+            return replacement
+        }
+        var snapshot = next
+        for i in snapshot.lists.indices {
+            snapshot.lists[i].tracks = snapshot.lists[i].tracks.map(replace)
+        }
+        let previous = queued
+        queued = queued.map(replace)
+        do {
+            try commit(snapshot, selectFirstIfEmpty: false)
+            tagRevision += 1
+        } catch {
+            queued = previous
+            throw error
+        }
+    }
+
+    func saveTags(_ track: Recording, snapshot: TagSnapshot, edits: TagValues, album: Bool = false,
+                  reset: Bool = false, progress: (Int, Int) -> Void = { _, _ in }) async throws {
+        guard ready, !busy, !transport.active, !starting, track.canEditTags else {
+            throw BridgeError.message("Stop playback and wait for other operations to finish.")
+        }
+        guard !album || (!reset && Set(edits.keys).isSubset(of: TagSnapshot.shared)),
+              reset ? track.isDiscImage : !edits.isEmpty else { throw invalidReply }
+        busy = true
+        defer { busy = false; drainFinderFiles() }
+        let targets = album ? editTargets(track) : [track]
+        if track.isDiscImage {
+            var next = saved
+            var updated = [String: Recording]()
+            for item in targets {
+                let key = item.tagIdentity
+                if reset {
+                    let raw = try await backend.request(["DETAILS_MEDIA", item.path, item.trackNumber])
+                    guard let original = try decodeRecordings(raw, applyingEdits: false).first,
+                          original.tagIdentity == key else { throw invalidReply }
+                    next.discEdits?[key] = nil
+                    updated[key] = original
+                } else {
+                    if next.discEdits == nil { next.discEdits = [:] }
+                    next.discEdits?[key, default: [:]].merge(edits) { _, new in new }
+                    updated[key] = item.applying(edits)
+                }
+            }
+            try commitTags(updated, to: next)
+            return
+        }
+
+        // Preflight the complete selection, then verify and replace one file at a time.
+        var pending = [(Recording, TagSnapshot)]()
+        for item in targets {
+            let current = try await TagSnapshot.read(item, backend: backend)
+            if item.tagIdentity == track.tagIdentity && current.stamp != snapshot.stamp {
+                throw BridgeError.message("The file changed. Reopen the editor before saving.")
+            }
+            guard current.locked.isDisjoint(with: edits.keys) else {
+                throw BridgeError.message("A field has multiple values in \(item.sourceURL.lastPathComponent). No files changed.")
+            }
+            pending.append((item, current))
+        }
+        let changes = edits.keys.sorted().flatMap { [$0, edits[$0]!] }
+        var completed = 0
+        do {
+            for (item, current) in pending {
+                guard ready else { throw CancellationError() }
+                progress(completed + 1, targets.count)
+                let reply = try await backend.request(["SAVE_DSF", item.path, current.stamp] + changes)
+                guard reply == ["DSF_SAVED"] else { throw invalidReply }
+                completed += 1
+                let raw = try await backend.request(["DETAILS_MEDIA", item.path, item.trackNumber])
+                guard let refreshed = try decodeRecordings(raw).first, refreshed.tagIdentity == item.tagIdentity else {
+                    throw invalidReply
+                }
+                try commitTags([item.tagIdentity: refreshed], to: saved)
+            }
+        } catch {
+            guard completed > 0 else { throw error }
+            throw BridgeError.message("Saved \(completed) of \(targets.count) files. Refresh playlist metadata before retrying. \(error.localizedDescription)")
         }
     }
 }

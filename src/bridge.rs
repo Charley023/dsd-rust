@@ -266,7 +266,7 @@ impl Bridge {
     fn dispatch(&mut self, fields: &[&str]) -> Result<Vec<String>> {
         match fields.first().copied().unwrap_or_default() {
             "OPEN" | "IMPORT" | "IMPORT_DETAIL" | "IMPORT_MEDIA" | "DETAILS" | "DETAILS_MEDIA"
-            | "MEDIA_INFO" | "MEDIA_RATE" | "SOURCE" | "ARTWORK" => {
+            | "MEDIA_INFO" | "MEDIA_RATE" | "SOURCE" | "ARTWORK" | "DSF_TAGS" | "FILE_INFO" => {
                 let owned = fields.iter().map(|x| x.to_string()).collect::<Vec<_>>();
                 let interrupt = Arc::clone(&self.interrupt);
                 let (result, tracks) = crate::player::prepare_reader(&self.interrupt, move || {
@@ -390,6 +390,24 @@ impl Bridge {
                         .context("file path is not UTF-8")?
                         .to_owned(),
                 ])
+            }
+            ["FILE_INFO", path, number] => {
+                let track = parse_track(path, number)?;
+                let source = reader::open(&track)?;
+                let bytes = reader::media_path(&track)?.metadata()?.len();
+                Ok(vec![
+                    "FILE_INFO".into(),
+                    source.format().channels().to_string(),
+                    bytes.to_string(),
+                ])
+            }
+            ["DSF_TAGS", path] => reader::dsf::edit::inspect(Path::new(path)),
+            ["SAVE_DSF", path, stamp, edits @ ..] => {
+                ensure!(
+                    self.pending.is_none() && self.latest_status().state == State::Stopped,
+                    "Stop playback before saving tags"
+                );
+                reader::dsf::edit::save(Path::new(path), stamp, edits, &self.interrupt)
             }
             ["ARTWORK", path, number] => {
                 let track = parse_track(path, number)?;
@@ -756,7 +774,7 @@ pub fn run() -> Result<()> {
                     interrupt.store(true, Ordering::Release);
                     interrupt = Arc::new(AtomicBool::new(false));
                 }
-                let token = if action == "ARTWORK" {
+                let token = if matches!(action, "ARTWORK" | "DSF_TAGS" | "FILE_INFO") {
                     &cover
                 } else {
                     &interrupt
@@ -809,6 +827,9 @@ pub fn run() -> Result<()> {
                     | "MEDIA_INFO"
                     | "SOURCE"
                     | "ARTWORK"
+                    | "FILE_INFO"
+                    | "DSF_TAGS"
+                    | "SAVE_DSF"
                     | "QUEUE"
                     | "NEXT"
             ) && let Err(handback) = bridge.shutdown()
