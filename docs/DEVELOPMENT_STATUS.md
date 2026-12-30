@@ -1,5 +1,13 @@
 # Development status
 
+## Recursive folder import · December 30, 2026 · 0.1.8 build 17 local candidate
+
+Dropping a folder or choosing Add folder now walks all nested directories once per selection. The playlist shows an import indicator. The importer skips dot-prefixed entries and avoids directory symlink loops. It sorts paths within each selected root, keeps the existing album and disc ordering, and suppresses repeated paths and logical tracks from overlapping inputs. Separate imports still allow deliberate duplicates. No library monitoring, automatic startup scan, playback or DAC changes. A failed or empty selection leaves the existing playlist intact.
+
+Debug and release each passed 267 Rust unit and 5 integration tests including shared format, payload and DoP marker checks. Formatting, documented Clippy, Swift, standalone lifecycle and strict signing passed. A simulated Finder drop exercised a parent folder without music at the top level, overlapping selections, Unicode paths, a damaged image and an empty folder. A separate run with the packaged helper imported all 201 synthetic stereo DSD128 DSFs once through 40 levels of nesting and stayed stopped. No physical DAC tests or personal recordings were used.
+
+The build 17 arm64 DMG passed checksum, decompression comparison, extracted file comparison, Applications link, strict signing and idle helper checks. SHA-256 `ac2b028b991b2a771296e00e2854b5072913709b28cc541e61be72b86ad182d2`. Baseline CLI unchanged. No installation or GitHub publication.
+
 ## Album editor navigation and artist cache · December 30, 2026 · 0.1.8 build 16 local candidate
 
 Previous and Next follow editable track occurrences in the current album section. The counter uses playlist order. The controls disable at the boundaries, including both on a single track. Moving with edits offers Save and move, Discard and move, or Keep editing. The editor rechecks boundaries after saving in case a changed grouping field split the album. Navigation is independent of the selected playlist row, playback and the broader artist batch feature.

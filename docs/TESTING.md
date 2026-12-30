@@ -16,6 +16,10 @@ shasum -a 256 target/release/dsd-rust
 
 The existing SACD DST decoder triggers `clippy::needless_range_loop` in a strict run on Rust 1.100. Compare the baseline executable hash with the value in [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md). Use the GUI build's bundled helper when checking new behavior.
 
+## Recursive folder import
+
+Drop a parent folder containing only subfolders, including a multi-disc album and a deep folder with DSF, SACD ISO, DFF, FLAC or CUE files. Repeat on an empty playlist with Add folder. Verify the same album ordering and track counts. Include the parent, child and a track together and verify a single occurrence of each logical track. Try a directory symlink loop, a hidden file, a damaged ISO and an empty tree. Confirm valid siblings survive, an empty selection leaves the playlist intact, and import ends without starting playback. Check the import indicator clears after success and failure.
+
 ## Metadata editing
 
 Open the first, middle and last editable tracks in an album with neighboring albums. Check disabled boundary buttons, the position counter and navigation in both directions. Test a one-track album, a reordered album and an SACD image. With unsaved edits try Keep editing, Discard and move, and Save and move on disposable tracks. Check that a failed save keeps the draft and a changed grouping never takes the editor across album headings. Verify that selection and playback stay independent. With a pre-build-15 playlist, expand a multi-artist DSF album while idle and check that playlist and queue credits refresh on visible tracks.

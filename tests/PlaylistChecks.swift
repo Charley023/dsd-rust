@@ -92,6 +92,35 @@ struct PlaylistChecks {
         await finder.shutdown()
         if !mixedFinder { print("Missing Finder source discarded the valid recording"); exit(1) }
 
+        // A parent containing only folders must work through the Finder drop path.
+        let tree = folder.appendingPathComponent("Collection", isDirectory: true)
+        let nested = tree.appendingPathComponent("作品/Disc 1/DSD", isDirectory: true)
+        let sibling = tree.appendingPathComponent("Other album", isDirectory: true)
+        for dir in [nested, sibling] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        let deep = nested.appendingPathComponent("01.DSF")
+        try dsf.write(to: deep)
+        try dsf.write(to: sibling.appendingPathComponent("02.dsf"))
+        try Data("notes".utf8).write(to: tree.appendingPathComponent("Notes.txt"))
+        try Data("broken".utf8).write(to: nested.appendingPathComponent("bad.iso"))
+        let drop = Player(backend: Backend(executable: helper), storeURL: folder.appendingPathComponent("tree.json"))
+        await drop.start()
+        let sources = [tree, nested, deep].map { NSItemProvider(object: $0 as NSURL) }
+        precondition(drop.acceptDrop(sources))
+        try await finish(drop)
+        precondition(drop.recordings.count == 2 && drop.albums.count == 2)
+        precondition(Set(drop.recordings.map { $0.sourceURL.lastPathComponent }) == ["01.DSF", "02.dsf"])
+        precondition(drop.queued.isEmpty && !drop.transport.active && !drop.importing)
+        let empty = tree.appendingPathComponent("Empty", isDirectory: true)
+        try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true)
+        let oldIDs = drop.recordings.map(\.id)
+        drop.add(paths: [empty.path])
+        for _ in 0..<200 where drop.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+        precondition(!drop.importing && drop.error.contains("No supported tracks") && drop.recordings.map(\.id) == oldIDs)
+        await drop.shutdown()
+        print("Nested folder drop, overlap, empty selection and silent import checks passed")
+
         let providers = [cue, single].map { NSItemProvider(object: $0 as NSURL) }
         precondition(model.acceptDrop(providers))
         try await finish(model)

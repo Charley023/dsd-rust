@@ -213,6 +213,7 @@ struct PlayerWindow: View {
             HStack(spacing: 12) {
                 Button { player.chooseMusic(folder: false) } label: { Label("Add files…", systemImage: "music.note") }
                 Button { player.chooseMusic(folder: true) } label: { Label("Add folder…", systemImage: "folder") }
+                    .help("Add supported recordings from the selected folders and all subfolders")
                 Spacer()
                 Picker(player.outputPending ? "Next output" : "Output", selection: Binding(get: { player.selectedDevice }, set: player.selectDevice)) {
                     Text("Choose a device").tag("")
@@ -374,11 +375,16 @@ struct PlayerWindow: View {
             HStack {
                 CaptionLabel("Playlist")
                 Spacer()
-                Text("\(albums.count) albums · \(player.recordings.count) tracks")
-                    .foregroundStyle(Finish.secondary).font(.caption).monospacedDigit()
+                if player.importing {
+                    ProgressView().controlSize(.small)
+                    Text("Importing recordings…").foregroundStyle(Finish.secondary).font(.caption)
+                } else {
+                    Text("\(albums.count) albums · \(player.recordings.count) tracks")
+                        .foregroundStyle(Finish.secondary).font(.caption).monospacedDigit()
+                }
             }.padding(.horizontal, Finish.inset).padding(.top, 5)
             if player.recordings.isEmpty {
-                Text("Drop files here to add tracks.").foregroundStyle(.secondary).padding(.horizontal)
+                Text("Drop files or folders here to add tracks.").foregroundStyle(.secondary).padding(.horizontal)
             }
             List(selection: Binding(get: { visible }, set: player.selectTracks)) {
                 ForEach(albums, id: \.headingID) { album in
@@ -519,7 +525,7 @@ struct PlayerWindow: View {
                         VStack(spacing: 12) {
                             Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 128, height: 128).accessibilityHidden(true)
                             Text("Open a recording").font(Finish.title)
-                            Text("Add audio files, a SACD image, or an album folder.").foregroundStyle(Finish.secondary)
+                            Text("Drop files or folders here. Subfolders are included.").foregroundStyle(Finish.secondary)
                         }.frame(maxWidth: .infinity, minHeight: max(210, area.size.height - 60))
                     }
                 }.padding(area.size.width < 550 ? 18 : 26).frame(maxWidth: .infinity, alignment: .leading)

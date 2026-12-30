@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io::{self, BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -61,10 +61,76 @@ fn skipped(error: anyhow::Error, first: &mut Option<anyhow::Error>) {
     first.get_or_insert(error);
 }
 
+// Walk only an explicitly selected tree. The work list keeps deep nesting off
+// the call stack and lets us close each directory before opening its children.
+fn folder_files(
+    root: PathBuf,
+    visited: &mut HashSet<PathBuf>,
+    interrupt: &AtomicBool,
+    failure: &mut Option<anyhow::Error>,
+) -> Result<Vec<PathBuf>> {
+    let mut pending = vec![root];
+    let mut files = Vec::new();
+    while let Some(dir) = pending.pop() {
+        crate::player::check_cancelled(interrupt)?;
+        if !visited.insert(dir.clone()) {
+            continue;
+        }
+        let entries = match dir
+            .read_dir()
+            .with_context(|| format!("opening {}", dir.display()))
+        {
+            Ok(entries) => entries,
+            Err(err) => {
+                skipped(err, failure);
+                continue;
+            }
+        };
+        for entry in entries {
+            crate::player::check_cancelled(interrupt)?;
+            let entry = match entry.with_context(|| format!("listing {}", dir.display())) {
+                Ok(entry) => entry,
+                Err(err) => {
+                    skipped(err, failure);
+                    continue;
+                }
+            };
+            if entry.file_name().as_encoded_bytes().starts_with(b".") {
+                continue;
+            }
+            let path = entry.path();
+            // file_type does not follow symlinks. Never descend into a linked
+            // directory, including a link back to an ancestor.
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => pending.push(path),
+                Ok(kind) if kind.is_file() && supported(&path) => files.push(path),
+                Ok(kind) if kind.is_symlink() && supported(&path) && path.is_file() => {
+                    match path.canonicalize() {
+                        Ok(target) if supported(&target) => files.push(target),
+                        Ok(_) => {}
+                        Err(err) => skipped(
+                            anyhow::Error::new(err).context(path.display().to_string()),
+                            failure,
+                        ),
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => skipped(
+                    anyhow::Error::new(err).context(path.display().to_string()),
+                    failure,
+                ),
+            }
+        }
+    }
+    files.sort_unstable();
+    Ok(files)
+}
+
 fn import(paths: &[&str], interrupt: &AtomicBool) -> Result<Vec<TrackRef>> {
     let mut failure = None;
     let mut tracks = Vec::new();
     let mut seen = HashSet::new();
+    let mut visited = HashSet::new();
     for path in paths {
         crate::player::check_cancelled(interrupt)?;
         let path = match Path::new(path)
@@ -72,50 +138,53 @@ fn import(paths: &[&str], interrupt: &AtomicBool) -> Result<Vec<TrackRef>> {
             .with_context(|| format!("opening {path}"))
         {
             Ok(file) => file,
-            Err(err) if dsd_file(Path::new(path)) => {
+            Err(err) => {
                 skipped(err, &mut failure);
                 continue;
             }
-            Err(err) => return Err(err),
         };
-        let mut files = Vec::new();
-        if path.is_dir() {
-            for entry in path.read_dir()? {
-                crate::player::check_cancelled(interrupt)?;
-                let file = entry?.path();
-                if file.is_file()
-                    && supported(&file)
-                    && !file
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .starts_with('.')
-                {
-                    files.push(file);
-                }
-            }
-            files.sort();
+        let folder = path.is_dir();
+        let files = if folder {
+            folder_files(path, &mut visited, interrupt, &mut failure)?
+        } else if path.is_file() && supported(&path) {
+            vec![path]
         } else {
-            ensure!(
-                supported(&path),
-                "unsupported audio file: {}",
-                path.display()
+            skipped(
+                anyhow::anyhow!("unsupported audio file: {}", path.display()),
+                &mut failure,
             );
-            files.push(path);
-        }
+            continue;
+        };
+        // tracks_of normally looks for companion CUEs by listing the parent
+        // directory for each recording. A folder import already has that list.
+        let cue_dirs: HashSet<_> = files
+            .iter()
+            .filter(|f| reader::cue::is_cue(f))
+            .filter_map(|f| f.parent().map(Path::to_owned))
+            .collect();
         for file in files {
             crate::player::check_cancelled(interrupt)?;
-            let found = match reader::tracks_of(&file)
-                .with_context(|| format!("reading {}", file.display()))
+            if !visited.insert(file.clone()) {
+                continue;
+            }
+            let result = if folder
+                && file.parent().is_some_and(|dir| visited.contains(dir))
+                && !reader::sacd::is_image(&file)
+                && !file.parent().is_some_and(|dir| cue_dirs.contains(dir))
             {
+                Ok(vec![TrackRef::file(file.clone())])
+            } else {
+                reader::tracks_of(&file)
+            };
+            let found = match result.with_context(|| format!("reading {}", file.display())) {
                 Ok(found) => found,
-                Err(err) if dsd_file(&file) => {
+                Err(err) => {
                     skipped(err, &mut failure);
                     continue;
                 }
-                Err(err) => return Err(err),
             };
             for track in found {
+                crate::player::check_cancelled(interrupt)?;
                 if seen.insert((track.path.clone(), track.number)) {
                     tracks.push(track);
                 }
@@ -129,7 +198,7 @@ fn import(paths: &[&str], interrupt: &AtomicBool) -> Result<Vec<TrackRef>> {
     }
     ensure!(
         !tracks.is_empty(),
-        "No supported tracks in this selection. Choose the folder containing the recordings."
+        "No supported tracks found. Choose files or folders containing DSF, DFF, FLAC, CUE or SACD ISO recordings."
     );
     Ok(tracks)
 }
@@ -999,6 +1068,49 @@ mod tests {
     }
 
     #[test]
+    fn nested_folder_import_retains_valid_recordings_and_disc_tracks() {
+        let dir = crate::test_dir::tempdir().unwrap();
+        let root = dir.path().join("Music");
+        let nested = root.join("作品/Disc 1/DSD");
+        std::fs::create_dir_all(&nested).unwrap();
+        let dsf = reader::dsf::tests::dsf_file(8, 64, 1);
+        std::fs::write(root.join("01.DSF"), &dsf).unwrap();
+        std::fs::write(nested.join("02.dSf"), &dsf).unwrap();
+        std::fs::write(nested.join("broken.dsf"), b"bad").unwrap();
+        std::fs::write(nested.join("bad.cue"), b"no tracks").unwrap();
+        std::fs::write(nested.join("bad.iso"), b"bad").unwrap();
+        std::fs::write(nested.join("cover.jpg"), b"").unwrap();
+        disc_fixture(&nested.join("03.ISO"));
+        let mut bridge = Bridge::default();
+        let reply = bridge
+            .request(&[
+                "IMPORT_MEDIA",
+                root.to_str().unwrap(),
+                nested.to_str().unwrap(),
+            ])
+            .unwrap();
+        let rows: Vec<_> = reply[1..]
+            .chunks_exact(20)
+            .map(|row| {
+                (
+                    Path::new(&row[0]).file_name().unwrap().to_str().unwrap(),
+                    row[1].as_str(),
+                    row[17].as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("01.DSF", "", "DSF"),
+                ("02.dSf", "", "DSF"),
+                ("03.ISO", "2", "SACD")
+            ]
+        );
+        assert!(bridge.tracks.is_empty() && bridge.engine.is_none());
+    }
+
+    #[test]
     fn import_validates_the_first_sacd_frame_without_losing_other_tracks() {
         let dir = crate::test_dir::tempdir().unwrap();
         let path = dir.path().join("disc.iso");
@@ -1098,15 +1210,71 @@ mod import_tests {
     use super::*;
 
     #[test]
+    fn folder_walk_skips_dot_entries_and_directory_links_and_honors_cancellation() {
+        let dir = crate::test_dir::tempdir().unwrap();
+        let root = dir.path().join("drop");
+        let album = root.join("A/Disc 2");
+        let hidden = root.join(".hidden");
+        let external = dir.path().join("outside");
+        for path in [&album, &hidden, &external] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::write(hidden.join("music.dsf"), []).unwrap();
+        std::fs::write(external.join("outside.dsf"), []).unwrap();
+        std::fs::write(album.join("._side.dsf"), []).unwrap();
+        std::os::unix::fs::symlink(&root, album.join("loop")).unwrap();
+        std::os::unix::fs::symlink(&external, album.join("linked")).unwrap();
+        let selection = [root.to_str().unwrap()];
+        let cancel = AtomicBool::new(false);
+        assert!(
+            import(&selection, &cancel)
+                .unwrap_err()
+                .to_string()
+                .contains("No supported tracks")
+        );
+        let first = album.join("a.FlAc");
+        let next = album.join("z.Dff");
+        std::fs::write(&next, []).unwrap();
+        std::fs::write(&first, []).unwrap();
+        let tracks = import(
+            &[
+                selection[0],
+                first.to_str().unwrap(),
+                album.to_str().unwrap(),
+            ],
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(
+            tracks,
+            [
+                TrackRef::file(first.canonicalize().unwrap()),
+                TrackRef::file(next.canonicalize().unwrap())
+            ]
+        );
+        cancel.store(true, Ordering::Release);
+        assert!(
+            import(&selection, &cancel)
+                .unwrap_err()
+                .is::<crate::player::PlaybackCancelled>()
+        );
+    }
+
+    #[test]
     fn folder_and_explicit_cue_list_each_track_once() {
         let dir = crate::test_dir::tempdir().unwrap();
-        let path = dir.path();
+        let path = dir.path().join("Album/CD 1");
+        std::fs::create_dir_all(&path).unwrap();
         std::fs::write(path.join("side.dsf"), []).unwrap();
         let cue = path.join("side.cue");
         std::fs::write(&cue, "FILE \"side.dsf\" WAVE\n TRACK 01 AUDIO\n INDEX 01 00:00:00\n TRACK 02 AUDIO\n INDEX 01 01:00:00\n").unwrap();
         std::fs::write(path.join("notes.txt"), []).unwrap();
         let tracks = import(
-            &[path.to_str().unwrap(), cue.to_str().unwrap()],
+            &[
+                dir.path().to_str().unwrap(),
+                path.to_str().unwrap(),
+                cue.to_str().unwrap(),
+            ],
             &AtomicBool::new(false),
         )
         .unwrap();

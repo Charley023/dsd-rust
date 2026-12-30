@@ -61,9 +61,10 @@ shasum -a 256 "$HOME/Downloads/Rust-in-Peace-0.1.7-build13-arm64.dmg"
 
 1. Connect a DSD-capable DAC, set a comfortable volume on your hardware,
    and select the DAC under **Output**.
-2. Choose **Add folder…** for a folder of DSF tracks or **Add files…** for
-   an SACD ISO. The disc opens as individual tracks. You can also drag files
-   from Finder or use **Open With → Rust in Peace**.
+2. Drag files or folders from Finder, or use **Add files…** or **Add folder…**.
+   A folder can contain several albums in separate subfolders. An SACD ISO
+   opens as individual tracks. Finder’s **Open With → Rust in Peace** also
+   works for individual files.
 3. Double-click the album title to play it, even when the album is collapsed.
    Press **⌘I** to see the source rate, active transport, and output device.
 
@@ -99,10 +100,12 @@ one track or the whole queue.
   work, movement, conductor, orchestra, and soloist. The playlist and queue
   show each track’s format, rate, and duration. Use **Refresh playlist metadata**
   after editing tags or to store missing durations before ejecting a drive.
-- **Folders and drives.** **Add folder…** reads supported files directly inside
-  the chosen folder in filename order. It skips subfolders. The player never
-  scans your library. Playlists reference files by path, so reconnect an
-  external drive at the same path before playing its tracks.
+- **Folders and drives.** Starting with 0.1.8 build 17, dropping a folder or
+  choosing **Add folder…** imports supported recordings at every level in one
+  pass. Dot-prefixed files and folders are skipped, as are links to directories.
+  Selecting a parent folder and a subfolder together adds each track once.
+  The player does not monitor folders for changes. Playlists reference files
+  by path, so reconnect an external drive at the same path before playback.
 
 ## Formats and playback
 

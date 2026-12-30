@@ -216,6 +216,7 @@ final class Player: ObservableObject {
     @Published var error = ""
     @Published private(set) var starting = false { didSet { onTransportChange?() } }
     @Published var busy = false
+    @Published private(set) var importing = false
     @Published var ready = false
     private var polling = false
     private var started = false
@@ -493,6 +494,8 @@ final class Player: ObservableObject {
     }
 
     private func append(_ paths: [String]) async throws {
+        importing = true
+        defer { importing = false }
         let fields = try await backend.request(["IMPORT_MEDIA"] + paths)
         let additions = try decodeRecordings(fields)
         try await replaceTracks(AlbumGroup.importing(additions, into: recordings))
