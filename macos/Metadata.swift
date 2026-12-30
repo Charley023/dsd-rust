@@ -8,6 +8,16 @@ struct TagSnapshot {
     var values: TagValues
     var stamp = ""
     var locked = Set<String>()
+    struct Credit {
+        let label: String
+        let value: String
+    }
+    var credits = [String: [Credit]]()
+    static let artistFields: Set<String> = ["Artist", "Album artist"]
+
+    func conflicting(_ key: String) -> Bool {
+        Set(credits[key, default: []].map(\.value)).count > 1
+    }
 
     static let sections = [
         ("Recording", ["Title", "Artist", "Album", "Album artist", "Disc", "Track"]),
@@ -16,7 +26,7 @@ struct TagSnapshot {
         ("Publication", ["Date", "Recording date", "Release date", "Genre", "Label", "Catalogue number",
                          "ISRC", "Copyright", "Comments"])
     ]
-    static let shared: Set<String> = ["Album", "Album artist", "Composer", "Arranger", "Work", "Conductor",
+    static let shared: Set<String> = ["Artist", "Album", "Album artist", "Composer", "Arranger", "Work", "Conductor",
         "Orchestra", "Soloist", "Date", "Recording date", "Release date", "Genre", "Label",
         "Catalogue number", "Copyright", "Front cover"]
 
@@ -29,6 +39,13 @@ struct TagSnapshot {
         var snapshot = Self(values: [:], stamp: reply[1])
         for i in stride(from: 2, to: reply.count, by: 3) {
             let key = reply[i]
+            if artistFields.contains(key), reply[i+2].hasPrefix("credit:") {
+                let label = String(reply[i+2].dropFirst("credit:".count))
+                let value = reply[i+1]
+                snapshot.credits[key, default: []].append(Credit(label: label, value: value))
+                if snapshot.values[key] == nil { snapshot.values[key] = value }
+                continue
+            }
             snapshot.values[key] = reply[i+1]
             if !reply[i+2].isEmpty || key.hasPrefix("Other · ") { snapshot.locked.insert(key) }
         }
@@ -165,10 +182,94 @@ private final class MetadataDraft: ObservableObject {
     @Published var saving = false
     @Published var status = ""
     @Published var album = false
+    @Published var resolved = Set<String>()
+    @Published var reuse = Set<String>()
+
+    func load(_ snapshot: TagSnapshot) {
+        source = snapshot
+        draft = snapshot.values
+        resolved = []
+        reuse = []
+        imageURL = nil
+        removeCover = false
+        failure = ""
+    }
+
+    func setCredit(_ key: String, _ text: String) {
+        draft[key] = text
+        if source?.conflicting(key) == true { resolved.insert(key) }
+    }
     @Published var confirm = false
     @Published var reset = false
     @Published var imageURL: URL?
     @Published var removeCover = false
+}
+
+// Preserve the distinction between one literal name and several credited
+// performers. Punctuation in a name never acts as a separator.
+private struct ArtistRows: View {
+    @ObservedObject var form: MetadataDraft
+    let field: String
+    private var names: [String] { (form.draft[field] ?? "").components(separatedBy: "\0") }
+    private var copies: [TagSnapshot.Credit] { form.source?.credits[field] ?? [] }
+
+    private func update(_ edit: (inout [String]) -> Void) {
+        var items = names
+        edit(&items)
+        form.draft[field] = items.joined(separator: "\0")
+    }
+
+    private func binding(_ index: Int) -> Binding<String> {
+        Binding(get: { names.indices.contains(index) ? names[index] : "" }, set: { value in
+            update { if $0.indices.contains(index) { $0[index] = value } }
+        })
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(names.indices, id: \.self) { i in
+                HStack(spacing: 6) {
+                    TextField("", text: binding(i), axis: .vertical)
+                        .lineLimit(1...4).textFieldStyle(.roundedBorder)
+                        .accessibilityLabel("\(field) \(i+1)")
+                    if names.count > 1 {
+                        Button { update { $0.remove(at: i) } } label: { Image(systemName: "minus.circle") }
+                            .help("Remove this name").accessibilityLabel("Remove \(field) \(i+1)")
+                    }
+                    if i == names.count - 1 {
+                        Button { update { $0.append("") } } label: { Image(systemName: "plus.circle") }
+                            .disabled(names.last?.isEmpty == true)
+                            .help("Add another name").accessibilityLabel("Add another \(field.lowercased())")
+                    }
+                }.buttonStyle(.borderless)
+            }
+            if field == "Album artist", let artist = form.draft["Artist"], !artist.isEmpty {
+                Button("Copy from Artist") { form.setCredit(field, artist) }
+                    .buttonStyle(.link).font(.caption)
+            }
+            if form.source?.conflicting(field) == true {
+                Text("Tags disagree. Choose a value or edit above to synchronize them.").foregroundStyle(.orange)
+                ForEach(copies.indices, id: \.self) { index in
+                    let copy = copies[index]
+                    HStack {
+                        Text(copy.label + " · " + copy.value.replacingOccurrences(of: "\0", with: " • "))
+                        Spacer()
+                        Button("Use") { form.setCredit(field, copy.value) }.controlSize(.small)
+                    }
+                }
+            } else if copies.count > 1 {
+                Text(copies.count == 2 ? "Edits update both matching tags." : "Edits update all \(copies.count) matching tags.")
+                    .font(.caption).foregroundStyle(Finish.secondary)
+            }
+            if form.album, let value = form.draft[field], !value.isEmpty, value == form.source?.values[field],
+               !form.resolved.contains(field), form.source?.conflicting(field) == false {
+                Toggle("Use this value across the album", isOn: Binding(
+                    get: { form.reuse.contains(field) },
+                    set: { if $0 { form.reuse.insert(field) } else { form.reuse.remove(field) } }))
+                    .controlSize(.small)
+            }
+        }.font(Finish.value)
+    }
 }
 
 private struct MetadataEditor: View {
@@ -177,20 +278,31 @@ private struct MetadataEditor: View {
     @StateObject private var form = MetadataDraft()
     @Environment(\.dismiss) private var dismiss
 
-    private var count: Int { player.editTargets(track).count }
+    private var targets: [Recording] {
+        player.editTargets(track, matchingCredits: Set(changes.keys).isSubset(of: TagSnapshot.artistFields))
+    }
+    private var count: Int { targets.count }
+    private var includesVariants: Bool { count > player.editTargets(track).count }
     private var confirmationTitle: String {
         if form.reset { return "Restore this track from the SACD image?" }
         if track.isDiscImage { return "Update \(count) local tracks?" }
-        return form.album ? "Replace \(count) DSF files?" : "Replace \(track.sourceURL.lastPathComponent)?"
+        return form.album ? "Update \(count) DSF files?" : "Replace \(track.sourceURL.lastPathComponent)?"
     }
     private var confirmationText: String {
         if form.reset { return "This removes your local corrections for this track." }
         var lines = changes.keys.sorted().map { key in
             guard let value = changes[key], !value.isEmpty else { return "Remove " + key }
             if key == "Front cover" { return "Front cover · " + URL(fileURLWithPath: value).lastPathComponent }
-            return key + " · " + String(value.prefix(90)) + (value.count > 90 ? "…" : "")
+            let display = value.replacingOccurrences(of: "\0", with: " • ")
+            return key + " · " + String(display.prefix(90)) + (display.count > 90 ? "…" : "")
         }
         if !track.isDiscImage {
+            if !TagSnapshot.artistFields.isDisjoint(with: changes.keys) {
+                lines.append("All copies of each changed artist field will match.")
+                if form.album && includesVariants {
+                    lines.append("Includes tracks with different album artists in \(track.albumFolder.lastPathComponent).")
+                }
+            }
             lines.append("\nEach original is replaced after verification. Keep a backup.")
             if form.album { lines.append("Earlier files remain saved if a later file fails.") }
         }
@@ -199,6 +311,14 @@ private struct MetadataEditor: View {
     private var changes: TagValues {
         guard let source = form.source else { return [:] }
         var changed = form.draft.filter { $0.value != (source.values[$0.key] ?? "") }
+        for key in TagSnapshot.artistFields where !track.isDiscImage {
+            let text = form.draft[key] ?? ""
+            let cleaned = text.components(separatedBy: "\0").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }.joined(separator: "\0")
+            let reuse = form.album && form.reuse.contains(key)
+            let edited = changed[key] != nil && cleaned != (source.values[key] ?? "")
+            changed[key] = edited || form.resolved.contains(key) || reuse ? cleaned : nil
+        }
         if let imageURL = form.imageURL { changed["Front cover"] = imageURL.path }
         if form.removeCover { changed["Front cover"] = "" }
         return changed
@@ -211,7 +331,9 @@ private struct MetadataEditor: View {
                 HStack(alignment: .firstTextBaseline, spacing: 12) {
                     Text(key).foregroundStyle(Finish.secondary)
                         .frame(width: 135, alignment: .trailing).lineLimit(2).help(key)
-                    if form.source?.locked.contains(key) == true {
+                    if !track.isDiscImage && TagSnapshot.artistFields.contains(key) {
+                        ArtistRows(form: form, field: key)
+                    } else if form.source?.locked.contains(key) == true {
                         Text(form.draft[key] ?? "").textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                             .help("Multiple values or a read-only tag")
                     } else {
@@ -299,10 +421,16 @@ private struct MetadataEditor: View {
                         if !extra.isEmpty { section("Other tags", extra) }
                     }.padding(.vertical, 6).padding(.trailing, 12)
                 }.disabled(form.saving)
-                if count > 1 {
+                if count > 1 || form.album {
                     Toggle("Apply changed fields to all \(count) \(track.isDiscImage ? "tracks" : "DSF files") in this album", isOn: $form.album)
                         .disabled(form.saving || !Set(changes.keys).isSubset(of: TagSnapshot.shared))
                         .help("Only shared fields can be changed across the album. Per-track edits disable this option.")
+                    if count < 2 {
+                        Text("Only this track matches. Turn off album editing to save it.").font(.caption).foregroundStyle(.orange)
+                    } else if includesVariants {
+                        Text("Includes different album artists with the same album title and folder.")
+                            .font(.caption).foregroundStyle(Finish.secondary)
+                    }
                 }
             } else if form.failure.isEmpty { ProgressView() }
             if !form.failure.isEmpty { Text(form.failure).foregroundStyle(.orange).textSelection(.enabled) }
@@ -314,7 +442,7 @@ private struct MetadataEditor: View {
                 } else if track.isDiscImage && player.saved.discEdits?[track.tagIdentity] != nil && !form.album {
                     Button("Restore original metadata") { form.reset = true; form.confirm = true }
                 } else if !changes.isEmpty {
-                    Button("Revert changes") { form.draft = form.source?.values ?? [:]; form.imageURL = nil; form.removeCover = false; form.failure = "" }
+                    Button("Revert changes") { if let source = form.source { form.load(source) } }
                 }
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(form.saving)
@@ -322,7 +450,7 @@ private struct MetadataEditor: View {
                     form.reset = false
                     if track.isDiscImage && !form.album { save() } else { form.confirm = true }
                 }.keyboardShortcut(.defaultAction)
-                    .disabled(form.saving || changes.isEmpty || player.busy || player.transport.active)
+                    .disabled(form.saving || changes.isEmpty || player.busy || player.transport.active || (form.album && count < 2))
             }
         }
         .padding(22).frame(width: 610, height: form.source == nil ? 280 : 610)
@@ -337,8 +465,7 @@ private struct MetadataEditor: View {
         .task {
             do {
                 let snapshot = try await TagSnapshot.read(track, backend: player.backend)
-                form.draft = snapshot.values
-                form.source = snapshot
+                form.load(snapshot)
             } catch { form.failure = error.localizedDescription }
         }
     }

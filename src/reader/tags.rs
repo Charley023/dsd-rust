@@ -316,16 +316,14 @@ fn collect_frames(
             }
         } else if !artwork {
             if let Some(field) = field_of(id) {
-                if let Some(text) = decode_text(frame) {
+                if let Some(text) = decode_text(frame, field) {
                     tags.set_named(field, &text);
                 }
             } else if matches!(id, b"TXXX" | b"TXX")
                 && let Some((&encoding, text)) = frame.split_first()
                 && let Some((name, value)) = split_encoded(encoding, text)
-                && let (Some(name), Some(value)) = (
-                    decode_encoded(encoding, name),
-                    decode_encoded(encoding, value),
-                )
+                && let Some(name) = decode_encoded(encoding, name, "")
+                && let Some(value) = decode_encoded(encoding, value, &name)
             {
                 tags.set_named(&name, &value);
             }
@@ -378,12 +376,12 @@ fn frame_body(version: u8, flags: u8, body: &[u8]) -> Option<&[u8]> {
     }
 }
 
-fn decode_text(frame: &[u8]) -> Option<String> {
+fn decode_text(frame: &[u8], field: &str) -> Option<String> {
     let (&encoding, bytes) = frame.split_first()?;
-    decode_encoded(encoding, bytes)
+    decode_encoded(encoding, bytes, field)
 }
 
-fn decode_encoded(encoding: u8, bytes: &[u8]) -> Option<String> {
+fn decode_encoded(encoding: u8, bytes: &[u8], field: &str) -> Option<String> {
     let text = match encoding {
         0 => bytes.iter().map(|byte| char::from(*byte)).collect(),
         1 => utf16_with_bom(bytes),
@@ -391,6 +389,22 @@ fn decode_encoded(encoding: u8, bytes: &[u8]) -> Option<String> {
         3 => String::from_utf8_lossy(bytes).into_owned(),
         _ => return None,
     };
+    if matches!(
+        field
+            .to_ascii_uppercase()
+            .replace([' ', '_', '-'], "")
+            .as_str(),
+        "ARTIST" | "PERFORMER" | "ALBUMARTIST"
+    ) && text.contains('\0')
+    {
+        let display = text
+            .split('\0')
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .collect::<Vec<_>>()
+            .join(" • ");
+        return (!display.is_empty()).then_some(display);
+    }
     // 2.4 separates multiple values with nulls, and 2.3 pads the end with one.
     let value = text.split('\0').find(|part| !part.trim().is_empty())?;
     Some(value.trim().to_owned())

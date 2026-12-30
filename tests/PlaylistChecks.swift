@@ -54,6 +54,7 @@ struct PlaylistChecks {
         dsf.append(Data(repeating: 0x69, count: 24576))
         try dsf.write(to: side)
         try await checkMetadata(in: folder, helper: helper, dsf: dsf)
+        try await checkArtistCredits(in: folder, helper: helper, dsf: dsf)
         let cue = folder.appendingPathComponent("楽章.cue")
         try """
         FILE "100% side.dsf" WAVE
@@ -389,6 +390,64 @@ struct PlaylistChecks {
         stream.warning = volume
         player.transport = stream
         precondition(player.visibleUnderrun == nil && player.transport.warnings.other == volume)
+    }
+
+    @MainActor private static func checkArtistCredits(in folder: URL, helper: URL, dsf: Data) async throws {
+        let store = folder.appendingPathComponent("credits.json")
+        let names = "Marco Ferraguto\0Salvatore Fortunato"
+        func frame(_ type: String, _ content: String) -> Data {
+            let payload = Data([0]) + Data(content.utf8) + Data([0])
+            precondition(payload.count < 128)
+            return Data(type.utf8) + Data([0, 0, 0, UInt8(payload.count), 0, 0]) + payload
+        }
+        var saved = SavedPlaylists()
+        for i in 1...5 {
+            let path = folder.appendingPathComponent("Atmosfere-\(i).dsf")
+            let credit = i == 1 ? "M. Ferraguto - Salvatore Fortunato" : "M. Ferraguto S. Fortunato"
+            let alias = i == 5 ? "Other spelling" : credit
+            let body = frame("TALB", "Atmosfere") + frame("TPE1", names) + frame("TPE2", credit)
+                + frame("TXXX", "Album Artist\0" + alias) + frame("TCOM", "Composer \(i)")
+            var file = dsf
+            withUnsafeBytes(of: UInt64(dsf.count).littleEndian) { file.replaceSubrange(20..<28, with: $0) }
+            file.append(Data("ID3".utf8))
+            file.append(Data([3, 0, 0, 0, 0, UInt8(body.count >> 7), UInt8(body.count & 127)]))
+            file.append(body)
+            withUnsafeBytes(of: UInt64(file.count).littleEndian) { file.replaceSubrange(12..<20, with: $0) }
+            try file.write(to: path)
+            saved.lists[0].tracks.append(Recording(path: path.path, trackNumber: "", title: "Track \(i)",
+                artist: "Marco Ferraguto", album: "Atmosfere").applying(["Album artist": credit]))
+        }
+        let other = Recording(path: folder.appendingPathComponent("Other/1.dsf").path, trackNumber: "",
+                              title: "Elsewhere", artist: "", album: "Atmosfere")
+        saved.lists[0].tracks.append(other)
+        saved.lists[0].tracks.append(Recording(path: folder.appendingPathComponent("missing.dsf").path,
+            trackNumber: "", title: "Different album", artist: "", album: "Other"))
+        try saved.save(to: store)
+        let player = Player(backend: Backend(executable: helper), storeURL: store)
+        await player.start()
+        let second = player.recordings[1]
+        precondition(player.editTargets(second).count == 4)
+        precondition(player.editTargets(second, matchingCredits: true).count == 5)
+        let snapshot = try await TagSnapshot.read(second, backend: player.backend)
+        precondition(snapshot.values["Artist"] == names && snapshot.locked.isEmpty)
+        precondition(snapshot.credits["Album artist"]?.count == 2 && !snapshot.conflicting("Album artist"))
+        let conflict = try await TagSnapshot.read(player.recordings[4], backend: player.backend)
+        precondition(conflict.conflicting("Album artist"))
+        let revised = "Marco Ferraguto\0Salvatore Fortunato\0Guest • 100%"
+        try await player.saveTags(second, snapshot: snapshot, edits: ["Artist": revised, "Album artist": names], album: true)
+        precondition(player.albums.first?.tracks.count == 5)
+        for (i, item) in player.recordings.prefix(5).enumerated() {
+            let snapshot = try await TagSnapshot.read(item, backend: player.backend)
+            precondition(snapshot.values["Artist"] == revised && snapshot.values["Album artist"] == names)
+            precondition(snapshot.credits["Album artist"]?.count == 2 && !snapshot.conflicting("Album artist"))
+            precondition(item.artist == "Marco Ferraguto • Salvatore Fortunato • Guest • 100%")
+            precondition(item.metadata?.albumArtist == "Marco Ferraguto • Salvatore Fortunato")
+            precondition(item.metadata?.composer == "Composer \(i+1)")
+            let file = try Data(contentsOf: item.sourceURL)
+            precondition(file[28..<dsf.count] == dsf[28...])
+        }
+        await player.shutdown()
+        print("Five-track DSF artist reconciliation and separate album boundaries passed")
     }
 
     @MainActor private static func checkMetadata(in folder: URL, helper: URL, dsf: Data) async throws {

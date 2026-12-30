@@ -95,6 +95,10 @@ fn decode(enc: u8, bytes: &[u8]) -> Result<String> {
     Ok(value.trim_end_matches('\0').to_owned())
 }
 
+fn artist_field(key: &str) -> bool {
+    matches!(key, "Artist" | "Album artist")
+}
+
 struct Frame<'a> {
     raw: &'a [u8],
     id: &'a str,
@@ -223,19 +227,26 @@ impl<'a> Tag<'a> {
         for pair in edits.chunks_exact(2) {
             let key = pair[0];
             ensure!(
-                changes.insert(key, pair[1]).is_none() && !pair[1].contains('\0'),
+                changes.insert(key, pair[1]).is_none()
+                    && (artist_field(key) || !pair[1].contains('\0')),
                 "Invalid or duplicate field"
             );
+            if artist_field(key) && !pair[1].is_empty() {
+                ensure!(
+                    pair[1].split('\0').all(|s| !s.trim().is_empty()),
+                    "Empty entry in {key}"
+                );
+            }
             ensure!(
-                self.frames.iter().filter(|f| f.key == key).count() <= 1,
+                artist_field(key) || self.frames.iter().filter(|f| f.key == key).count() <= 1,
                 "Multiple {key} frames. Cannot choose one safely."
             );
         }
         let mut out = vec![b'I', b'D', b'3', self.version, 0, 0, 0, 0, 0, 0];
         for frame in &self.frames {
-            if let Some(value) = changes.remove(frame.key.as_str()) {
+            if let Some(value) = changes.get(frame.key.as_str()) {
                 ensure!(
-                    !frame.value.contains('\0'),
+                    artist_field(&frame.key) || !frame.value.contains('\0'),
                     "Multiple values in {}. Editing this field is disabled.",
                     frame.key
                 );
@@ -245,7 +256,9 @@ impl<'a> Tag<'a> {
             }
         }
         for (key, value) in changes {
-            self.append(&mut out, key, value, None)?;
+            if !self.frames.iter().any(|f| f.key == key) {
+                self.append(&mut out, key, value, None)?;
+            }
         }
         let len = out.len() - 10;
         ensure!(
@@ -253,16 +266,26 @@ impl<'a> Tag<'a> {
             "Edited tag exceeds 8 MiB. Choose a smaller image."
         );
         if len == 0 {
-            return Ok(Vec::new());
+            out.clear();
+        } else {
+            out[6..10].copy_from_slice(&encoded_size(len));
         }
-        out[6..10].copy_from_slice(&encoded_size(len));
         let verified = Tag::parse(&out)?;
         for pair in edits.chunks_exact(2) {
-            let saved = verified.frames.iter().find(|frame| frame.key == pair[0]);
+            // A single logical credit may also be mirrored in a custom frame.
+            // Check every physical copy, including its original descriptor.
+            let before = self.frames.iter().filter(|f| f.key == pair[0]);
+            let mut after = verified.frames.iter().filter(|f| f.key == pair[0]);
             let matches = if pair[1].is_empty() {
-                saved.is_none()
+                after.count() == 0
             } else {
-                saved.is_some_and(|frame| pair[0] == "Front cover" || frame.value == pair[1])
+                let shape = |f: &Frame<'_>| (f.id.to_string(), f.name.clone());
+                let layout_ok = if before.clone().next().is_some() {
+                    before.map(shape).eq(after.clone().map(shape))
+                } else {
+                    after.clone().count() == 1
+                };
+                layout_ok && after.all(|f| pair[0] == "Front cover" || f.value == pair[1])
             };
             ensure!(matches, "Could not verify the edited {} tag", pair[0]);
         }
@@ -444,6 +467,15 @@ pub(crate) fn inspect(path: &Path) -> Result<Vec<String>> {
     let mut reply = vec!["DSF_TAGS".into(), src.stamp];
     let mut grouped = BTreeMap::<String, Vec<String>>::new();
     for frame in tag.frames {
+        if artist_field(&frame.key) {
+            let label = match frame.name {
+                Some(name) => format!("{} · {name}", frame.id),
+                None => frame.id.to_owned(),
+            };
+            // Keep frame boundaries distinct from the NUL-separated artist list.
+            reply.extend([frame.key, frame.value, format!("credit:{label}")]);
+            continue;
+        }
         grouped.entry(frame.key).or_default().push(frame.value);
     }
     for (key, values) in grouped {
@@ -686,7 +718,8 @@ mod tests {
         let size = encoded_size(bytes.len() - 10);
         bytes[6..10].copy_from_slice(&size);
         let tag = Tag::parse(&bytes)?;
-        assert!(tag.changed(&["Artist", "solo"]).is_err());
+        let solo = tag.changed(&["Artist", "solo"])?;
+        assert_eq!(Tag::parse(&solo)?.frames[0].value, "solo");
         let changed = tag.changed(&[
             "Custom · Venue",
             "東京",
@@ -714,5 +747,56 @@ mod tests {
         ] {
             assert!(Tag::parse(raw).is_err());
         }
+    }
+
+    #[test]
+    fn artist_lists_and_mirrored_credits_round_trip() -> Result<()> {
+        for version in [3, 4] {
+            let empty = Tag {
+                version,
+                frames: vec![],
+            };
+            let mut bytes = empty.changed(&[
+                "Artist",
+                "Marco Ferraguto\0Salvatore Fortunato",
+                "Album artist",
+                "M. Ferraguto S. Fortunato",
+            ])?;
+            let old = Frame {
+                raw: &[],
+                id: "TXXX",
+                name: Some("Album Artist".into()),
+                key: "Album artist".into(),
+                value: String::new(),
+            };
+            empty.append(&mut bytes, "Album artist", "Conflicting name", Some(&old))?;
+            let size = encoded_size(bytes.len() - 10);
+            bytes[6..10].copy_from_slice(&size);
+            let tag = Tag::parse(&bytes)?;
+            let untouched = tag.changed(&["Title", "New"])?;
+            assert_eq!(&untouched[10..bytes.len()], &bytes[10..]);
+            let artists = "M. Ferraguto\0Salvatore Fortunato\0東京 • Guest";
+            let changed = tag.changed(&["Artist", artists, "Album artist", artists])?;
+            let after = Tag::parse(&changed)?;
+            assert_eq!(after.frames.len(), 3);
+            assert!(after.frames.iter().all(|f| f.value == artists));
+            assert_eq!(after.frames[2].name.as_deref(), Some("Album Artist"));
+            let mut dsf = dsf_file(1, 96, 2);
+            let start = dsf.len() as u64;
+            dsf[20..28].copy_from_slice(&start.to_le_bytes());
+            dsf.extend(&changed);
+            let reader = DsfReader::new(std::io::Cursor::new(dsf))?;
+            let label = "M. Ferraguto • Salvatore Fortunato • 東京 • Guest";
+            assert_eq!(reader.tags().artist.as_deref(), Some(label));
+            assert_eq!(reader.tags().album_artist.as_deref(), Some(label));
+            assert!(after.changed(&["Artist", "a\0\0b"]).is_err());
+            assert!(after.changed(&["Genre", "x\0y"]).is_err());
+            assert!(
+                after
+                    .changed(&["Artist", "", "Album artist", ""])?
+                    .is_empty()
+            );
+        }
+        Ok(())
     }
 }

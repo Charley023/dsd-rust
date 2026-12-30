@@ -1013,8 +1013,15 @@ final class Player: ObservableObject {
 }
 
 extension Player {
-    func editTargets(_ track: Recording) -> [Recording] {
-        let group = albums.first { $0.ids.contains(track.id) }?.tracks ?? [track]
+    func editTargets(_ track: Recording, matchingCredits: Bool = false) -> [Recording] {
+        // Inconsistent album artist tags can split a single release into several headings.
+        // Only artist-only edits may span headings, within this playlist and album folder.
+        let group: [Recording]
+        if matchingCredits, !track.isDiscImage, !track.album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            group = recordings.filter { $0.album == track.album && $0.albumFolder == track.albumFolder }
+        } else {
+            group = albums.first { $0.ids.contains(track.id) }?.tracks ?? [track]
+        }
         var seen = Set<String>()
         return group.filter {
             $0.canEditTags && $0.isDiscImage == track.isDiscImage && seen.insert($0.tagIdentity).inserted
@@ -1051,7 +1058,9 @@ extension Player {
               reset ? track.isDiscImage : !edits.isEmpty else { throw invalidReply }
         busy = true
         defer { busy = false; drainFinderFiles() }
-        let targets = album ? editTargets(track) : [track]
+        let creditsOnly = Set(edits.keys).isSubset(of: TagSnapshot.artistFields)
+        let targets = album ? editTargets(track, matchingCredits: creditsOnly) : [track]
+        guard targets.contains(where: { $0.tagIdentity == track.tagIdentity }) else { throw invalidReply }
         if track.isDiscImage {
             var next = saved
             var updated = [String: Recording]()
@@ -1091,8 +1100,13 @@ extension Player {
             for (item, current) in pending {
                 guard ready else { throw CancellationError() }
                 progress(completed + 1, targets.count)
-                let reply = try await backend.request(["SAVE_DSF", item.path, current.stamp] + changes)
-                guard reply == ["DSF_SAVED"] else { throw invalidReply }
+                let matches = creditsOnly && edits.allSatisfy { key, value in
+                    current.values[key] == value && !current.conflicting(key)
+                }
+                if !matches {
+                    let reply = try await backend.request(["SAVE_DSF", item.path, current.stamp] + changes)
+                    guard reply == ["DSF_SAVED"] else { throw invalidReply }
+                }
                 completed += 1
                 let raw = try await backend.request(["DETAILS_MEDIA", item.path, item.trackNumber])
                 guard let refreshed = try decodeRecordings(raw).first, refreshed.tagIdentity == item.tagIdentity else {

@@ -1,5 +1,15 @@
 # Development status
 
+## DSF artist consistency · December 30, 2026 · 0.1.8 build 15 local candidate
+
+Artist and Album artist support editable name lists. Copy from Artist transfers the full list. Matching duplicate frames appear once. Conflicting sources are identified separately so the listener can choose a value or edit the list. Saving an edited credit updates and verifies every matching frame, including custom descriptors. Other multi-value fields remain locked.
+
+Artist-only batch edits can cross inconsistent album-artist headings within the current playlist, matching a nonempty album title and album folder. The count and warning appear before saving. Already matching credits are refreshed without replacing those files. Other batch edits keep the ordinary album group boundary. Playlist order, image overrides and playback addresses are unchanged. The display reader now includes all names within a multi-value artist frame. Old cached titles and credits can be refreshed with Refresh playlist metadata.
+
+Formatting and documented Clippy passed. Debug and release each passed 265 unit and 5 integration tests, including shared format, channel payload and DoP marker checks. Swift tests passed with five synthetic DSFs split by inconsistent credits, a conflicting duplicate, excluded folders and titles, plus byte comparisons. Synthetic clicks on the isolated editor verified Copy from Artist and five-file selection. The original album was inspected read-only. No listener files were edited, and no DAC was used. Check external-drive saves on copies before release.
+
+Standalone and strict signing checks passed. The build 15 arm64 DMG passed checksum verification, decompression comparison, extracted payload comparison, Applications link, signature and idle helper checks. SHA-256 `ebb57fe59ad27df9ad52f01af43aa726c3fa07e5e0432548525f99a554cc92fd`. Baseline CLI unchanged. No installation or publication.
+
 ## Metadata editing · December 30, 2026 · 0.1.8 build 14 local candidate
 
 The pencil beside Recording details opens a scrollable dark editor while playback is stopped. It offers classical credits, work and movement, publication fields, existing custom text, and direct DSF front cover replacement or removal. File information and unsupported frames are read-only. Shared fields can be applied to the distinct files or image tracks in the current album group. Changing the album or album artist on just one DSF can change its grouping.
