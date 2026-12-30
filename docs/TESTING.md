@@ -18,6 +18,8 @@ The existing SACD DST decoder triggers `clippy::needless_range_loop` in a strict
 
 ## Metadata editing
 
+Open the first, middle and last editable tracks in an album with neighboring albums. Check disabled boundary buttons, the position counter and navigation in both directions. Test a one-track album, a reordered album and an SACD image. With unsaved edits try Keep editing, Discard and move, and Save and move on disposable tracks. Check that a failed save keeps the draft and a changed grouping never takes the editor across album headings. Verify that selection and playback stay independent. With a pre-build-15 playlist, expand a multi-artist DSF album while idle and check that playlist and queue credits refresh on visible tracks.
+
 For artist consistency, use a disposable album with two performers, different spellings across tracks and mirrored standard and custom album artist tags. Confirm one row per performer, add and remove a name, and check Copy from Artist. Conflicting tags should show each source and a Use button. Verify the album count includes each matching DSF once and excludes same-title recordings in other folders. Check both underlying tags, unrelated frames and the audio payload after saving. Also test applying an already correct value across the album and cancelling a draft.
 
 1. Use disposable copies and keep a separate backup. With playback stopped, select a DSF, click the pencil next to Recording details and cancel a draft. Confirm the file is unchanged. Repeat while paused and check that editing is disabled.

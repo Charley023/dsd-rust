@@ -266,7 +266,8 @@ impl Bridge {
     fn dispatch(&mut self, fields: &[&str]) -> Result<Vec<String>> {
         match fields.first().copied().unwrap_or_default() {
             "OPEN" | "IMPORT" | "IMPORT_DETAIL" | "IMPORT_MEDIA" | "DETAILS" | "DETAILS_MEDIA"
-            | "MEDIA_INFO" | "MEDIA_RATE" | "SOURCE" | "ARTWORK" | "DSF_TAGS" | "FILE_INFO" => {
+            | "MEDIA_INFO" | "MEDIA_RATE" | "SOURCE" | "ARTWORK" | "DSF_TAGS" | "DSF_ARTIST"
+            | "FILE_INFO" => {
                 let owned = fields.iter().map(|x| x.to_string()).collect::<Vec<_>>();
                 let interrupt = Arc::clone(&self.interrupt);
                 let (result, tracks) = crate::player::prepare_reader(&self.interrupt, move || {
@@ -399,6 +400,14 @@ impl Bridge {
                     "FILE_INFO".into(),
                     source.format().channels().to_string(),
                     bytes.to_string(),
+                ])
+            }
+            ["DSF_ARTIST", path] => {
+                let source = reader::open(&parse_track(path, "")?)?;
+                ensure!(source.container() == "DSF", "Expected a DSF recording");
+                Ok(vec![
+                    "DSF_ARTIST".into(),
+                    source.tags().artist.clone().unwrap_or_default(),
                 ])
             }
             ["DSF_TAGS", path] => reader::dsf::edit::inspect(Path::new(path)),
@@ -774,7 +783,8 @@ pub fn run() -> Result<()> {
                     interrupt.store(true, Ordering::Release);
                     interrupt = Arc::new(AtomicBool::new(false));
                 }
-                let token = if matches!(action, "ARTWORK" | "DSF_TAGS" | "FILE_INFO") {
+                let token = if matches!(action, "ARTWORK" | "DSF_TAGS" | "DSF_ARTIST" | "FILE_INFO")
+                {
                     &cover
                 } else {
                     &interrupt
@@ -829,6 +839,7 @@ pub fn run() -> Result<()> {
                     | "ARTWORK"
                     | "FILE_INFO"
                     | "DSF_TAGS"
+                    | "DSF_ARTIST"
                     | "SAVE_DSF"
                     | "QUEUE"
                     | "NEXT"

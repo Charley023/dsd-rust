@@ -422,10 +422,30 @@ struct PlaylistChecks {
         saved.lists[0].tracks.append(other)
         saved.lists[0].tracks.append(Recording(path: folder.appendingPathComponent("missing.dsf").path,
             trackNumber: "", title: "Different album", artist: "", album: "Other"))
+        let copies = saved.lists[0].tracks.prefix(5).map { $0.copyForQueue() }
+        saved.lists.append(Playlist(name: "Other playlist", tracks: copies))
+        saved.playback = PlaybackMemory(selection: saved.lists[0].tracks[1].id, queue: copies,
+                                        bookmark: Bookmark(track: copies[2].id, elapsed: 2))
         try saved.save(to: store)
         let player = Player(backend: Backend(executable: helper), storeURL: store)
         await player.start()
         let second = player.recordings[1]
+        let solo = player.editorPosition(player.recordings[0])
+        precondition(solo.count == 1 && solo.previous == nil && solo.next == nil)
+        let firstInGroup = player.editorPosition(second)
+        precondition(firstInGroup.index == 0 && firstInGroup.previous == nil && firstInGroup.next == player.recordings[2].id)
+        precondition(player.editorPosition(player.recordings[4]).next == nil)
+        let originalBytes = try Data(contentsOf: second.sourceURL)
+        await player.refreshVisibleArtist(second)
+        let refreshed = try SavedPlaylists.read(from: store)
+        let both = "Marco Ferraguto • Salvatore Fortunato"
+        precondition(player.recordings[1].artist == both && player.recordings[1].fullArtistCredit == true)
+        precondition(refreshed.lists[1].tracks[1].artist == both && player.queued[1].artist == both)
+        precondition(refreshed.playback?.queue[1].artist == both && player.queued.map(\.id) == copies.map(\.id))
+        precondition(player.bookmark?.track == copies[2].id && player.selection == second.id)
+        precondition(player.recordings[0].fullArtistCredit == nil && !player.transport.active)
+        let afterRefresh = try Data(contentsOf: second.sourceURL)
+        precondition(originalBytes == afterRefresh)
         precondition(player.editTargets(second).count == 4)
         precondition(player.editTargets(second, matchingCredits: true).count == 5)
         let snapshot = try await TagSnapshot.read(second, backend: player.backend)
@@ -436,6 +456,13 @@ struct PlaylistChecks {
         let revised = "Marco Ferraguto\0Salvatore Fortunato\0Guest • 100%"
         try await player.saveTags(second, snapshot: snapshot, edits: ["Artist": revised, "Album artist": names], album: true)
         precondition(player.albums.first?.tracks.count == 5)
+        for i in 0..<5 {
+            let pos = player.editorPosition(player.recordings[i])
+            precondition(pos.index == i && pos.count == 5)
+            precondition(pos.previous == (i == 0 ? nil : player.recordings[i - 1].id))
+            precondition(pos.next == (i == 4 ? nil : player.recordings[i + 1].id))
+        }
+        print("Album editor boundaries and cached DSF artist migration passed")
         for (i, item) in player.recordings.prefix(5).enumerated() {
             let snapshot = try await TagSnapshot.read(item, backend: player.backend)
             precondition(snapshot.values["Artist"] == revised && snapshot.values["Album artist"] == names)
@@ -497,6 +524,10 @@ struct PlaylistChecks {
             let updated = try Data(contentsOf: file)
             precondition(updated[28..<dsf.count] == dsf[28...])
         }
+        let firstDisc = player.editorPosition(disc1)
+        let lastDisc = player.editorPosition(disc2)
+        precondition(firstDisc.previous == nil && firstDisc.next == disc2.id)
+        precondition(lastDisc.previous == disc1.id && lastDisc.next == nil)
         let local = try await TagSnapshot.read(disc1, backend: player.backend)
         try await player.saveTags(disc1, snapshot: local, edits: ["Title": "I", "Track": "9", "Arranger": "Test"])
         precondition(player.recordings[2].trackNumber == "1" && player.recordings[2].trackIndex == 9)

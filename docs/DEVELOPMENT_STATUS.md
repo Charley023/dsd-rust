@@ -1,5 +1,15 @@
 # Development status
 
+## Album editor navigation and artist cache · December 30, 2026 · 0.1.8 build 16 local candidate
+
+Previous and Next follow editable track occurrences in the current album section. The counter uses playlist order. The controls disable at the boundaries, including both on a single track. Moving with edits offers Save and move, Discard and move, or Keep editing. The editor rechecks boundaries after saving in case a changed grouping field split the album. Navigation is independent of the selected playlist row, playback and the broader artist batch feature.
+
+Older saved DSF rows may have only the first artist. A previous single-track save refreshed one entry while its siblings kept the older credit. Visible legacy entries now request a passive artist refresh when idle. Matching playlist and queue copies get the full display credit. Offline entries remain eligible for a later read. No source files are written by this migration.
+
+Both Rust profiles passed 265 unit and 5 integration tests, including the shared format and payload suites. Formatting, documented Clippy, Swift, standalone and strict signing checks passed. Offscreen clicks on a disposable three-track album followed by a different album confirmed disabled endpoints, forward and reverse navigation, unchanged selection and idle transport. Swift checks include singleton, split and merged sections, SACD positions, queue copies, restored credits and unchanged DSF bytes. The original album and playlist were inspected read-only. No physical playback or listener file edits. Manually check the unsaved draft choices on disposable tracks.
+
+The build 16 arm64 DMG passed checksum, raw image comparison, extracted file comparison, Applications link, strict signing and idle helper checks. SHA-256 `c6a0d41534d9fd80d1bbb158784ac1b13893ef7753347bae93c2e5319bbce9e4`. The installed application and baseline CLI are unchanged. No publication.
+
 ## DSF artist consistency · December 30, 2026 · 0.1.8 build 15 local candidate
 
 Artist and Album artist support editable name lists. Copy from Artist transfers the full list. Matching duplicate frames appear once. Conflicting sources are identified separately so the listener can choose a value or edit the list. Saving an edited credit updates and verifies every matching frame, including custom descriptors. Other multi-value fields remain locked.

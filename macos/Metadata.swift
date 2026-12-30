@@ -143,6 +143,7 @@ struct RecordingDetails: View {
         .sheet(isPresented: $form.editing) {
             MetadataEditor(player: player, track: track)
         }
+        .task(id: player.canRefreshArtists) { await player.refreshVisibleArtist(track) }
         .task(id: player.tagRevision) {
             guard track.fallbackFileType == "DSF", track.trackNumber.isEmpty else { return }
             do {
@@ -200,6 +201,7 @@ private final class MetadataDraft: ObservableObject {
         if source?.conflicting(key) == true { resolved.insert(key) }
     }
     @Published var confirm = false
+    @Published var destination: UUID?
     @Published var reset = false
     @Published var imageURL: URL?
     @Published var removeCover = false
@@ -272,9 +274,30 @@ private struct ArtistRows: View {
     }
 }
 
+// Keep the editor independent of the playback queue and the selection behind the sheet.
+private final class MetadataCursor: ObservableObject {
+    @Published var current: UUID?
+}
+
 private struct MetadataEditor: View {
     @ObservedObject var player: Player
     let track: Recording
+    @StateObject private var cursor = MetadataCursor()
+
+    var body: some View {
+        let current = player.recordings.first { $0.id == (cursor.current ?? track.id) } ?? track
+        TrackMetadataForm(player: player, track: current, position: player.editorPosition(current)) { id in
+            cursor.current = id
+        }
+        .id(current.id)
+    }
+}
+
+private struct TrackMetadataForm: View {
+    @ObservedObject var player: Player
+    let track: Recording
+    let position: EditorPosition
+    let move: (UUID) -> Void
     @StateObject private var form = MetadataDraft()
     @Environment(\.dismiss) private var dismiss
 
@@ -285,6 +308,10 @@ private struct MetadataEditor: View {
     private var includesVariants: Bool { count > player.editTargets(track).count }
     private var confirmationTitle: String {
         if form.reset { return "Restore this track from the SACD image?" }
+        if form.destination != nil {
+            if form.album { return "Save changes to \(count) tracks before moving?" }
+            return track.isDiscImage ? "Save local changes before moving?" : "Save changes to this DSF before moving?"
+        }
         if track.isDiscImage { return "Update \(count) local tracks?" }
         return form.album ? "Update \(count) DSF files?" : "Replace \(track.sourceURL.lastPathComponent)?"
     }
@@ -384,8 +411,32 @@ private struct MetadataEditor: View {
         }
     }
 
+    private func navigate(to id: UUID) {
+        guard !form.saving else { return }
+        if changes.isEmpty {
+            move(id)
+        } else {
+            form.reset = false
+            form.destination = id
+            form.confirm = true
+        }
+    }
+
+    private func navigationButton(_ title: String, _ symbol: String, _ target: UUID?) -> some View {
+        Button {
+            if let target { navigate(to: target) }
+        } label: {
+            Image(systemName: symbol).font(.system(size: 12, weight: .semibold))
+                .frame(width: 24, height: 20)
+        }
+        .accessibilityLabel(title).help(title)
+        .disabled(target == nil || form.saving || player.busy)
+    }
+
     private func save() {
         guard let source = form.source else { return }
+        let destination = form.destination
+        form.destination = nil
         form.saving = true
         form.failure = ""
         form.status = "Checking metadata…"
@@ -395,7 +446,13 @@ private struct MetadataEditor: View {
                 try await player.saveTags(track, snapshot: source, edits: changes, album: form.album, reset: form.reset) { n, total in
                     form.status = "Writing and verifying file \(n) of \(total)…"
                 }
-                dismiss()
+                // An album or album-artist change can split the section during the save.
+                let current = player.editorPosition(track)
+                if let destination, destination == current.previous || destination == current.next {
+                    move(destination)
+                } else {
+                    dismiss()
+                }
             } catch {
                 form.failure = error.localizedDescription
                 form.reset = false
@@ -405,7 +462,14 @@ private struct MetadataEditor: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Edit metadata").font(.title2.bold())
+            HStack(spacing: 9) {
+                Text("Edit metadata").font(.title2.bold())
+                Spacer()
+                navigationButton("Previous track in album", "chevron.left", position.previous)
+                Text("\(position.index + 1) of \(position.count)")
+                    .font(.callout.monospacedDigit()).foregroundStyle(Finish.secondary)
+                navigationButton("Next track in album", "chevron.right", position.next)
+            }
             Text(track.isDiscImage ? "\(track.sourceURL.lastPathComponent) · Track \(track.trackNumber)" :
                     track.sourceURL.lastPathComponent).lineLimit(1).truncationMode(.middle).help(track.path)
             Label(track.isDiscImage ? "Saved in Rust in Peace. The SACD image stays unchanged." :
@@ -453,19 +517,28 @@ private struct MetadataEditor: View {
                     .disabled(form.saving || changes.isEmpty || player.busy || player.transport.active || (form.album && count < 2))
             }
         }
-        .padding(22).frame(width: 610, height: form.source == nil ? 280 : 610)
+        .padding(22).frame(width: 610, height: 610)
         .background(Finish.graphite).preferredColorScheme(.dark)
         .interactiveDismissDisabled(form.saving || !changes.isEmpty)
         .alert(confirmationTitle, isPresented: $form.confirm) {
-            Button("Cancel", role: .cancel) { form.reset = false }
-            Button(form.reset ? "Restore" : "Save", action: save)
+            Button(form.destination == nil ? "Cancel" : "Keep editing", role: .cancel) {
+                form.reset = false
+                form.destination = nil
+            }
+            if let destination = form.destination {
+                Button("Discard and move", role: .destructive) { move(destination) }
+            }
+            Button(form.reset ? "Restore" : (form.destination == nil ? "Save" : "Save and move"), action: save)
+                .disabled(form.album && count < 2)
         } message: {
             Text(confirmationText)
         }
         .task {
             do {
                 let snapshot = try await TagSnapshot.read(track, backend: player.backend)
+                try Task.checkCancellation()
                 form.load(snapshot)
+            } catch is CancellationError {
             } catch { form.failure = error.localizedDescription }
         }
     }

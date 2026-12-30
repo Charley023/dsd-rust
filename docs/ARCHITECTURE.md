@@ -90,6 +90,10 @@ In `USB-Timing v1`, convert host tick differences with the recorded timebase. A 
 
 ## Metadata and album artwork
 
+The editor tracks a playlist occurrence within its album section. Each navigation creates a fresh draft. After a save, the proposed destination must still be an adjacent editable occurrence in the same section. Navigation never uses the cross-heading batch selection.
+
+A missing fullArtistCredit marker on a visible DSF entry schedules a passive DSF_ARTIST read while idle. The helper uses the display reader and the same cancellation token as artwork. Swift coalesces paths, updates the artist and marker on matching older playlist and queue entries and saves the current session. Imported and refreshed DSFs already carry the marker.
+
 For DSF Artist and Album artist, each DSF_TAGS triple represents one source frame. Its third field carries a credit label, and NUL separates names within the value. Display bullets are presentation only. Editing a credit replaces every matching value and checks the frame IDs, original descriptors and all decoded names before writing. Unchanged frames stay byte-identical. Only explicit artist-only album saves can span different album artist headings with the same nonempty title and album folder in the current playlist. This does not scan the filesystem.
 
 The DSF editor validates the source independently of the tolerant playback reader. It retains unedited ID3 frame bytes, builds the new tag, streams a sibling temporary file, copies filesystem metadata and syncs it. The helper reopens the data through the DSF reader, compares every byte between the header and tag against the source, and checks file identity, size and timestamps before rename. The check is optimistic and cannot exclude concurrent writes by other applications. Saves commit per file. A confirmed replacement followed by a playlist save failure requires a refresh.

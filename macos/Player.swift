@@ -86,6 +86,9 @@ final class Player: ObservableObject {
 
     @Published private(set) var saved = SavedPlaylists()
     @Published private(set) var tagRevision = 0
+    private var requestedArtists = Set<String>()
+    private var artistRead: Task<Void, Never>?
+    var canRefreshArtists: Bool { ready && !busy && !starting && !transport.active }
     var recordings: [Recording] { saved.current.tracks }
     @Published private(set) var queuedList: UUID?
     private(set) var queued: [Recording] = []
@@ -499,11 +502,12 @@ final class Player: ObservableObject {
         let width = 20
         guard fields.first == "MEDIA_DETAIL", (fields.count - 1).isMultiple(of: width) else { throw invalidReply }
         return stride(from: 1, to: fields.count, by: width).map {
-            let raw = Recording(path: fields[$0], trackNumber: fields[$0 + 1], title: fields[$0 + 2],
+            var raw = Recording(path: fields[$0], trackNumber: fields[$0 + 1], title: fields[$0 + 2],
                       artist: fields[$0 + 3], album: fields[$0 + 4],
                       metadata: ClassicalMetadata(fields[($0 + 5)..<($0 + 17)]),
                       media: MediaInfo(fileType: fields[$0 + 17], rate: fields[$0 + 18],
                                        duration: fields[$0 + 19]))
+            if raw.fallbackFileType == "DSF" { raw.fullArtistCredit = true }
             return applyingEdits ? saved.withLocalEdits(raw) : raw
         }
     }
@@ -1013,6 +1017,53 @@ final class Player: ObservableObject {
 }
 
 extension Player {
+    func editorPosition(_ track: Recording) -> EditorPosition {
+        EditorPosition(track, in: albums)
+    }
+
+    // Only visible pre-migration DSF entries are eligible. One passive read at a
+    // time keeps playback commands from queuing behind an entire album.
+    func refreshVisibleArtist(_ track: Recording) async {
+        guard canRefreshArtists, track.fallbackFileType == "DSF", track.trackNumber.isEmpty,
+              track.fullArtistCredit != true else { return }
+        try? await Task.sleep(nanoseconds: 180_000_000)
+        guard canRefreshArtists, !Task.isCancelled else { return }
+        requestedArtists.insert(track.path)
+        // Scrolling the first row out of view must not cancel the other rows' reads.
+        if artistRead == nil {
+            artistRead = Task { await self.readArtistBatch() }
+        }
+        await artistRead?.value
+    }
+
+    private func readArtistBatch() async {
+        defer { artistRead = nil; requestedArtists.removeAll() }
+        var refreshed = [String: String]()
+        while canRefreshArtists, !Task.isCancelled, let path = requestedArtists.popFirst() {
+            guard refreshed[path] == nil,
+                  let reply = try? await backend.request(["DSF_ARTIST", path]),
+                  reply.count == 2, reply[0] == "DSF_ARTIST" else { continue }
+            refreshed[path] = reply[1]
+        }
+        guard canRefreshArtists, !refreshed.isEmpty else { return }
+        func update(_ item: Recording) -> Recording {
+            guard item.trackNumber.isEmpty, item.fullArtistCredit != true,
+                  let artist = refreshed[item.path] else { return item }
+            var result = item
+            result.artist = artist
+            result.fullArtistCredit = true
+            return result
+        }
+        var snapshot = saved
+        for i in snapshot.lists.indices {
+            snapshot.lists[i].tracks = snapshot.lists[i].tracks.map(update)
+        }
+        queued = queued.map(update)
+        snapshot.playback = memory(selection: selection)
+        saved = snapshot
+        saveProgress()
+    }
+
     func editTargets(_ track: Recording, matchingCredits: Bool = false) -> [Recording] {
         // Inconsistent album artist tags can split a single release into several headings.
         // Only artist-only edits may span headings, within this playlist and album folder.

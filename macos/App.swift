@@ -387,6 +387,7 @@ struct PlayerWindow: View {
                         ForEach(album.tracks) { row in
                             TrackRow(track: row, playing: player.playingRecording?.id == row.id,
                                      backend: player.backend)
+                                .task(id: player.canRefreshArtists) { await player.refreshVisibleArtist(row) }
                                 .tag(row.id)
                                 .onTapGesture(count: 2) { player.playAlbum(album, startingAt: row.id) }
                         }
@@ -777,6 +778,7 @@ private struct QueueView: View {
             }
             List(player.queued, selection: $selection.track) { track in
                 TrackRow(track: track, playing: player.playingRecording?.id == track.id, backend: player.backend)
+                    .task(id: player.canRefreshArtists) { await player.refreshVisibleArtist(track) }
                     .tag(track.id)
                     .onTapGesture(count: 2) { player.playQueued(track.id) }
             }

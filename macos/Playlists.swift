@@ -5,11 +5,13 @@ struct Recording: Identifiable, Codable {
     let path: String
     let trackNumber: String
     let title: String
-    let artist: String
+    var artist: String
     let album: String
     var metadata: ClassicalMetadata?
     var media: MediaInfo?
     var extraTags: TagValues?
+    // Older playlist snapshots cached only the first artist in a DSF text frame.
+    var fullArtistCredit: Bool?
     var sourceURL: URL { URL(fileURLWithPath: path) }
 
     func copyForQueue() -> Self {
@@ -144,6 +146,23 @@ private struct AlbumKey: Hashable {
     let location: String
     let title: String
     let artist: String
+}
+
+struct EditorPosition {
+    let index: Int
+    let count: Int
+    let previous: UUID?
+    let next: UUID?
+
+    init(_ track: Recording, in albums: [AlbumGroup]) {
+        // Use ordered occurrences, not editable track numbers or the wider credit batch scope.
+        let items = albums.first { $0.ids.contains(track.id) }?.tracks.filter(\.canEditTags) ?? [track]
+        let i = items.firstIndex { $0.id == track.id } ?? 0
+        index = i
+        count = items.count
+        previous = i > 0 ? items[i - 1].id : nil
+        next = i + 1 < items.count ? items[i + 1].id : nil
+    }
 }
 
 struct AlbumGroup: Identifiable {
