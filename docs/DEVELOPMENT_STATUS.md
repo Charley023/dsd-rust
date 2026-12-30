@@ -1,5 +1,11 @@
 # Development status
 
+## Release 0.1.8 · December 30, 2026 · build 17
+
+The owner approved the build 17 source on `main` and the arm64 installer for the latest GitHub release. The [README](../README.md) and [0.1.8 notes](releases/0.1.8.md) cover nested imports, album navigation and shared credits, direct DSF replacement, backup requirements and local SACD corrections. The application and installer are unchanged from build 17.
+
+Rechecked 267 unit tests and 5 integration tests in each Rust profile, formatting, documented Clippy, Swift playlist and metadata checks, standalone lifecycle and strict signing with the staged app. The arm64 disk image passed verification and matched the recorded SHA-256. Checked the documentation links, shell syntax and version against the app. The baseline CLI is unchanged. No new physical playback tests. The manual external-drive and SACD checks in [Testing](TESTING.md#metadata-editing) remain separate from these results.
+
 ## Recursive folder import · December 30, 2026 · 0.1.8 build 17 local candidate
 
 Dropping a folder or choosing Add folder now walks all nested directories once per selection. The playlist shows an import indicator. The importer skips dot-prefixed entries and avoids directory symlink loops. It sorts paths within each selected root, keeps the existing album and disc ordering, and suppresses repeated paths and logical tracks from overlapping inputs. Separate imports still allow deliberate duplicates. No library monitoring, automatic startup scan, playback or DAC changes. A failed or empty selection leaves the existing playlist intact.

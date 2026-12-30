@@ -12,23 +12,22 @@ recordings to add and when to take control of the DAC.
 Built on [A.L.’s dsd-rust](https://github.com/xenide/dsd-rust) with a native
 SwiftUI interface and a shared Rust playback engine.
 
-**[Download Rust in Peace 0.1.7 for Apple silicon](https://github.com/Charley023/rust-in-peace/releases/download/v0.1.7/Rust-in-Peace-0.1.7-build13-arm64.dmg)**
+**[Download Rust in Peace 0.1.8 for Apple silicon](https://github.com/Charley023/rust-in-peace/releases/download/v0.1.8/Rust-in-Peace-0.1.8-build17-arm64.dmg)**
 
-Build 13 · macOS 13 or later · 2.1 MiB · [Release notes](docs/releases/0.1.7.md)
+Build 17 · macOS 13 or later · 2.36 MiB · [Release notes](docs/releases/0.1.8.md)
 
-[First album](#play-your-first-album) · [Native DSD and DoP](#native-dsd-and-dop) · [DAC examples](#read-the-signal-path) · [Troubleshooting](#if-playback-is-interrupted) · [Build from source](#build-from-source)
+[First album](#play-your-first-album) · [Edit metadata](#edit-recording-metadata) · [Native DSD and DoP](#native-dsd-and-dop) · [DAC examples](#read-the-signal-path) · [Troubleshooting](#if-playback-is-interrupted) · [Build from source](#build-from-source)
 
-## What changed in 0.1.7
+## What changed in 0.1.8
 
-- **Native DSD is optional.** Keep automatic transport selection or limit DSD
-  playback to DoP. Click **Experimental** or the circled exclamation mark beside
-  it to read about direct USB access while you listen.
-- **More time to recover from delays.** Native playback now queues 256 ms of
-  USB audio and buffers up to 1.5 seconds from disk. This helps when a drive
-  is slow to respond after a pause. Startup and seek prefill targets are unchanged.
-- **SACD playback fix.** Some valid DST frames could stop playback mid-track.
-  After the fix, all 21 stereo DSD64 tracks on the affected test image matched
-  the corresponding DSF files bit for bit in an offline comparison.
+- **Import a whole collection in one drop.** Drag a parent folder into a
+  playlist to add recordings from every subfolder, including multi-disc albums.
+- **Edit recording details.** Save tags and front covers directly to DSF files.
+  For SACD images, the player keeps your corrections locally and leaves the
+  image untouched.
+- **Clean up album credits.** Edit performers individually, copy the artist
+  list to the album artist field, or apply shared changes across an album.
+  Older playlists now refresh incomplete DSF artist credits when idle.
 
 ## Install
 
@@ -50,10 +49,10 @@ If you saved the DMG in Downloads, run this command in Terminal and compare the
 result with the checksum below.
 
 ```sh
-shasum -a 256 "$HOME/Downloads/Rust-in-Peace-0.1.7-build13-arm64.dmg"
+shasum -a 256 "$HOME/Downloads/Rust-in-Peace-0.1.8-build17-arm64.dmg"
 ```
 
-`2cd1f09b2e05cd8a83f247f61daa1b628ac825424e00c624df87eefdd96315d5`
+`ac2b028b991b2a771296e00e2854b5072913709b28cc541e61be72b86ad182d2`
 
 </details>
 
@@ -62,9 +61,9 @@ shasum -a 256 "$HOME/Downloads/Rust-in-Peace-0.1.7-build13-arm64.dmg"
 1. Connect a DSD-capable DAC, set a comfortable volume on your hardware,
    and select the DAC under **Output**.
 2. Drag files or folders from Finder, or use **Add files…** or **Add folder…**.
-   A folder can contain several albums in separate subfolders. An SACD ISO
-   opens as individual tracks. Finder’s **Open With → Rust in Peace** also
-   works for individual files.
+   **Importing recordings…** appears while the player searches the
+   selected folders and their subfolders. An SACD ISO opens as individual
+   tracks. Finder’s **Open With → Rust in Peace** also works for single files.
 3. Double-click the album title to play it, even when the album is collapsed.
    Press **⌘I** to see the source rate, active transport, and output device.
 
@@ -99,13 +98,37 @@ one track or the whole queue.
 - **Credits and artwork.** Select a track to see available cover art, composer,
   work, movement, conductor, orchestra, and soloist. The playlist and queue
   show each track’s format, rate, and duration. Use **Refresh playlist metadata**
-  after editing tags or to store missing durations before ejecting a drive.
-- **Folders and drives.** Starting with 0.1.8 build 17, dropping a folder or
-  choosing **Add folder…** imports supported recordings at every level in one
-  pass. Dot-prefixed files and folders are skipped, as are links to directories.
-  Selecting a parent folder and a subfolder together adds each track once.
-  The player does not monitor folders for changes. Playlists reference files
-  by path, so reconnect an external drive at the same path before playback.
+  after editing tags in another app or to store durations before ejecting a drive.
+- **Folders and drives.** Folder imports skip dot-prefixed entries and links
+  to directories. Select a parent and child folder together and each track is
+  added once. Adding the folder again later can create duplicates. The player
+  never monitors folders for changes. Reconnect external drives at the same
+  path so the playlist can find your recordings.
+
+## Edit recording metadata
+
+Stop playback, select a DSF file or SACD track, and click the pencil
+beside **Recording details**. Use the arrows to move between tracks in that
+album. At either end, the corresponding arrow is disabled. If you have unsaved
+changes, you can save, discard, or stay on the current track.
+
+To make credits consistent across an album, start with a track that has the
+right names. Use **+** and **−** to adjust the list or **Copy from Artist** to
+fill in **Album artist**. Select **Apply changed fields** and check the count
+before saving. To reuse an existing credit unchanged, select **Use this value
+across the album**. For DSF artist-only edits, the count can include tracks
+under different album artist headings in the same playlist if their album
+title and folder match.
+
+| Source | Where your edits go |
+| --- | --- |
+| DSF | **Save to DSF…** writes tags and optional front cover art to the file. The player verifies the tags and compares the audio byte for byte before replacing the original. |
+| SACD ISO | Corrections stay in the player’s playlist store, keyed by image path and track. **Restore original metadata** removes the local edits for that track. |
+| DSDIFF, FLAC and cue sheets | Read-only in the player. |
+
+> **Back up DSF files before editing.** Leave room on the source drive for a
+> temporary copy of the largest file. The player saves one file at a time.
+> If a batch stops, completed edits remain in place. The player keeps no backup.
 
 ## Formats and playback
 
