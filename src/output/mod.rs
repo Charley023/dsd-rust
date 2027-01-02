@@ -40,10 +40,11 @@ pub fn list_devices() -> Result<Vec<DeviceSummary>> {
     let mut summaries = Vec::new();
     for device in Device::all()? {
         let name = device.name().unwrap_or_else(|_| "<unnamed>".to_owned());
+        let uid = device.uid().unwrap_or_default();
         summaries.push(DeviceSummary {
-            native_dsd: native_rates(&native, &name),
+            native_dsd: native_rates(&native, &uid),
             name,
-            uid: device.uid().unwrap_or_default(),
+            uid,
             is_default: default == Some(device),
             current_rate: device.nominal_sample_rate().unwrap_or(0.0),
             dop_rates: supported_dop_rates(&device),
@@ -58,8 +59,8 @@ pub fn list_devices() -> Result<Vec<DeviceSummary>> {
 /// The clock is shared with the PCM path, so its range report lists PCM rates too. A frame
 /// rate counts here only when 32 DSD bits per frame lands on a real DSD rate, which is what
 /// separates 352800 Hz carrying DSD256 from 352800 Hz carrying PCM.
-fn native_rates(dacs: &[Dac], core_audio_name: &str) -> Vec<u32> {
-    let Some(dac) = dacs.iter().find(|dac| dac.matches(core_audio_name)) else {
+fn native_rates(dacs: &[Dac], uid: &str) -> Vec<u32> {
+    let Some(dac) = dacs.iter().find(|dac| dac.matches(uid)) else {
         return Vec::new();
     };
     let Ok(clock) = dac.clock_rates() else {
@@ -156,14 +157,33 @@ pub fn find_device(query: Option<&str>) -> Result<(Device, String)> {
         return Ok((device, name));
     };
 
-    let needle = query.to_lowercase();
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        bail!("empty output selector");
+    }
+    let mut candidates = Vec::new();
     let mut names = Vec::new();
     for device in Device::all()? {
         let name = device.name().unwrap_or_default();
-        if name.to_lowercase().contains(&needle) || device.uid().unwrap_or_default() == query {
+        if device.uid().is_ok_and(|uid| uid == query) {
             return Ok((device, name));
         }
+        if name.to_lowercase().contains(&needle) {
+            candidates.push((device, name.clone()));
+        }
         names.push(name);
+    }
+    if candidates
+        .iter()
+        .any(|(_, name)| name.to_lowercase() == needle)
+    {
+        candidates.retain(|(_, name)| name.to_lowercase() == needle);
+    }
+    if candidates.len() > 1 {
+        bail!("multiple outputs match {query:?}, select a unique device UID");
+    }
+    if let Some(output) = candidates.pop() {
+        return Ok(output);
     }
     bail!(
         "no output device matches {query:?}; available: {}",

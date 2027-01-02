@@ -232,8 +232,12 @@ impl Device {
 
     /// The process holding the device exclusively, or `None` when it is free.
     pub fn hog_owner(&self) -> Option<libc::pid_t> {
-        let owner: libc::pid_t = get(self.0, &address(kAudioDevicePropertyHogMode, OUTPUT)).ok()?;
-        (owner >= 0).then_some(owner)
+        self.hog_mode().ok().filter(|owner| *owner >= 0)
+    }
+
+    /// Preserve the distinction between an unowned device (-1) and a failed query.
+    pub(super) fn hog_mode(&self) -> Result<libc::pid_t> {
+        get(self.0, &address(kAudioDevicePropertyHogMode, OUTPUT))
     }
 
     /// Ask the device to hand the IOProc the raw stream format instead of mixed float.

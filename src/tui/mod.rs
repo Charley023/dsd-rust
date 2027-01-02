@@ -14,8 +14,9 @@ use ratatui::crossterm::terminal::{
 };
 
 use crate::engine::Engine;
-use crate::output::stream::release_claimed_device;
-use crate::output::usb::device::release_claimed_dac;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 use crate::player::{PlayOptions, Target};
 use crate::tui::browser::Browser;
 
@@ -52,7 +53,7 @@ pub fn run(dir: PathBuf, device: Option<&str>, options: PlayOptions) -> Result<(
 
 impl App {
     fn event_loop(&mut self, terminal: &mut ratatui::DefaultTerminal) -> Result<()> {
-        while !self.quit {
+        while !self.quit && !INTERRUPTED.load(Ordering::Acquire) {
             let status = self.engine.status();
             terminal.draw(|frame| view::draw(frame, &self.browser, &status))?;
             if !event::poll(TICK)? {
@@ -123,17 +124,8 @@ impl App {
 }
 
 fn enter_terminal() -> Result<ratatui::DefaultTerminal> {
-    // The device is claimed on the worker thread, so a signal that kills this process has to
-    // hand it back itself - and put the terminal back, or the shell is left in raw mode. A
-    // DAC held for native DSD needs re-enumerating too, or it stays missing from Core Audio
-    // until it is physically replugged.
-    ctrlc::set_handler(|| {
-        leave_terminal();
-        release_claimed_device();
-        release_claimed_dac();
-        crate::diagnostics::finish();
-        std::process::exit(130);
-    })?;
+    // Let the normal shutdown path retire the engine and restore the terminal.
+    ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::Release))?;
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         leave_terminal();

@@ -1,6 +1,6 @@
 import Foundation
 
-struct Recording: Identifiable, Codable {
+struct Recording: Identifiable, Codable, Equatable {
     var id = UUID()
     let path: String
     let trackNumber: String
@@ -64,7 +64,7 @@ struct Recording: Identifiable, Codable {
     }
 }
 
-struct MediaInfo: Codable {
+struct MediaInfo: Codable, Equatable {
     let fileType: String
     let sampleRateHz: UInt32?
     let durationSeconds: Double?
@@ -97,7 +97,7 @@ struct MediaInfo: Codable {
     }
 }
 
-struct ClassicalMetadata: Codable {
+struct ClassicalMetadata: Codable, Equatable {
     let albumArtist: String
     let composer: String
     let conductor: String
@@ -235,8 +235,23 @@ struct AlbumGroup: Identifiable {
 }
 
 /// Window-local visibility follows track occurrences, even for albums with identical titles.
-struct AlbumDisclosure {
+struct AlbumDisclosure: Equatable {
     private var expanded: Set<UUID> = []
+
+    struct Heading: Equatable {
+        let id: UUID
+        let row: Int
+    }
+
+    func heading(for id: UUID?, in albums: [AlbumGroup]) -> Heading? {
+        guard let id else { return nil }
+        var row = 0
+        for album in albums {
+            if album.id == id { return Heading(id: id, row: row) }
+            row += 1 + (isCollapsed(album) ? 0 : album.tracks.count)
+        }
+        return nil
+    }
 
     func isCollapsed(_ album: AlbumGroup) -> Bool {
         !album.tracks.contains { expanded.contains($0.id) }
@@ -284,9 +299,27 @@ struct Bookmark: Codable {
     let elapsed: Double
 }
 
+enum DSDMode: String, Codable, CaseIterable {
+    case automatic
+    case dopOnly = "dop-only"
+    case nativeOnly = "native-only"
+
+    var label: String {
+        switch self {
+        case .automatic: return "Automatic"
+        case .dopOnly: return "DoP only"
+        case .nativeOnly: return "Native only"
+        }
+    }
+}
+
 struct PlaybackMemory: Codable {
     var output = ""
-    var allowNativeDSD: Bool? // Absent in older stores, which used automatic fallback.
+    var allowNativeDSD: Bool? // Retain the old toggle for earlier builds.
+    var dsdMode: DSDMode?
+    var resolvedDSDMode: DSDMode {
+        dsdMode ?? (allowNativeDSD == false ? .dopOnly : .automatic)
+    }
     var repeatMode: RepeatMode = .off
     var selection: UUID?
     var queue: [Recording] = []

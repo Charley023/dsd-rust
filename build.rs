@@ -61,7 +61,7 @@ mod macos {
             .allowlist_function("IOServiceAddMatchingNotification")
             .allowlist_function("IORegistryEntryGet(ChildIterator|RegistryEntryID)")
             .allowlist_function("IOObjectConformsTo")
-            .allowlist_function("CF(NumberGetValue|GetTypeID|NumberGetTypeID)")
+            .allowlist_function("CF(NumberGetValue|GetTypeID|NumberGetTypeID|StringGetTypeID)")
             .allowlist_var("kCFRunLoopRunHandledSource")
             .allowlist_var("kIOFirstPublishNotification")
             .allowlist_var("kIOServicePlane")

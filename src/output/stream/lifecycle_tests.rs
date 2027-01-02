@@ -64,7 +64,7 @@ pub(crate) fn output(running: bool) -> Output {
         running,
         closed: false,
         restore_mixing: false,
-        was_default_output: false,
+        displaced_output: None,
         physical_layout: layout,
         virtual_layout: layout,
         encoding: Encoding::Float32,
@@ -245,4 +245,91 @@ fn failed_probe_rollback_is_distinct_from_an_unsupported_rate() {
 pub(crate) fn simulated_restore_failure() -> Result<()> {
     inject(&["restore"]);
     output(false).close_with(restore_failure)
+}
+
+#[test]
+fn handover_trace_distinguishes_blocked_start_from_retry_and_stop() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    // Isolate the process-wide diagnostics session and its panic hook.
+    if std::env::var_os("DSD_TEST_HANDOVER").is_none() {
+        let dir = crate::test_dir::tempdir().unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "output::stream::lifecycle_tests::handover_trace_distinguishes_blocked_start_from_retry_and_stop"])
+            .env("DSD_TEST_HANDOVER", "1")
+            .env("DSD_PLAYER_LOG_DIR", dir.path())
+            .output().unwrap();
+        assert!(child.status.success(), "{child:?}");
+        let mut traces = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("DSD-Handover-")
+            })
+            .map(|path| {
+                assert_eq!(
+                    fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+                fs::read_to_string(path).unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(traces.len(), 2);
+        traces.sort_by_key(|trace| !trace.contains("sequence=0 "));
+        let failed = &traces[0];
+        let retry = &traces[1];
+        assert!(failed.contains("reason=playback dropped=0"));
+        assert!(failed.contains("AudioDeviceStart_end status=35"));
+        assert!(failed.contains("hal_close_end ok=true"));
+        assert!(!failed.contains("AudioDeviceStop_end"));
+        assert!(!failed.contains("test.dsf"));
+        assert!(retry.contains("reason=stopped dropped=0"));
+        assert!(retry.contains("AudioDeviceStart_end status=0"));
+        assert!(retry.contains("AudioDeviceStop_end status=0"));
+        assert!(!retry.contains("status=35"));
+        let mut last = 0;
+        for trace in &traces {
+            for line in trace.lines().skip(2) {
+                let now = line.split_once(' ').unwrap().0.parse::<u128>().unwrap();
+                assert!(now >= last);
+                last = now;
+            }
+        }
+        return;
+    }
+
+    crate::diagnostics::start("test");
+    inject(&[]);
+    let stop = AtomicBool::new(false);
+    let mut first = output(false);
+    let error = first
+        .start_with(
+            &stop,
+            |_| Ok(()),
+            |_, _| {
+                std::thread::sleep(START_TIMEOUT);
+                EAGAIN
+            },
+        )
+        .unwrap_err();
+    assert!(
+        error
+            .downcast_ref::<DeviceBusy>()
+            .unwrap()
+            .blocked_for_start_timeout()
+    );
+    first.close().unwrap();
+    crate::diagnostics::report("playback", "test.dsf simulated failure");
+    crate::diagnostics::stopped();
+
+    let mut second = output(false);
+    second.start_with(&stop, |_| Ok(()), |_, _| 0).unwrap();
+    second.close().unwrap();
+    crate::diagnostics::stopped();
+    crate::diagnostics::finish();
+    assert_eq!(calls(), ["destroy", "stop", "destroy"]);
 }

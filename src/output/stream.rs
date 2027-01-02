@@ -1,7 +1,7 @@
 use std::cmp::Reverse;
 use std::os::raw::c_void;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -22,6 +22,7 @@ use lifecycle_tests::{
 use rtrb::Consumer;
 use tracing::debug;
 
+use crate::diagnostics::handover::record;
 use crate::dop::{self, Marker, SILENCE_PAYLOAD};
 use crate::output::encoding::Encoding;
 use crate::output::hal::{self, Device, Stream};
@@ -31,10 +32,13 @@ use crate::output::hal::{self, Device, Stream};
 pub struct PlaybackState {
     pub frames_played: AtomicU64,
     pub callbacks: AtomicU64,
+    pub layout_failed: AtomicBool,
     pub eof: Arc<AtomicBool>,
     pub underrun_frames: AtomicU64,
     /// Native reader occupancy at the end of the last transfer fill, excluding USB.
     pub native_ring_frames: AtomicU64,
+    pub(crate) splice: super::usb::stream::Splice,
+    pub(crate) usb_start: super::usb::stream::Startup,
     /// Set to drop whatever is queued and send carrier silence, so playback ends without a pop.
     pub silence: AtomicBool,
     /// Set to hold the queue where it is and send carrier silence, so a DSD stream keeps lock.
@@ -92,6 +96,7 @@ struct IoContext {
     consumer: Consumer<i32>,
     channels: usize,
     stream_index: usize,
+    output_channels: usize,
     encoding: Encoding,
     carrier: Carrier,
     marker: Marker,
@@ -100,6 +105,17 @@ struct IoContext {
 
 impl IoContext {
     fn fill(&mut self, out: &mut [u8], stream_channels: usize) {
+        let stride = self.encoding.bytes_per_sample() * self.output_channels;
+        if self.state.layout_failed.load(Ordering::Relaxed)
+            || stream_channels != self.output_channels
+            || stream_channels < self.channels
+            || stride == 0
+            || out.len() % stride != 0
+        {
+            out.fill(0);
+            self.state.layout_failed.store(true, Ordering::Release);
+            return;
+        }
         let Self {
             consumer,
             channels,
@@ -177,15 +193,25 @@ unsafe extern "C" fn io_proc(
     _output_time: *const AudioTimeStamp,
     client: *mut c_void,
 ) -> OSStatus {
-    if client.is_null() || output.is_null() {
+    if client.is_null() {
         return 0;
     }
     let context = unsafe { &mut *client.cast::<IoContext>() };
+    if output.is_null() {
+        context.state.layout_failed.store(true, Ordering::Release);
+        return 0;
+    }
     let list = unsafe { &mut *output };
     let buffers = unsafe {
         std::slice::from_raw_parts_mut(list.mBuffers.as_mut_ptr(), list.mNumberBuffers as usize)
     };
 
+    if buffers
+        .get(context.stream_index)
+        .is_none_or(|b| b.mData.is_null() || b.mDataByteSize == 0)
+    {
+        context.state.layout_failed.store(true, Ordering::Release);
+    }
     for (index, buffer) in buffers.iter_mut().enumerate() {
         let bytes = buffer.mDataByteSize as usize;
         if buffer.mData.is_null() || bytes == 0 {
@@ -232,7 +258,9 @@ const VIRTUAL_FORMAT_TIMEOUT: Duration = Duration::from_millis(500);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// The DSD rates a DoP link can carry, as PCM frame rates.
-pub const DOP_PCM_RATES: [u32; 4] = [176_400, 352_800, 705_600, 1_411_200];
+pub const DOP_PCM_RATES: [u32; 8] = [
+    176_400, 192_000, 352_800, 384_000, 705_600, 768_000, 1_411_200, 1_536_000,
+];
 
 fn carries_rate(ranged: &AudioStreamRangedDescription, rate: u32) -> bool {
     let wanted = f64::from(rate);
@@ -275,6 +303,14 @@ fn score(
 
 /// PCM rates from the DSD family that this device can carry with at least 24 bits.
 pub fn supported_dop_rates(device: &Device) -> Vec<u32> {
+    dop_layouts(device)
+        .into_iter()
+        .map(|(rate, _)| rate)
+        .collect()
+}
+
+/// Keep channel capacity associated with each advertised carrier.
+pub(crate) fn dop_layouts(device: &Device) -> Vec<(u32, u32)> {
     let mut rates = Vec::new();
     let Ok(streams) = device.output_streams() else {
         return rates;
@@ -284,16 +320,23 @@ pub fn supported_dop_rates(device: &Device) -> Vec<u32> {
             continue;
         };
         for rate in DOP_PCM_RATES {
-            let usable = formats.iter().any(|ranged| {
-                carries_rate(ranged, rate)
-                    && ranged.mFormat.mFormatID == kAudioFormatLinearPCM
-                    && Encoding::from_format(&ranged.mFormat).is_ok()
-            });
-            if usable && !rates.contains(&rate) {
-                rates.push(rate);
+            let channels = formats
+                .iter()
+                .filter(|ranged| {
+                    carries_rate(ranged, rate)
+                        && ranged.mFormat.mFormatID == kAudioFormatLinearPCM
+                        && Encoding::from_format(&ranged.mFormat).is_ok()
+                })
+                .map(|r| r.mFormat.mChannelsPerFrame)
+                .max()
+                .unwrap_or(0);
+            if channels > 0 {
+                rates.push((rate, channels));
             }
         }
     }
+    rates.sort_unstable_by(|a, b| b.cmp(a));
+    rates.dedup_by_key(|item| item.0);
     rates.sort_unstable();
     rates
 }
@@ -326,12 +369,25 @@ pub struct Output {
     closed: bool,
     restore_mixing: bool,
     /// Set when this device was the system output before exclusive use moved it away.
-    was_default_output: bool,
+    displaced_output: Option<Device>,
     physical_layout: AudioStreamBasicDescription,
     virtual_layout: AudioStreamBasicDescription,
     pub encoding: Encoding,
     pub buffer_frames: u32,
     pub state: Arc<PlaybackState>,
+}
+
+// These observations never gate output. Device zero is the offline HAL fixture.
+fn observe_hal(stage: &str, device: Device) {
+    if device.0 == 0 || !crate::diagnostics::active() {
+        return;
+    }
+    let owner = device.hog_mode().ok();
+    let rate = device.nominal_sample_rate().ok();
+    record(format_args!(
+        "hal_snapshot stage={stage} device={} hog_pid={owner:?} nominal_hz={rate:?}",
+        device.0
+    ));
 }
 
 impl Output {
@@ -359,6 +415,11 @@ impl Output {
         let original_format = stream.physical_format()?;
         let original_rate = device.nominal_sample_rate()?;
         let original_virtual = stream.virtual_format()?;
+        record(format_args!(
+            "hal_selected device={} stream={} nominal_hz={original_rate} physical_hz={} virtual_hz={} requested_hz={pcm_rate}",
+            device.0, stream.0, original_format.mSampleRate, original_virtual.mSampleRate
+        ));
+        observe_hal("before_claim", device);
         let original_buffer = buffer_frames
             .map(|_| device.buffer_frame_size())
             .transpose()?;
@@ -369,7 +430,9 @@ impl Output {
         let mut restore_mixing = false;
         if exclusive {
             crate::player::check_cancelled(stop)?;
-            match device.set_hog_mode(unsafe { libc::getpid() }) {
+            let claim = device.set_hog_mode(unsafe { libc::getpid() });
+            record(format_args!("hal_claim ok={}", claim.is_ok()));
+            match claim {
                 Ok(()) => hogged = true,
                 Err(error) => {
                     if let Some(owner) = device.hog_owner() {
@@ -416,7 +479,11 @@ impl Output {
             running: false,
             closed: false,
             restore_mixing,
-            was_default_output,
+            displaced_output: if was_default_output && hogged {
+                Device::default_output().ok().filter(|d| *d != device)
+            } else {
+                None
+            },
             physical_layout: original_format,
             virtual_layout: original_virtual,
             encoding: Encoding::Float32,
@@ -424,9 +491,13 @@ impl Output {
             state: Arc::new(PlaybackState::default()),
         };
 
-        output.publish_claim();
         let setup = (|| -> Result<()> {
-            if let Err(error) = device.set_nominal_sample_rate(f64::from(pcm_rate)) {
+            let set_rate = device.set_nominal_sample_rate(f64::from(pcm_rate));
+            record(format_args!(
+                "set_nominal requested_hz={pcm_rate} ok={}",
+                set_rate.is_ok()
+            ));
+            if let Err(error) = set_rate {
                 debug!("nominal sample rate not settable directly: {error}");
             }
             output.physical_layout =
@@ -435,6 +506,13 @@ impl Output {
             let virtual_format =
                 negotiate_virtual_format(&stream, &output.physical_layout, exclusive, stop)?;
             output.virtual_layout = virtual_format;
+            record(format_args!(
+                "hal_configured physical_hz={} virtual_hz={} channels={}",
+                output.physical_layout.mSampleRate,
+                virtual_format.mSampleRate,
+                virtual_format.mChannelsPerFrame
+            ));
+            observe_hal("configured", device);
             anyhow::ensure!(
                 virtual_format.mChannelsPerFrame >= u32::from(channels),
                 "virtual output has too few channels"
@@ -455,6 +533,7 @@ impl Output {
                 consumer,
                 channels: channels as usize,
                 stream_index,
+                output_channels: virtual_format.mChannelsPerFrame as usize,
                 encoding: output.encoding,
                 carrier,
                 marker: Marker::new(),
@@ -482,6 +561,10 @@ impl Output {
                 &mut proc_id,
             )
         };
+        record(format_args!(
+            "hal_bind status={status} registered={}",
+            proc_id.is_some()
+        ));
         if status != 0 {
             bail!(
                 "AudioDeviceCreateIOProcID failed: {}",
@@ -496,11 +579,8 @@ impl Output {
         Ok(())
     }
 
-    /// A device that has just changed sample rate rejects the start of a callback bound
-    /// before the change, so a refused start rebinds the callback and tries again.
-    /// Mirror the claim into the global record the signal path reads.
-    fn publish_claim(&self) {
-        let reclaim = Reclaim {
+    fn reclaim(&self) -> Reclaim {
+        Reclaim {
             device: self.device,
             stream: self.stream,
             format: self.original_format,
@@ -509,9 +589,8 @@ impl Output {
             buffer: self.original_buffer,
             restore_mixing: self.restore_mixing,
             hogged: self.hogged,
-            was_default_output: self.was_default_output,
-        };
-        *CLAIMED.lock().unwrap_or_else(|error| error.into_inner()) = Some(reclaim);
+            displaced_output: self.displaced_output,
+        }
     }
 
     pub fn start(&mut self, stop: &AtomicBool) -> Result<()> {
@@ -547,13 +626,21 @@ impl Output {
             crate::player::check_cancelled(stop)?;
             validate(self)?;
             crate::player::check_cancelled(stop)?;
+            record(format_args!(
+                "AudioDeviceStart_begin device={} stream={}",
+                self.device.0, self.stream.0
+            ));
             let started = Instant::now();
             let status = start(self.device.0, self.proc_id);
+            let returned = Instant::now();
+            record(format_args!(
+                "AudioDeviceStart_end status={status} call_us={}",
+                returned.duration_since(started).as_micros()
+            ));
             if status == 0 {
                 self.running = true;
                 return crate::player::check_cancelled(stop);
             }
-            let returned = Instant::now();
             if returned >= deadline {
                 if status == EAGAIN {
                     return Err(DeviceBusy {
@@ -600,17 +687,23 @@ impl Output {
     }
 
     pub fn close(&mut self) -> Result<()> {
-        self.close_with(take_claim)
+        let original = self.reclaim();
+        self.close_with(|| restore(&original))
     }
 
     fn close_with(&mut self, release: impl FnOnce() -> Result<()>) -> Result<()> {
         if std::mem::replace(&mut self.closed, true) {
             return Ok(());
         }
+        record(format_args!(
+            "hal_close_begin device={} stream={} running={} restore_hz={}",
+            self.device.0, self.stream.0, self.running, self.original_rate
+        ));
         let mut errors = Vec::new();
         self.state.silence.store(true, Ordering::Release);
         if std::mem::take(&mut self.running) {
             let status = unsafe { AudioDeviceStop(self.device.0, self.proc_id) };
+            record(format_args!("AudioDeviceStop_end status={status}"));
             if status != 0 {
                 self.retain_client();
                 errors.push(format!(
@@ -619,7 +712,9 @@ impl Output {
                 ));
             }
         }
-        if let Err(error) = self.unbind() {
+        let unbound = self.unbind();
+        record(format_args!("hal_unbind ok={}", unbound.is_ok()));
+        if let Err(error) = unbound {
             errors.push(error.0);
         }
         let context = std::mem::replace(&mut self.context, std::ptr::null_mut());
@@ -627,9 +722,14 @@ impl Output {
             // No registration, or successful stop (if started) and destroy.
             drop(unsafe { Box::from_raw(context) });
         }
-        if let Err(error) = release() {
+        record(format_args!("hal_restore_begin"));
+        let restored = release();
+        record(format_args!("hal_restore_end ok={}", restored.is_ok()));
+        if let Err(error) = restored {
             errors.push(format!("{error:#}"));
         }
+        observe_hal("after_close", self.device);
+        record(format_args!("hal_close_end ok={}", errors.is_empty()));
         if errors.is_empty() {
             Ok(())
         } else {
@@ -669,7 +769,7 @@ impl std::fmt::Display for CleanupFailure {
 
 impl std::error::Error for CleanupFailure {}
 
-/// Everything a claimed device needs undone, in a form a signal handler can act on.
+/// State owned by this output until callbacks retire.
 #[derive(Clone, Copy)]
 struct Reclaim {
     device: Device,
@@ -680,14 +780,14 @@ struct Reclaim {
     buffer: Option<u32>,
     restore_mixing: bool,
     hogged: bool,
-    was_default_output: bool,
+    displaced_output: Option<Device>,
 }
 
-/// The device this process currently holds, so a signal can hand it back even though the
-/// owning [`Output`] lives on another thread and will never be dropped.
-static CLAIMED: Mutex<Option<Reclaim>> = Mutex::new(None);
-
 fn restore(reclaim: &Reclaim) -> Result<()> {
+    #[cfg(test)]
+    if reclaim.device == Device(0) {
+        return Ok(());
+    } // simulated callback, no HAL claim
     let mut errors = Vec::new();
     // Wait for the restore to land: leaving a reconfiguration in flight makes the next
     // track's format change fail with EAGAIN.
@@ -734,9 +834,9 @@ fn restore(reclaim: &Reclaim) -> Result<()> {
         errors.push(format!("could not release exclusive access: {error}"));
     }
     // Claiming a device moves the system output elsewhere, and macOS does not move it back.
-    if reclaim.was_default_output {
+    if let Some(displaced) = reclaim.displaced_output {
         let result = Device::default_output().and_then(|current| {
-            if current != reclaim.device {
+            if current == displaced {
                 reclaim.device.make_default_output()
             } else {
                 Ok(())
@@ -750,22 +850,6 @@ fn restore(reclaim: &Reclaim) -> Result<()> {
     }
     anyhow::ensure!(errors.is_empty(), "{}", errors.join("; "));
     Ok(())
-}
-
-/// Hand back whatever device this process holds. Safe to call from the signal thread, and
-/// safe to call twice: the second call finds nothing to do.
-pub fn release_claimed_device() {
-    if let Err(error) = take_claim() {
-        crate::diagnostics::output_error(format!("{error:#}"));
-    }
-}
-
-fn take_claim() -> Result<()> {
-    let claimed = CLAIMED
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .take();
-    claimed.as_ref().map_or(Ok(()), restore)
 }
 
 /// The output stream to drive, with the formats it can carry ordered best first.
@@ -854,7 +938,12 @@ fn keep_distinct_layouts(formats: &mut Vec<AudioStreamBasicDescription>) {
 /// alternate settings with the clock ranges, and that intersection is sometimes narrower
 /// than what the hardware accepts. Setting the rate and reading it back is the only way to
 /// tell, so the stream goes back to the format it was on whatever the answer.
-pub fn probe_dop_rate(device: &Device, rate: u32, stop: &AtomicBool) -> Result<bool> {
+pub fn probe_dop_rate(
+    device: &Device,
+    rate: u32,
+    channels: u16,
+    stop: &AtomicBool,
+) -> Result<bool> {
     let Ok(streams) = device.output_streams() else {
         return Ok(false);
     };
@@ -863,7 +952,13 @@ pub fn probe_dop_rate(device: &Device, rate: u32, stop: &AtomicBool) -> Result<b
             continue;
         };
         let original_rate = device.nominal_sample_rate().unwrap_or(original.mSampleRate);
+        if original.mChannelsPerFrame < u32::from(channels) {
+            continue;
+        }
         let candidates = probe_candidates(&stream, original.mChannelsPerFrame);
+        if candidates.is_empty() {
+            continue;
+        }
         let _ = device.set_nominal_sample_rate(f64::from(rate));
         let adopted = adopt_format(&stream, &candidates, rate, PROBE_TIMEOUT, stop);
         // Some devices reject a redundant setter. The readback after the
@@ -884,7 +979,8 @@ pub fn probe_dop_rate(device: &Device, rate: u32, stop: &AtomicBool) -> Result<b
             {
                 Ok(())
             } else {
-                rate_restore
+                rate_restore?;
+                bail!("nominal rate did not return to {original_rate} Hz after DoP probe")
             }
         });
         if finish_probe(adopted.map(|_| ()), rollback)? {
@@ -1173,6 +1269,7 @@ mod tests {
             consumer,
             channels: 2,
             stream_index: 0,
+            output_channels: stream_channels,
             encoding: ENCODING,
             carrier: Carrier::Dop,
             marker: Marker::new(),
@@ -1264,6 +1361,21 @@ mod tests {
             assert_eq!(channel, vec![0x69; 8]);
         }
         assert_eq!(state.underrun_frames.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn layout_fault_latches_without_consuming_or_changing_marker_phase() {
+        for (channels, bytes) in [(1, 6), (0, 6), (2, 7), (4, 12)] {
+            let (mut io, state) = context(&[0x1111, 0x2222, 0x3333, 0x4444], 2);
+            let mut buffer = vec![0xff; bytes];
+            io.fill(&mut buffer, channels);
+            assert!(state.layout_failed.load(Ordering::Acquire));
+            assert_eq!(buffer, vec![0; bytes]);
+            io.fill(&mut [0; 12], 2);
+            assert_eq!(io.consumer.slots(), 4);
+            assert_eq!(state.frames_played.load(Ordering::Relaxed), 0);
+            assert_eq!(io.marker.next(), MARKER_A);
+        }
     }
 
     #[test]

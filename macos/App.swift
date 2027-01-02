@@ -55,7 +55,9 @@ final class Delegate: NSObject, NSApplicationDelegate {
     }
 }
 
+#if !PLAYLIST_TABLE_CHECKS
 @main
+#endif
 struct DSDPlayerApp: App {
     @NSApplicationDelegateAdaptor(Delegate.self) private var delegate
     var body: some Scene {
@@ -115,8 +117,8 @@ private struct AboutView: View {
     }
 }
 
-private struct NativeDSDControl: View {
-    @Binding var allowed: Bool
+private struct DSDModeControl: View {
+    @Binding var mode: DSDMode
     let canChange: Bool
     @StateObject private var help = HelpPresentation()
 
@@ -127,10 +129,8 @@ private struct NativeDSDControl: View {
     var body: some View {
         HStack(spacing: 6) {
             VStack(alignment: .leading, spacing: 1) {
-                Button("Allow Native DSD") { allowed.toggle() }
+                Text("DSD mode")
                     .font(.system(size: 12, weight: .medium))
-                    .buttonStyle(.plain)
-                    .disabled(!canChange)
                     .accessibilityHidden(true)
                 Button { help.isPresented.toggle() } label: {
                     HStack(spacing: 4) {
@@ -147,10 +147,15 @@ private struct NativeDSDControl: View {
                     NativeDSDHelp()
                 }
             }
-            Toggle("Allow Native DSD over USB (Experimental)", isOn: $allowed)
-                .labelsHidden().toggleStyle(.switch).controlSize(.small)
-                .help("DoP is preferred. Allow native USB when DoP is unavailable. Turn off for DoP only. Stop playback to change.")
-                .disabled(!canChange)
+            Picker("DSD mode", selection: $mode) {
+                ForEach(DSDMode.allCases, id: \.self) { option in
+                    Text(option.label).tag(option)
+                }
+            }
+            .labelsHidden().pickerStyle(.menu)
+            .accessibilityIdentifier("dsd-mode")
+            .help(canChange ? "Automatic prefers DoP. Native only requires direct USB support at the recording’s rate." : "Stop playback to change DSD mode.")
+            .disabled(!canChange)
         }
         .fixedSize()
     }
@@ -159,13 +164,15 @@ private struct NativeDSDControl: View {
 private struct NativeDSDHelp: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Native DSD").font(.headline)
-            Text("macOS Core Audio does not support Native DSD playback. Instead, DSD is typically transmitted using DSD over PCM (DoP), which may limit the maximum playable DSD rate even on fully compatible DACs.")
-            Text("Powered by dsd-rust, Rust in Peace bypasses Core Audio by temporarily taking direct control of the DAC’s USB interfaces, enabling Native DSD playback at higher rates.")
-            Text("DoP remains the preferred method whenever available. Both methods preserve bit-perfect audio.")
+            Text("DSD mode").font(.headline)
+            Text("**Automatic** uses DoP first. If the required PCM carrier rate is unavailable through Core Audio, the player tries native USB.")
+            Text("**DoP only** requires a DAC that recognizes DoP markers. The PCM rate alone cannot confirm support.")
+            Text("**Native only** uses direct USB even when DoP is available. The DAC must accept 32-bit, MSB-first native DSD.")
+            Text("Only Automatic can switch methods. If your chosen mode cannot play a recording, playback stops with an error.")
             Finish.rule
-            Text("**Experimental:** Native DSD playback may experience interruptions or device connection issues. Future macOS updates may affect or prevent its operation.")
-            Text("Disable this option to use DoP exclusively.").foregroundStyle(Finish.secondary)
+            Text("macOS Core Audio does not send raw DSD. For native playback, dsd-rust temporarily takes control of the DAC’s USB interfaces. Both methods preserve the original DSD bits.")
+            Text("Native USB is experimental. It may cause interruptions or harsh output. Future macOS updates may prevent direct USB access.")
+            Text("Stop playback to change modes.").foregroundStyle(Finish.secondary)
         }
         .font(Finish.value).foregroundStyle(Finish.silver)
         .frame(width: 360).fixedSize(horizontal: false, vertical: true)
@@ -184,14 +191,11 @@ private final class PlaylistEditor: ObservableObject {
     @Published var disclosure = AlbumDisclosure()
 }
 
-private extension AlbumGroup {
-    var headingID: String { id.uuidString }
-}
-
 struct PlayerWindow: View {
     @ObservedObject var player: Player
     private var active: Bool { player.transport.active }
     @StateObject private var editor = PlaylistEditor()
+    @StateObject private var pin = PlayingAlbumPin()
     private func dismissButton(_ label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: "xmark")
@@ -224,9 +228,9 @@ struct PlayerWindow: View {
                 }
                 .frame(maxWidth: 345)
                 .disabled(active)
-                NativeDSDControl(
-                    allowed: Binding(get: { player.allowNativeDSD }, set: player.setNativeDSD),
-                    canChange: player.ready && !active
+                DSDModeControl(
+                    mode: Binding(get: { player.dsdMode }, set: player.setDSDMode),
+                    canChange: player.canChangeDSDMode
                 )
                 Button { player.refreshDevices() } label: { Image(systemName: "arrow.clockwise") }
                     .accessibilityLabel("Refresh outputs").help("Refresh outputs").disabled(active)
@@ -337,6 +341,7 @@ struct PlayerWindow: View {
     private var playlistPane: some View {
         let albums = player.albums
         let playingAlbum = AlbumGroup.playingAlbumID(for: player.playingRecording, in: albums)
+        let heading = editor.disclosure.heading(for: playingAlbum, in: albums)
         let visible = editor.disclosure.visibleTracks(player.selectedTracks, in: albums)
         let canEditTracks = !visible.isEmpty && visible == player.selectedTracks
         let canMove = player.selectedAlbumID != nil || canEditTracks
@@ -386,41 +391,32 @@ struct PlayerWindow: View {
             if player.recordings.isEmpty {
                 Text("Drop files or folders here to add tracks.").foregroundStyle(.secondary).padding(.horizontal)
             }
-            List(selection: Binding(get: { visible }, set: player.selectTracks)) {
-                ForEach(albums, id: \.headingID) { album in
-                    albumHeading(album, playing: album.id == playingAlbum)
-                    if !editor.disclosure.isCollapsed(album) {
-                        ForEach(album.tracks) { row in
-                            TrackRow(track: row, playing: player.playingRecording?.id == row.id,
-                                     backend: player.backend)
-                                .task(id: player.canRefreshArtists) { await player.refreshVisibleArtist(row) }
-                                .tag(row.id)
-                                .onTapGesture(count: 2) { player.playAlbum(album, startingAt: row.id) }
-                        }
-                    }
+            PlaylistTable(player: player, albums: albums, disclosure: editor.disclosure,
+                          selected: visible, pin: pin) { album, track in
+                if let track {
+                    let playing = player.playingRecording?.id == track.id
+                    return AnyView(TrackRow(track: track, playing: playing, backend: player.backend)
+                        .task(id: player.canRefreshArtists) { await player.refreshVisibleArtist(track) }
+                        .playlistRow(background: playing ? Finish.selection : .clear))
                 }
+                let playing = album.id == playingAlbum
+                let selected = player.selectedAlbumID == album.id
+                return AnyView(albumHeading(album, playing: playing)
+                    .accessibilityHidden(playing && pin.pinned == album.id)
+                    .playlistRow(background: selected ? Color(nsColor: .selectedContentBackgroundColor)
+                                 : (playing ? Finish.selection : .clear)))
             }
-            .scrollContentBackground(.hidden)
-            .onDeleteCommand { if canEditTracks { player.removeSelection() } }
-            .contextMenu(forSelectionType: UUID.self) { ids in
-                let tracks = player.recordings.filter { ids.contains($0.id) }
-                if let first = tracks.first {
-                    if tracks.count == 1 {
-                        Button("Play track") { player.play(first.id) }.disabled(!player.hasOutput)
-                    }
-                    Button("Play next") { player.addToQueue(tracks, next: true) }
-                    Button("Add to queue") { player.addToQueue(tracks, next: false) }
-                    Menu("Copy to playlist") {
-                        ForEach(player.saved.lists) { list in
-                            Button(list.name) { player.copyTracks(tracks, to: list.id) }
-                        }
-                    }
-                    if tracks.count == 1 {
-                        Button("Reveal in Finder") { player.revealInFinder(first) }
-                    }
-                    Divider()
-                    Button(tracks.count == 1 ? "Remove track from playlist" : "Remove \(tracks.count) tracks from playlist",
-                           role: .destructive) { player.removeTracks(ids) }
+            .onAppear { pin.follow(heading) }
+            .onChange(of: heading) { pin.follow($0) }
+            .overlay(alignment: .top) {
+                if let id = playingAlbum, pin.pinned == id, let album = albums.first(where: { $0.id == id }) {
+                    albumHeading(album, playing: true, pinned: true)
+                        .padding(.horizontal, Finish.inset)
+                        .padding(.vertical, 4)
+                        .background(player.selectedAlbumID == id
+                                    ? Color(nsColor: .selectedContentBackgroundColor) : Finish.selection)
+                        .background(Finish.panel)
+                        .overlay(alignment: .bottom) { Finish.rule }
                 }
             }
             HStack {
@@ -434,7 +430,7 @@ struct PlayerWindow: View {
         }.frame(minWidth: 280, idealWidth: 335, maxWidth: 370)
     }
 
-    private func albumHeading(_ album: AlbumGroup, playing: Bool) -> some View {
+    private func albumHeading(_ album: AlbumGroup, playing: Bool, pinned: Bool = false) -> some View {
         let collapsed = editor.disclosure.isCollapsed(album)
         let selected = player.selectedAlbumID == album.id
         let paused = player.transport.state == "paused"
@@ -452,17 +448,21 @@ struct PlayerWindow: View {
             .accessibilityLabel((collapsed ? "Expand " : "Collapse ") + album.title)
             .help(collapsed ? "Expand album" : "Collapse album")
             HStack(spacing: 7) {
+                PlaylistThumbnail(album: album, player: player, revision: player.tagRevision,
+                                  canRead: player.canReadPlaylistCovers)
+                    .id(album.tracks.map(\.id)).id(player.tagRevision)
+                Text(album.title).font(.system(size: 14, weight: .semibold)).fixedSize(horizontal: false, vertical: true)
                 if playing {
                     Image(systemName: paused ? "pause.fill" : "speaker.wave.2.fill")
                         .foregroundStyle(Finish.rust)
                         .accessibilityLabel(paused ? "Paused" : "Now playing")
                 }
-                Text(album.title).font(.system(size: 14, weight: .semibold)).fixedSize(horizontal: false, vertical: true)
             }
                 .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
                 .contentShape(Rectangle())
                 .overlay {
-                    AlbumDragTitle(player: player, album: album, disclosure: editor.disclosure)
+                    AlbumDragTitle(player: player, album: album, disclosure: editor.disclosure,
+                                   pin: pin, pinned: pinned)
                         .accessibilityHidden(true)
                 }
                 .help("Click to select, drag to reorder, or double-click to play this album.")
@@ -473,9 +473,8 @@ struct PlayerWindow: View {
             AlbumMenu(player: player, albumID: album.id)
                 .frame(width: 34, height: 24)
         }
-        .padding(.vertical, 6)
+        .padding(.vertical, 3)
         .modifier(RowHover())
-        .listRowBackground(selected ? Color(nsColor: .selectedContentBackgroundColor) : (playing ? Finish.selection : Color.clear))
     }
 
     private var detailsPane: some View {
@@ -687,7 +686,6 @@ private struct TrackRow: View {
             }
         }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 5)
             .contentShape(Rectangle()).modifier(RowHover())
-            .listRowBackground(playing ? Finish.selection : Color.clear)
             .task(id: track.id) {
                 guard track.media?.durationSeconds == nil, loaded.info == nil, !Task.isCancelled else { return }
                 let info = await MediaInfo.read(track, through: backend)

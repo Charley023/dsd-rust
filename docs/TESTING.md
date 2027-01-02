@@ -6,15 +6,64 @@ Keep build products under `target/gui-build`. The standalone test uses a disposa
 cargo fmt --all -- --check
 CARGO_TARGET_DIR=target/gui-build cargo test --locked --offline
 CARGO_TARGET_DIR=target/gui-build cargo test --locked --offline --release
-CARGO_TARGET_DIR=target/gui-build cargo clippy --locked --offline --all-targets --all-features -- -D warnings -A clippy::needless_range_loop
+CARGO_TARGET_DIR=target/gui-build cargo clippy --locked --offline --all-targets --all-features -- -D warnings
 ./macos/build.sh
 tests/check-playlists.sh
+tests/check-playlist-table.sh
 tests/check-standalone.sh
 codesign --verify --deep --strict 'target/gui-build/Rust in Peace.app'
 shasum -a 256 target/release/dsd-rust
 ```
 
-The existing SACD DST decoder triggers `clippy::needless_range_loop` in a strict run on Rust 1.100. Compare the baseline executable hash with the value in [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md). Use the GUI build's bundled helper when checking new behavior.
+Compare the baseline executable hash with the value in [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md). Use the GUI build's bundled helper when checking new behavior.
+
+## Build 26 hardening
+
+The normal test suite exercises same-rate transport changes, mode changes on a stopped worker, alternate settings in different orders, relocated endpoints, malformed layouts, identity mismatches, optional clock validity, and simulated USB feedback and completions. The Swift checks cover playlist mutations and a local SACD thumbnail while embedded reads are queued. CI runs the offscreen playlist table test.
+
+The listening hold below still applies. On an isolated bench, inspect `usb_clock` and `usb_start` in the handover log. Times for first submission, output completion and valid feedback are relative to worker dispatch. An absent feedback timestamp is expected for an output without a feedback pipe. Compare against an independent capture before drawing conclusions about the DAC. Build 26 changes `native_started` to follow transfer acknowledgement, so its timestamp has a different meaning from build 22.
+
+## Build 24 playlist covers during playback
+
+The offscreen check renders six initially uncached SACD thumbnails with simulated DoP playback and an unstarted helper. It samples the center of every image to distinguish the synthetic green artwork from the disc icon. The fixtures use shared, source-matched and single unlabelled pictures. The playlist checks also load embedded DSF artwork from a fresh cache during simulated playback and pause. Verify cache hits during a busy operation, deferral of new reads and idle-only artist refresh. These checks need no audio device.
+
+## Build 23 format changes
+
+The [listening hold](#build-22-handover-diagnostics) remains in effect. The offline tests exercise the one-second deadline before route selection, cancellation, elapsed idle time, format comparison, and output closure. A synthetic stereo DSD64 sequence crosses SACD ISO (DST) → DSF → SACD ISO at both 16 and 32 bits per carrier word. It checks each channel bit and the position of each track change.
+
+For isolated bench validation only, compare DSD64 ↔ DSD512 and DSD256 → DSD64, both by direct replacement and by natural advancement. Include a native-to-native rate change on a device that supports two such rates. Check successful release before setup, at least 1,000,000 µs elapsed at an uncancelled `format_change_wait_end`, and a fresh claim for changed native formats. A Stop during the wait must prevent startup. A matching ISO/DSF queue should retain the stream ID without a format wait. Measure physical output separately.
+
+## Build 22 handover diagnostics
+
+**Use DoP only on the DC-Elite.** Switching to native DSD512 can produce harsh output. This guidance supersedes older listening instructions for that path. Keep native transition tests on an isolated bench.
+
+For further investigation, verify a known synthetic payload offline. Instrument the native interface setting, clock readback and validity where available, first feedback, first submission and first completion. Reserve physical validation for an isolated bench with headphones, speakers and amplifiers disconnected. Correlate the USB payload with independent, suitably attenuated electrical capture. Compare idle starts, direct switches and explicit stops in both directions. A clean host trace alone cannot clear the hold.
+
+Use **Help → Show Diagnostic Logs in Finder**. Compare `DSD-Handover-*.log` and matching playback reports by PID, UTC origin and sequence. Check for `native_held=true` on direct replacement, `stop_requested` on the control, and a new HAL device ID after handback when applicable. Compare the intervals from `usb_handback_end` to `hal_rediscovered` and `AudioDeviceStart_begin`. The first successful poll bounds the rediscovery time. Check the requested and observed clocks, exclusive owner, each start status and `call_us`, and the post-close snapshot. Check the dropped-event count before drawing conclusions. The USB acquisition filename records save time and cannot date handback.
+
+The isolated lifecycle test injects a blocked start, rollback, a successful retry and Stop with a simulated callback. Separate tests cover numeric log rotation, bounded retention and DSD clock arithmetic. No physical DAC is needed for those checks.
+
+## Build 21 playlist table
+
+Run the table test in a macOS window session after building. It opens an offscreen player window with a disposable store and synthetic entries. It checks automatic heights, the absence of group queries, expansion, partial heading and track offsets, resizing, selection, keyboard editing, menu actions, queue changes, album dragging and switching playlists. It fails if the log contains the AppKit reentrancy diagnostic. The separate [comparison probe](PLAYLIST_LAYOUT.md) deliberately triggers that diagnostic.
+
+On a normal desktop, repeat Expand All and Collapse All with the list scrolled partway down. Check long titles, continuous resizing, Command-click and Shift-click across albums, double-click playback from a track, scroll during playback, and drag a folder onto the tracks. Use VoiceOver to check track selection, disclosure, the album action menu and a single accessible playing heading. Repeat on the oldest supported macOS before claiming cross-version coverage.
+
+## Build 20 playlist header
+
+1. Expand a long album between two others. Start a track below the fold. Scroll down until the playing heading reaches the playlist top. Verify one opaque header stays there while the tracks and later albums scroll beneath it.
+2. Pause and resume. Scroll back up to earlier albums and verify that the header rejoins its original position. Confirm no jump or change in playlist order. Select and collapse the album from the pinned header and try its action menu.
+3. Start playback with the album heading already above the viewport. Switch the queue to a different album and verify that only the playing album can pin. Switch to an unrelated playlist and then back. Stop playback and verify the regular scrolling list.
+
+## Build 18 acceptance
+
+Use the actual transport shown in Signal path. Record the model, macOS version, source, carrier or word rate, stream ID, joins, underruns and any audible interruption. A DAC rate indicator confirms lock only. Only a captured, decoded digital stream can establish the bits sent by the hardware.
+
+1. With a stereo DSD256 DSF on Cayin RU7 (native, 352800 Hz words) and a stereo DSD512 DSF on iBasso DC-Elite (native, 705600 Hz words), play consecutive compatible movements untouched as a control. Repeat with Play Next during the final second, a paused edit, two successive edits, repeat changes and seeking. Check for replay, a missing passage, a silent gap or a wrong track. If the old successor has already entered USB transfers, expect insertion after that occurrence. Repeat with a duplicate queue entry.
+2. Play stereo DSD64 SACD/DST on DoP at 176400 Hz and a supported DSF on DoP. Verify a join and seek, then stop and play in another application. Confirm a busy output is respected. During exclusive playback, manually select a different default output and verify Stop preserves that choice.
+3. Confirm launch, device connection and wake stay silent. Check Stop, Quit, unplug, reconnect and explicit retry during playback and pause. With both DACs present, verify that the selected physical device acquires playback and the other stays available.
+4. On external and internal storage, compare the same DSF with and without large cover art. Measure time from Play to first audio for a fresh open and a saved position. After a 60-second pause observe resume, peak read time and minimum ring depth. Distinguish a sleeping drive from a warm-cache run.
+5. Drop an album with a DSD64 01.dsf, a DSD128 Disc2/01.dsf and a parent CUE naming only Disc2/01.dsf. Expect one occurrence of each rate. Selecting the parent DSF alone must return DSD64.
 
 ## Recursive folder import
 
@@ -80,13 +129,12 @@ The Rust tests exercise error reports, permissions, retention, panic capture, gr
 4. If an unexpected exit occurs, reopen the player and check for a recovered report. For native crash details also check macOS DiagnosticReports for the same time and process. Review any paths or device identifiers before sharing.
 5. With the RU7 disconnected, try the Schubert SACD track on the built-in output and dismiss the missing-DAC error. Repeat once to confirm a new failure still appears, then dismiss it. Connect the RU7 and start a different track, such as Bin Hu's DSD256 DSF. Check that the old banner stays hidden while the queue changes and the clock advances on native DSD at 352800 Hz. The original reports should remain available.
 
-## Native DSD preference
+## DSD mode selector
 
-At the minimum window width, click the circled exclamation mark beside **Experimental**. Check that all five paragraphs fit, including the macOS compatibility warning. Dismiss by clicking outside and reopen using the caption. Repeat while playing and paused. Help should remain available with the switch locked. Opening or dismissing it must leave the setting, output and playback unchanged.
-
-1. Check About for the version and build from the installed Info.plist. With an older playlist store, **Allow Native DSD** should be on.
-2. Stop, switch it off, quit and reopen. Check that it remains off and startup is silent. On a DC-Elite, check stereo DSD256 over DoP at 705600 Hz, then a DSD512 track beyond the available DoP rates. Expect an explicit error without a native claim. Also check automatic progression to an unsupported rate.
-3. With the same DAC selected, turn it back on and confirm native DSD512 playback. Check that the switch is disabled during playback and pause. Check PCM separately in both settings.
+1. In build 25 or later, check **Automatic**, **DoP only** and **Native only** at the minimum window width. Open the help beside **Experimental**. The mode stays locked during startup, playback and pause. Help remains available during steady playback and pause.
+2. Verify that stores with the old switch off restore DoP only. On or absent restores Automatic. Save and reopen each mode. Selecting a mode or restoring it must issue no playback command.
+3. Use the scripted Swift checks and offline Rust tests to verify automatic selection, explicit mode requests, same-worker policy changes and preservation of the release deadline, PCM independence and both unsupported and advertised DoP rates. The simulated USB schedule includes native DSD64, DSD128, DSD256 and DSD512.
+4. Keep the [DC-Elite listening hold](#build-22-handover-diagnostics). For isolated bench checks, compare the requested mode with the actual signal path and independently verify the output. Native DSD64 on a compatible DAC uses an 88,200 Hz word clock, compared with 176,400 Hz over DoP. Verify refusal without fallback when the chosen method is unavailable.
 
 ## Native USB deadline regression
 

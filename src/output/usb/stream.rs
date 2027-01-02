@@ -7,8 +7,8 @@
 
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -75,6 +75,106 @@ struct Slot {
 struct Token {
     engine: *mut Engine,
     slot: usize,
+}
+
+/// Only the USB thread advances sent. A queue change never resets slot
+/// accounting. Keep the valid prefix in place, skip the superseded suffix
+/// once, then consume the replacement from the same ring, even mid-packet.
+/// Request and boundary use frame + 1 so zero means inactive.
+#[derive(Debug, Default)]
+pub(crate) struct Splice {
+    pub(super) sent: AtomicU64,
+    // Limit output while the worker waits for the old reader to park.
+    // A slow read must not let the USB thread enter a stale successor.
+    limit: AtomicU64,
+    request: AtomicU64,
+    boundary: AtomicU64,
+    acknowledged: AtomicU64,
+    skip: AtomicUsize,
+}
+
+impl Splice {
+    pub(super) fn protect(&self, end: u64) {
+        self.limit.store(end + 1, Ordering::Release);
+    }
+
+    // The producer is parked until the consumer has counted the stale bytes.
+    pub(super) fn trim(&self, end: u64, stop: &AtomicBool) -> Result<u64> {
+        self.request.store(end + 1, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while self.request.load(Ordering::Acquire) != 0 {
+            crate::player::check_cancelled(stop)?;
+            if Instant::now() >= deadline {
+                bail!("native USB did not acknowledge queue edit");
+            }
+            thread::sleep(Duration::from_micros(250));
+        }
+        let at = self.acknowledged.load(Ordering::Relaxed);
+        anyhow::ensure!(
+            at <= end,
+            "USB crossed the edited track boundary during queue change"
+        );
+        Ok(at)
+    }
+
+    fn accept(&self, available: usize, stride: usize) {
+        let request = self.request.load(Ordering::Acquire);
+        if request == 0 {
+            return;
+        }
+        let sent = self.sent.load(Ordering::Relaxed);
+        let old = self.boundary.load(Ordering::Relaxed);
+        let limit = if old == 0 { request } else { old.min(request) };
+        let keep = (limit - 1)
+            .saturating_sub(sent)
+            .min((available / stride) as u64);
+        self.skip
+            .store(available - keep as usize * stride, Ordering::Relaxed);
+        self.boundary.store(sent + keep + 1, Ordering::Relaxed);
+        self.acknowledged.store(sent + keep, Ordering::Relaxed);
+        self.limit.store(0, Ordering::Release);
+        self.request.store(0, Ordering::Release);
+    }
+
+    fn copy(&self, consumer: &mut Consumer<u8>, dst: &mut [u8], stride: usize) -> usize {
+        let mut written = 0;
+        while written < dst.len() {
+            let sent = self.sent.load(Ordering::Relaxed);
+            let cut = self.boundary.load(Ordering::Relaxed);
+            let mut take = consumer.slots().min(dst.len() - written);
+            if cut != 0 {
+                if sent >= cut - 1 {
+                    let skip = self.skip.load(Ordering::Relaxed);
+                    if let Ok(stale) = consumer.read_chunk(skip) {
+                        stale.commit_all();
+                    } else {
+                        break;
+                    }
+                    self.boundary.store(0, Ordering::Relaxed);
+                    continue;
+                }
+                take = take.min((cut - 1 - sent) as usize * stride);
+            }
+            let limit = self.limit.load(Ordering::Acquire);
+            if limit != 0 {
+                take = take.min((limit - 1).saturating_sub(sent) as usize * stride);
+            }
+            if take == 0 {
+                break;
+            }
+            let Ok(chunk) = consumer.read_chunk(take) else {
+                break;
+            };
+            let (head, tail) = chunk.as_slices();
+            dst[written..written + head.len()].copy_from_slice(head);
+            dst[written + head.len()..written + take].copy_from_slice(tail);
+            chunk.commit_all();
+            written += take;
+            self.sent
+                .store(sent + (take / stride) as u64, Ordering::Release);
+        }
+        written
+    }
 }
 
 struct Engine {
@@ -204,9 +304,15 @@ impl Engine {
             for slot in &mut self.slots {
                 slot.audio_frames = 0;
             }
+            self.state.splice.boundary.store(0, Ordering::Relaxed);
             self.state.flush.store(false, Ordering::Release);
         }
 
+        if self.state.splice.request.load(Ordering::Acquire) != 0 {
+            self.state
+                .splice
+                .accept(self.consumer.slots(), self.frame_bytes);
+        }
         let held = self.state.silence.load(Ordering::Relaxed)
             || self.state.paused.load(Ordering::Relaxed)
             || self.state.seeking.load(Ordering::Relaxed);
@@ -216,17 +322,10 @@ impl Engine {
         }
 
         let want = dst.len();
-        let available = self.consumer.slots().min(want);
-        let mut written = 0;
-        if available > 0
-            && let Ok(chunk) = self.consumer.read_chunk(available)
-        {
-            let (head, tail) = chunk.as_slices();
-            dst[..head.len()].copy_from_slice(head);
-            dst[head.len()..head.len() + tail.len()].copy_from_slice(tail);
-            written = head.len() + tail.len();
-            chunk.commit_all();
-        }
+        let written = self
+            .state
+            .splice
+            .copy(&mut self.consumer, dst, self.frame_bytes);
         if written < want {
             dst[written..].fill(DSD_SILENCE_BYTE);
             let short = if self.state.eof.load(Ordering::Relaxed) {
@@ -327,6 +426,7 @@ impl Engine {
         });
         match scheduled {
             Ok(next) => {
+                self.state.usb_start.submitted.get_or_init(Instant::now);
                 self.next_frame = next;
                 self.in_flight.fetch_add(1, Ordering::Relaxed);
             }
@@ -364,6 +464,7 @@ impl Engine {
             .frames_played
             .fetch_add(self.slots[slot].audio_frames, Ordering::Relaxed);
         let now = Instant::now();
+        self.state.usb_start.completed.get_or_init(|| now);
         self.last_output_gap = now.duration_since(self.last_output);
         self.last_output = now;
         self.submit(slot);
@@ -400,7 +501,9 @@ impl Engine {
                 let samples = f64::from(raw) / 65_536.0;
                 let ratio = samples / self.nominal;
                 if (MIN_RATIO..=MAX_RATIO).contains(&ratio) {
-                    self.last_feedback = Some(Instant::now());
+                    let now = Instant::now();
+                    self.state.usb_start.feedback.get_or_init(|| now);
+                    self.last_feedback = Some(now);
                     self.samples = samples;
                     self.feedback_updates += 1;
                 }
@@ -602,6 +705,21 @@ unsafe extern "C" fn on_feedback(refcon: *mut c_void, result: sys::IOReturn, _ar
     unsafe { (*token.engine).on_feedback(result) };
 }
 
+// The USB thread is the sole writer. All formatting and logging stay on
+// the control thread. These events establish transfer progress, not DAC lock.
+#[derive(Debug, Default)]
+pub(crate) struct Startup {
+    submitted: OnceLock<Instant>,
+    completed: OnceLock<Instant>,
+    feedback: OnceLock<Instant>,
+}
+
+impl Startup {
+    fn ready(&self, needs_feedback: bool) -> bool {
+        self.completed.get().is_some() && (!needs_feedback || self.feedback.get().is_some())
+    }
+}
+
 /// A running native DSD stream. Dropping it stops the engine and hands the DAC back.
 pub struct NativeStream {
     failure: Arc<Mutex<Option<String>>>,
@@ -617,9 +735,10 @@ impl NativeStream {
         channels: usize,
         dsd_rate: u32,
         state: Arc<PlaybackState>,
+        cancel: &AtomicBool,
     ) -> Result<Self> {
         let held = claim.as_ref().context("native USB claim is missing")?;
-        let frame_rate = held.configure(dsd_rate)?;
+        let frame_rate = held.configure(dsd_rate, cancel)?;
         let (out_pipe, feedback_pipe) = held.pipes()?;
         let name = held.name.clone();
         let frame_bytes = channels * crate::native::BYTES_PER_SUBSLOT;
@@ -656,16 +775,57 @@ impl NativeStream {
                     max_packet,
                 )
             })?;
+        let begin = Instant::now();
         if let Err(error) = send.send(claim.take().expect("checked above")) {
             *claim = Some(error.0);
             bail!("native USB worker exited before setup");
         }
 
-        Ok(Self {
+        let mut stream = Self {
             failure,
             stop,
             engine: Some(engine),
-        })
+        };
+        let start = &state.usb_start;
+        let required = feedback_pipe.is_some();
+        let result = stream.wait_for_start(start, required, begin, cancel);
+        let micros =
+            |event: &OnceLock<Instant>| event.get().map(|at| at.duration_since(begin).as_micros());
+        crate::diagnostics::handover::record(format_args!(
+            "usb_start submitted_us={:?} completed_us={:?} feedback_us={:?} feedback_required={required} ready={}",
+            micros(&start.submitted),
+            micros(&start.completed),
+            micros(&start.feedback),
+            result.is_ok()
+        ));
+        if let Err(error) = result {
+            *claim = stream.stop();
+            return Err(error);
+        }
+        Ok(stream)
+    }
+
+    fn wait_for_start(
+        &self,
+        start: &Startup,
+        required: bool,
+        begin: Instant,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        loop {
+            crate::player::check_cancelled(cancel)?;
+            if let Some(reason) = self.failure() {
+                bail!("{reason}");
+            }
+            anyhow::ensure!(self.is_running(), "USB worker exited during startup");
+            if start.ready(required) {
+                return Ok(());
+            }
+            if begin.elapsed() >= Duration::from_secs(2) {
+                bail!("Timed out waiting for native USB output completion or clock feedback");
+            }
+            thread::sleep(crate::player::PARK);
+        }
     }
 
     /// False once the engine thread has ended, whether it was asked to or gave up on its own.
@@ -1053,3 +1213,118 @@ mod tests {
 #[cfg(test)]
 #[path = "../../../tests/usb-deadline/replay.rs"]
 mod offline_deadline;
+
+#[test]
+fn repeated_queue_edits_skip_only_unsubmitted_bytes_even_across_wrap() {
+    let (mut producer, mut consumer) = rtrb::RingBuffer::new(16);
+    let splice = Splice::default();
+    for x in 0..14 {
+        producer.push(x).unwrap();
+    }
+    assert_eq!(splice.copy(&mut consumer, &mut [0; 10], 1), 10);
+    for x in 14..20 {
+        producer.push(x).unwrap();
+    }
+    splice.protect(13);
+    assert_eq!(splice.copy(&mut consumer, &mut [0; 2], 1), 2);
+    splice.request.store(14, Ordering::Release);
+    splice.accept(consumer.slots(), 1);
+    for x in 20..23 {
+        producer.push(x).unwrap();
+    }
+    splice.request.store(15, Ordering::Release);
+    splice.accept(consumer.slots(), 1);
+    for x in 23..26 {
+        producer.push(x).unwrap();
+    }
+    let mut result = [0; 4];
+    assert_eq!(splice.copy(&mut consumer, &mut result, 1), 4);
+    assert_eq!(result, [12, 23, 24, 25]);
+    assert_eq!(consumer.slots(), 0);
+}
+
+#[cfg(test)]
+pub(super) fn offline_stream() -> NativeStream {
+    NativeStream {
+        failure: Default::default(),
+        stop: Default::default(),
+        engine: None,
+    }
+}
+#[cfg(test)]
+pub(super) fn render_edit(
+    consumer: Consumer<u8>,
+    state: Arc<PlaybackState>,
+    ready: std::sync::mpsc::Sender<()>,
+    pending: usize,
+    total: usize,
+) -> Vec<u8> {
+    let mut e = Engine {
+        trace: Trace::default(),
+        held: None,
+        streaming: ptr::null_mut(),
+        out_pipe: 1,
+        feedback_pipe: None,
+        slots: vec![],
+        feedback: None,
+        next_frame: 0,
+        feedback_frame: 0,
+        samples: 44.1,
+        nominal: 44.1,
+        carry: 0.0,
+        frame_bytes: 8,
+        consumer,
+        state,
+        stop: Default::default(),
+        running: true,
+        last_output: Instant::now(),
+        last_output_gap: Duration::ZERO,
+        last_feedback: None,
+        max_packet: 776,
+        failure: Default::default(),
+        feedback_updates: 0,
+        feedback_rejections: 0,
+        in_flight: Default::default(),
+    };
+    let completed = 3528;
+    let mut output = vec![0; total];
+    let (before, after) = output.split_at_mut((completed + pending) * 8);
+    for dst in before.chunks_mut(8 * 441) {
+        assert_eq!(e.fill(dst) as usize, dst.len() / 8)
+    }
+    e.state
+        .frames_played
+        .store(completed as u64, Ordering::Relaxed);
+    let paused = pending == 1411;
+    e.state.paused.store(paused, Ordering::Relaxed);
+    ready.send(()).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while e.state.splice.request.load(Ordering::Acquire) == 0 {
+        assert!(Instant::now() < until);
+        thread::yield_now();
+    }
+    // Acknowledge during live output as well as with a held ring.
+    let consumed = if paused {
+        assert_eq!(e.fill(&mut [0; 352]), 0);
+        0
+    } else {
+        assert_eq!(e.fill(&mut after[..352]), 44);
+        352
+    };
+    while e.state.paused.load(Ordering::Acquire)
+        || !e.state.eof.load(Ordering::Acquire)
+        || e.consumer.slots() < after.len() - consumed
+    {
+        assert!(Instant::now() < until);
+        thread::yield_now();
+    }
+    assert_eq!(
+        e.state.frames_played.load(Ordering::Relaxed),
+        completed as u64
+    );
+    for dst in after[consumed..].chunks_mut(8 * 441) {
+        assert_eq!(e.fill(dst) as usize, dst.len() / 8)
+    }
+    assert_eq!(e.consumer.slots(), 0);
+    output
+}

@@ -38,10 +38,16 @@ mod tests {
 
     #[test]
     fn native_carries_twice_the_dsd_bits_per_frame_that_dop_does() {
-        let rate = DsdRate::new(11_289_600);
-
-        assert_eq!(rate.native_frame_rate(), 352_800);
-        assert_eq!(rate.dop_pcm_rate(), 705_600);
+        for (dsd_hz, native_hz, dop_hz) in [
+            (2_822_400, 88_200, 176_400),
+            (5_644_800, 176_400, 352_800),
+            (11_289_600, 352_800, 705_600),
+            (22_579_200, 705_600, 1_411_200),
+        ] {
+            let rate = DsdRate::new(dsd_hz);
+            assert_eq!(rate.native_frame_rate(), native_hz);
+            assert_eq!(rate.dop_pcm_rate(), dop_hz);
+        }
     }
 
     #[test]

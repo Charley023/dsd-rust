@@ -15,6 +15,7 @@ pub struct Sequence(Arc<Mutex<Plan>>);
 struct Plan {
     tracks: Vec<TrackRef>,
     first: usize,
+    prepared: Option<Source>,
     repeat: Repeat,
     segments: VecDeque<Segment>,
     revision: u64,
@@ -28,6 +29,7 @@ pub struct Segment {
     pub index: usize,
     pub start: u64,
     pub info: TrackInfo,
+    samples: u64,
 }
 
 impl Sequence {
@@ -35,6 +37,7 @@ impl Sequence {
         Self(Arc::new(Mutex::new(Plan {
             tracks: tracks.to_vec(),
             first,
+            prepared: None,
             repeat,
             segments: VecDeque::new(),
             revision: 0,
@@ -42,6 +45,10 @@ impl Sequence {
             ended: false,
             joins: 0,
         })))
+    }
+
+    pub fn prepare(&self, source: Source) {
+        self.plan().prepared = Some(source);
     }
 
     fn plan(&self) -> MutexGuard<'_, Plan> {
@@ -57,6 +64,7 @@ impl Sequence {
         Segment {
             index,
             start,
+            samples,
             info: TrackInfo {
                 format,
                 tags: source.tags().clone(),
@@ -75,7 +83,10 @@ impl Sequence {
     fn restart(&self, width: u64) -> Result<Source> {
         let mut plan = self.plan();
         let index = plan.segments.front().map_or(plan.first, |s| s.index);
-        let source = reader::open(&plan.tracks[index])?;
+        let source = match plan.prepared.take() {
+            Some(source) => source,
+            None => reader::open(&plan.tracks[index])?,
+        };
         let segment = Self::describe(&source, index, 0, width);
         ensure!(segment.info.total_frames > 0, "empty audio track");
         plan.invalidated = false;
@@ -142,7 +153,12 @@ impl Sequence {
             total_frames: source.total_frames(),
             duration: source.total_frames() as f64 / f64::from(format.rate),
         };
-        plan.segments.push_back(Segment { index, start, info });
+        plan.segments.push_back(Segment {
+            index,
+            start,
+            samples: info.total_frames,
+            info,
+        });
         true
     }
 
@@ -166,19 +182,55 @@ impl Sequence {
     /// Remap occurrences, including identical tracks. Refill only if audio already read
     /// into the ring belongs to a successor the new queue no longer requests.
     pub fn edit(&self, tracks: &[TrackRef], previous: &[Option<usize>], repeat: Repeat) -> bool {
+        self.edit_after(tracks, previous, repeat, 0)
+            .expect("no protected successors")
+            .is_some()
+    }
+
+    /// The last occurrence with at least one bit already handed to the output.
+    /// Do not advance the visible playhead until the transfer completes.
+    pub fn committed_index(&self, bits: u64) -> usize {
+        let plan = self.plan();
+        plan.segments
+            .iter()
+            .rev()
+            .find(|s| s.start < bits)
+            .unwrap_or(&plan.segments[0])
+            .index
+    }
+
+    pub fn edit_after(
+        &self,
+        tracks: &[TrackRef],
+        previous: &[Option<usize>],
+        repeat: Repeat,
+        committed: u64,
+    ) -> Result<Option<u64>> {
         let mut plan = self.plan();
+        let keep = plan
+            .segments
+            .iter()
+            .take_while(|s| s.start < committed)
+            .count()
+            .max(1);
         let previous_next = plan
             .segments
             .back()
             .and_then(|s| plan.repeat.next(s.index, plan.tracks.len()));
         let mut last = None;
         let mut refill = false;
-        for segment in &mut plan.segments {
+        for (position, segment) in plan.segments.iter_mut().enumerate() {
             let Some(index) = previous.iter().position(|&old| old == Some(segment.index)) else {
+                ensure!(
+                    position >= keep || committed == 0,
+                    "queue removed a recording already submitted to USB"
+                );
                 refill = true;
                 break;
             };
-            if last.is_some_and(|last| repeat.next(last, tracks.len()) != Some(index)) {
+            if position >= keep
+                && last.is_some_and(|last| repeat.next(last, tracks.len()) != Some(index))
+            {
                 refill = true;
                 break;
             }
@@ -194,12 +246,57 @@ impl Sequence {
         }
         if refill {
             plan.invalidated = true;
-            plan.segments.truncate(1);
+            plan.segments.truncate(keep);
         }
         plan.tracks = tracks.to_vec();
         plan.repeat = repeat;
         plan.revision += 1;
-        refill
+        Ok(refill.then(|| {
+            let last = plan.segments.back().expect("active occurrence");
+            ((last.start + last.samples) / 32).max(committed / 32)
+        }))
+    }
+
+    /// Reconstruct just the unsubmitted suffix. A carrier word may straddle
+    /// two recordings, so the offset inside the last occurrence is in bits.
+    pub fn native_suffix(&self, frame: u64, expected: DsdFormat) -> Result<Box<dyn DsdSource>> {
+        let (track, segment) = {
+            let plan = self.plan();
+            let last = plan.segments.back().expect("active occurrence");
+            (plan.tracks[last.index].clone(), last.clone())
+        };
+        let Source::Dsd { source, planes } = reader::open(&track)? else {
+            anyhow::bail!("source format changed during queue edit")
+        };
+        ensure!(
+            source.format() == expected && source.sample_count() == segment.samples,
+            "recording changed during queue edit"
+        );
+        let mut reader = DsdSequence {
+            plan: self.clone(),
+            source,
+            planes,
+            width: 32,
+            pos: 0,
+            available: 0,
+            pending_error: None,
+            consumed: 0,
+            start: segment.start,
+            ended: false,
+        };
+        let target = frame
+            .checked_mul(32)
+            .and_then(|v| v.checked_sub(segment.start))
+            .ok_or_else(|| anyhow::anyhow!("edit before committed occurrence"))?;
+        // If terminal padding is already on the wire, the appended track
+        // starts at the next USB word, never inside the immutable pad.
+        reader.start += target.saturating_sub(segment.samples);
+        reader.position(target.min(segment.samples))?;
+        let mut plan = self.plan();
+        plan.invalidated = false;
+        plan.ended = false;
+        drop(plan);
+        Ok(Box::new(reader))
     }
 
     pub fn source(&self, width: u64) -> Result<Source> {
@@ -342,6 +439,26 @@ fn copy_bits(src: &[u8], mut at: usize, dst: &mut [u8], mut to: usize, mut n: us
 }
 
 impl DsdSequence {
+    fn position(&mut self, bits: u64) -> Result<()> {
+        let mut landed = self.source.seek(bits / 8)? * 8;
+        ensure!(landed <= bits, "DSD reader overshot requested position");
+        self.pos = 0;
+        self.available = 0;
+        while landed < bits {
+            let n = self.source.read(&mut self.planes)?;
+            ensure!(n > 0, "DSD source ended while seeking");
+            self.available =
+                (n * 8).min(self.source.sample_count().saturating_sub(landed) as usize);
+            self.pos = (bits - landed).min(self.available as u64) as usize;
+            ensure!(self.pos > 0, "empty DSD block while seeking");
+            landed += self.pos as u64;
+        }
+        self.pending_error = None;
+        self.consumed = bits;
+        self.ended = false;
+        Ok(())
+    }
+
     fn refill(&mut self) -> Result<()> {
         let n = self.source.read(&mut self.planes)?;
         self.pos = 0;
@@ -431,11 +548,19 @@ impl DsdSource for DsdSequence {
         Ok(filled.div_ceil(8))
     }
     fn seek(&mut self, bytes: u64) -> Result<u64> {
-        let Source::Dsd {
-            mut source,
-            mut planes,
-        } = self.plan.restart(self.width)?
-        else {
+        // Initial bookmark seek can use the reader already validated at
+        // open. A later seek may target a different audible occurrence.
+        if self.consumed == 0
+            && self.start == 0
+            && !self.ended
+            && self.pending_error.is_none()
+            && !self.plan.plan().invalidated
+        {
+            let target = bytes.min(self.source.total_bytes_per_channel());
+            self.position(target.saturating_mul(8).min(self.source.sample_count()))?;
+            return Ok(target);
+        }
+        let Source::Dsd { source, planes } = self.plan.restart(self.width)? else {
             anyhow::bail!("source format changed during playback")
         };
         ensure!(
@@ -443,26 +568,11 @@ impl DsdSource for DsdSequence {
             "DSD format changed during playback"
         );
         let target = bytes.min(source.total_bytes_per_channel());
-        let mut landed = source.seek(target)?;
-        self.pos = 0;
-        self.available = 0;
-        // A block-addressed reader can land before the requested carrier frame. Keep the
-        // unused suffix of its last block instead of replaying the preceding samples.
-        while landed < target {
-            let n = source.read(&mut planes)?;
-            ensure!(n > 0, "DSD source ended while seeking");
-            let skip = (target - landed).min(n as u64);
-            self.available = (n * 8).min(source.sample_count().saturating_sub(landed * 8) as usize);
-            landed += skip;
-            self.pos = (skip as usize * 8).min(self.available);
-        }
-        self.pending_error = None;
-        self.consumed = (landed * 8).min(source.sample_count());
         self.start = 0;
-        self.ended = false;
         self.source = source;
         self.planes = planes;
-        Ok(landed)
+        self.position(target.saturating_mul(8).min(self.source.sample_count()))?;
+        Ok(target)
     }
 }
 
@@ -525,6 +635,27 @@ pub(crate) mod tests {
             tracks.push(track);
         }
         (tracks, expected)
+    }
+
+    #[test]
+    fn opening_and_resuming_dsf_share_one_prepared_reader() {
+        let dir = crate::test_dir::tempdir().unwrap();
+        for width in [16, 32] {
+            let (track, expected) = fixture(dir.path(), "prepared.dsf", 512, 11_289_600, 3);
+            let run = Sequence::new(std::slice::from_ref(&track), 0, Repeat::Off);
+            run.prepare(reader::open(&track).unwrap());
+            // An additional pathname open would now fail.
+            fs::remove_file(&track.path).unwrap();
+            let mut reader = run.source(width).unwrap().into_dsd().unwrap();
+            assert_eq!(reader.seek(12).unwrap(), 12);
+            let mut planes = vec![vec![0; reader.chunk_bytes()].into_boxed_slice(); 2];
+            assert_eq!(reader.read(&mut planes).unwrap(), 52);
+            for (channel, bits) in expected.iter().enumerate() {
+                for (i, bit) in bits[96..].iter().enumerate() {
+                    assert_eq!((planes[channel][i / 8] >> (7 - i % 8)) & 1, *bit);
+                }
+            }
+        }
     }
 
     #[test]
@@ -897,6 +1028,51 @@ pub(crate) mod tests {
         put(523, 0, &[0x25, head, frame.len() as u8, 0, 0, 0, 4]);
         put(523, 7, frame);
         image
+    }
+
+    #[test]
+    fn matching_sacd_and_dsf_join_in_both_directions() {
+        let dir = crate::test_dir::tempdir().unwrap();
+        let path = dir.path().join("one.iso");
+        let frame = include_bytes!("../tests/fixtures/stereo-termination.dst");
+        fs::write(&path, dst_image(frame)).unwrap();
+        let iso = TrackRef::of_disc(path, 1);
+        let (dsf, expected) = fixture(dir.path(), "two.dsf", 64, 2_822_400, 9);
+        for width in [16, 32] {
+            let run = Sequence::new(&[iso.clone(), dsf.clone(), iso.clone()], 0, Repeat::Off);
+            let mut src = run.source(width).unwrap().into_dsd().unwrap();
+            let mut planes = vec![vec![0; src.chunk_bytes()].into_boxed_slice(); 2];
+            let mut offset = 0;
+            loop {
+                let n = src.read(&mut planes).unwrap();
+                if n == 0 {
+                    break;
+                }
+                for (ch, period) in [72, 167].into_iter().enumerate() {
+                    for bit in 0..n * 8 {
+                        let pos = offset + bit;
+                        let value = if (37_632..37_696).contains(&pos) {
+                            expected[ch][pos - 37_632]
+                        } else {
+                            let sample = if pos < 37_632 {
+                                pos + 1
+                            } else {
+                                pos - 37_696 + 1
+                            };
+                            ((sample - sample / period) & 1) as u8
+                        };
+                        assert_eq!((planes[ch][bit / 8] >> (7 - bit % 8)) & 1, value);
+                    }
+                }
+                offset += n * 8;
+            }
+            assert_eq!(offset, 2 * 37_632 + 64);
+            assert_eq!(run.locate(37_631).index, 0);
+            assert_eq!(run.locate(37_632).index, 1);
+            assert_eq!(run.locate(37_695).index, 1);
+            assert_eq!(run.locate(37_696).index, 2);
+            assert_eq!(run.joins(), 2);
+        }
     }
 
     #[test]

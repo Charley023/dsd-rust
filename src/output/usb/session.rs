@@ -127,7 +127,7 @@ impl Drop for Feeder {
 pub struct NativeSession {
     pauses: super::refill::Pauses,
     cancel: Arc<AtomicBool>,
-    stream_id: u64,
+    pub(crate) stream_id: u64,
     usb: super::device::ClaimDetails,
     pub(crate) sequence: Sequence,
     stream: NativeStream,
@@ -140,51 +140,38 @@ pub struct NativeSession {
     pub info: NativeInfo,
 }
 
-/// Pick the DAC the resolved target names.
-///
-/// `device_name` is the Core Audio name the target resolved to, and `query` is what the user
-/// typed, which may be a fragment or a UID. Either can name the DAC, so both are tried --
-/// but nothing else is: falling back to "the only DAC attached" would stream to a device the
-/// user did not choose.
-pub fn find_dac(query: Option<&str>, device_name: &str) -> Result<Dac> {
+/// Ambiguity and missing identities both fail before USB re-enumeration.
+pub(crate) fn find_dac(
+    uid: &str,
+    device_name: &str,
+    format: Option<crate::dsd::DsdFormat>,
+) -> Result<Dac> {
     let mut dacs = Dac::discover()?;
     if dacs.is_empty() {
-        bail!("no attached USB DAC advertises a native DSD alternate setting");
+        bail!("no unique compatible high-speed USB native DSD setting for the requested format");
     }
-
-    let mut found = None;
-    for name in query.into_iter().chain([device_name]) {
-        let mut matches = dacs.iter().enumerate().filter(|(_, dac)| dac.matches(name));
-        found = matches.next().map(|(index, _)| index);
-        if matches.next().is_some() {
-            bail!(
-                "more than one native DAC matches {name}; disconnect the ambiguous device before playback"
-            );
-        }
-        if found.is_some() {
-            break;
-        }
+    let mut matches = dacs.iter().enumerate().filter(|(_, dac)| dac.matches(uid));
+    let found = matches.next().map(|(index, _)| index);
+    if matches.next().is_some() {
+        bail!("multiple native DACs match {device_name}");
     }
     let Some(index) = found else {
-        let names: Vec<&str> = dacs.iter().map(|dac| dac.name.as_str()).collect();
         bail!(
-            "{device_name} is not a USB DAC that plays native DSD; these are, and \
-             --device names one: {}",
-            names.join(", ")
+            "Cannot verify a compatible native USB interface for {device_name}. Check the selected device, channel count and rate."
         );
     };
-    let selected = &dacs[index];
-    if dacs
-        .iter()
-        .filter(|dac| dac.vendor == selected.vendor && dac.product == selected.product)
-        .count()
-        > 1
-    {
-        bail!(
-            "multiple native DACs have the same USB vendor and product IDs; cannot safely choose the physical device"
-        );
+    // Duplicate serials/locations already failed above. Reacquisition
+    // additionally matches the selected physical port and VID/PID.
+    let mut selected = dacs.remove(index);
+    if let Some(format) = format {
+        selected.select(format).with_context(|| {
+            format!(
+                "{device_name} cannot play {} with {} channels natively",
+                format.rate, format.channels
+            )
+        })?;
     }
-    Ok(dacs.remove(index))
+    Ok(selected)
 }
 
 /// The DAC a track will play to: one the target is already holding, or one still to be
@@ -225,10 +212,8 @@ impl Claim {
 impl NativeSession {
     /// Open the file, take the DAC away from `usbaudiod`, prefill, and start streaming.
     ///
-    /// A DAC the target is already holding is reused as it stands. Handing one back
-    /// re-enumerates it, and the claim after that would have to race `usbaudiod` for a
-    /// window that the re-enumeration has already closed, so the race is run once per
-    /// playlist rather than once per track.
+    /// Reuse a claim retained for the same format. Playback hands it back
+    /// before a change of rate or channel count, even between native streams.
     pub fn open(
         sequence: &Sequence,
         target: &mut Target,
@@ -262,7 +247,12 @@ impl NativeSession {
         let frame_bytes = native::frame_bytes(channels);
         let frame_rate = format.rate.native_frame_rate();
         let buffer = ReaderBuffer::new(frame_rate, frame_bytes, buffer_ms);
-        let (producer, consumer) = RingBuffer::<u8>::new(buffer.frames as usize * frame_bytes);
+        let bytes = buffer
+            .frames
+            .checked_mul(frame_bytes as u64)
+            .filter(|&n| n <= 128 * 1024 * 1024)
+            .context("native DSD buffer exceeds 128 MiB, check source rate and buffer duration")?;
+        let (producer, consumer) = RingBuffer::<u8>::new(bytes as usize);
 
         let info = NativeInfo {
             name: target.name.clone(),
@@ -298,7 +288,7 @@ impl NativeSession {
         }
         let claim = match target.dac.take() {
             Some(held) => Claim::Held(held),
-            None => Claim::Free(find_dac(target.query.as_deref(), &target.name)?),
+            None => Claim::Free(find_dac(&target.uid, &target.name, Some(format))?),
         };
         // A file the DAC cannot carry puts the claim straight back, so the next track still
         // finds it held rather than paying for a fresh race.
@@ -316,12 +306,14 @@ impl NativeSession {
         target.dac = Some(held);
         crate::player::check_cancelled(stop)?;
         state.frames_played.store(initial_frame, Ordering::Relaxed);
+        state.splice.sent.store(initial_frame, Ordering::Release);
         let stream = NativeStream::start(
             &mut target.dac,
             consumer,
             channels,
             dsd_rate,
             Arc::clone(&state),
+            stop,
         )
         .with_context(|| format!("{name} cannot play {} natively", format.rate))?;
 
@@ -355,11 +347,46 @@ impl NativeSession {
                 self.state.native_ring_frames.load(Ordering::Relaxed),
             );
         }
-        self.state.paused.store(paused, Ordering::Relaxed);
+        self.state.paused.store(paused, Ordering::Release);
     }
 
     pub fn is_paused(&self) -> bool {
         self.state.paused.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn committed_index(&self) -> usize {
+        self.sequence
+            .committed_index(self.state.splice.sent.load(Ordering::Acquire) * 32)
+    }
+
+    pub(crate) fn edit(
+        &self,
+        tracks: &[crate::reader::TrackRef],
+        previous: &[Option<usize>],
+        repeat: crate::engine::Repeat,
+    ) -> Result<()> {
+        let committed = self.state.splice.sent.load(Ordering::Acquire) * 32;
+        let Some(end) = self
+            .sequence
+            .edit_after(tracks, previous, repeat, committed)?
+        else {
+            return Ok(());
+        };
+        self.state.splice.protect(end);
+        self.feed.seeking.store(true, Ordering::Release);
+        let sequence = self.sequence.clone();
+        let state = Arc::clone(&self.state);
+        let stop = Arc::clone(&self.cancel);
+        let format = self.info.format;
+        let at = crate::player::seek_reader(&self.cancel, &self.source, move |source| {
+            let at = state.splice.trim(end, &stop)?;
+            *source = sequence.native_suffix(at, format)?;
+            Ok(at)
+        })?;
+        self.feed.frames_written.store(at, Ordering::Relaxed);
+        self.feed.finished.store(false, Ordering::Relaxed);
+        self.feed.seeking.store(false, Ordering::Release);
+        Ok(())
     }
 
     /// Move to a position within the recording.
@@ -392,6 +419,7 @@ impl NativeSession {
         self.state.drop_queued()?;
         let frames = reached / slot;
         self.state.frames_played.store(frames, Ordering::Relaxed);
+        self.state.splice.sent.store(frames, Ordering::Release);
         self.feed.frames_written.store(frames, Ordering::Relaxed);
         self.feed.finished.store(false, Ordering::Relaxed);
         Ok(())
@@ -538,7 +566,7 @@ fn feed_loop(
     while !stop.load(Ordering::Relaxed) {
         let mut source = source.lock().unwrap_or_else(PoisonError::into_inner);
         // Recheck the seek flag after acquiring the repositioned source.
-        if feed.seeking.load(Ordering::Relaxed) {
+        if feed.seeking.load(Ordering::Acquire) {
             drop(source);
             feed.timing.queue_step(false);
             thread::sleep(PARK);
@@ -597,8 +625,136 @@ fn queue(
 
 #[cfg(test)]
 mod tests {
-    use crate::dsd::{DsdFormat, DsdRate};
-    use crate::output::usb::session::NativeInfo;
+    use crate::dsd::DsdRate;
+
+    use super::*;
+    #[test]
+    fn native_edits_preserve_submitted_frames_and_both_channels() {
+        use crate::engine::Repeat;
+        let dir = crate::test_dir::tempdir().unwrap();
+        // Include a join inside a carrier word. Keep the independent fixture
+        // bits and reconstruct the expected interleaving without the packer.
+        let bits = 3_200_003;
+        let make =
+            |name, seed| crate::sequence::tests::fixture(dir.path(), name, bits, 11_289_600, seed);
+        let (a, left) = make("a.dsf", 1);
+        let (b, right) = make("b.dsf", 2);
+        let (c, middle) = make("c.dsf", 3);
+        for pending in [0, 1411, 45158, 88200, 90316, 100001] {
+            let late = 3528 + pending > bits / 32;
+            let order = if late {
+                [&left, &right, &middle]
+            } else {
+                [&left, &middle, &right]
+            };
+            let mut expected = Vec::new();
+            for frame in 0..(3 * bits).div_ceil(32) {
+                for (channel, _) in left.iter().enumerate() {
+                    let mut word = 0_u32;
+                    for at in frame * 32..frame * 32 + 32 {
+                        let bit = if at < 3 * bits {
+                            order[at / bits][channel][at % bits]
+                        } else {
+                            (crate::dsd::DSD_SILENCE_BYTE >> (7 - at % 8)) & 1
+                        };
+                        word = (word << 1) | u32::from(bit);
+                    }
+                    expected.extend(word.to_be_bytes());
+                }
+            }
+            let plan = Sequence::new(&[a.clone(), b.clone()], 0, Repeat::Off);
+            let source = Arc::new(Mutex::new(plan.source(32).unwrap().into_dsd().unwrap()));
+            let state = Arc::new(PlaybackState::default());
+            let feed = Arc::new(FeedState {
+                finished: state.eof.clone(),
+                ..Default::default()
+            });
+            let buffer = ReaderBuffer::new(352_800, 8, None);
+            let (tx, rx) = RingBuffer::new(buffer.frames as usize * 8);
+            let feeder = Feeder::spawn(source.clone(), tx, feed.clone());
+            let until = Instant::now() + Duration::from_secs(5);
+            while !feed.finished.load(Ordering::Relaxed) {
+                assert!(Instant::now() < until);
+                thread::sleep(PARK);
+            }
+            let p = crate::player::Playback::Native(Box::new(NativeSession {
+                pauses: Default::default(),
+                cancel: Default::default(),
+                stream_id: 1,
+                usb: crate::output::usb::device::ClaimDetails {
+                    vendor: 0,
+                    product: 0,
+                    native: NativeDsd {
+                        control_interface: 0,
+                        streaming_interface: 1,
+                        alt_setting: 4,
+                        clock_id: 5,
+                        clock_validity: true,
+                        out_endpoint: 1,
+                        feedback_endpoint: None,
+                        max_packet: 776,
+                        channels: 2,
+                    },
+                    attempts: 1,
+                    polls: 1,
+                    elapsed: Duration::ZERO,
+                },
+                sequence: plan,
+                stream: crate::output::usb::stream::offline_stream(),
+                source,
+                feeder,
+                feed,
+                state: state.clone(),
+                buffer,
+                info: NativeInfo {
+                    name: "offline".into(),
+                    format: DsdFormat {
+                        channels: 2,
+                        rate: crate::dsd::DsdRate::new(11_289_600),
+                    },
+                    frame_rate: 352_800,
+                    samples: bits as u64,
+                },
+            }));
+
+            let (send, recv) = std::sync::mpsc::channel();
+            let total = expected.len();
+            let output = state.clone();
+            let consumer = thread::spawn(move || {
+                crate::output::usb::stream::render_edit(rx, output, send, pending, total)
+            });
+            recv.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(p.index(), 0);
+            assert_eq!(p.insertion_index(), usize::from(late));
+            if late {
+                p.edit(
+                    &[a.clone(), b.clone(), c.clone()],
+                    &[Some(0), Some(1), None],
+                    Repeat::Off,
+                )
+                .unwrap();
+            } else {
+                p.edit(
+                    &[a.clone(), c.clone(), b.clone()],
+                    &[Some(0), None, Some(1)],
+                    Repeat::Off,
+                )
+                .unwrap();
+            }
+            while !state.eof.load(Ordering::Acquire) {
+                assert!(Instant::now() < until);
+                thread::sleep(PARK);
+            }
+            p.set_paused(false);
+            let actual = consumer.join().unwrap();
+            assert_eq!(
+                actual.iter().zip(&expected).position(|(x, y)| x != y),
+                None,
+                "pending {pending}"
+            );
+            assert_eq!(p.snapshot().1.underrun_frames, 0);
+        }
+    }
 
     #[test]
     fn short_native_buffers_can_prefill_the_entire_usb_window() {

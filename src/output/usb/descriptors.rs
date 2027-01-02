@@ -1,8 +1,5 @@
-//! Finding the native DSD path in a UAC2 configuration descriptor.
-//!
-//! A DAC that plays native DSD advertises an extra alternate setting on its audio streaming
-//! interface whose format is `RAW_DATA` rather than PCM. Core Audio ignores that setting
-//! because it is not PCM, which is exactly why the rate is unreachable through the HAL.
+//! Find unambiguous high-speed UAC2 RAW_DATA paths matching our 32-bit packer.
+//! RAW_DATA alone does not specify a DAC's native DSD byte order.
 
 use anyhow::{Result, bail};
 
@@ -41,6 +38,7 @@ pub struct NativeDsd {
     pub streaming_interface: u8,
     pub alt_setting: u8,
     pub clock_id: u8,
+    pub clock_validity: bool,
     pub out_endpoint: u8,
     pub feedback_endpoint: Option<u8>,
     pub max_packet: u16,
@@ -87,22 +85,18 @@ struct Descriptor<'a> {
     body: &'a [u8],
 }
 
-/// Walk a configuration descriptor, yielding each TLV. Stops at the first malformed length
-/// rather than guessing, so a truncated blob cannot be read past its end.
-fn walk(config: &[u8]) -> impl Iterator<Item = Descriptor<'_>> {
-    let mut offset = 0;
-    std::iter::from_fn(move || {
-        if offset + 2 > config.len() {
-            return None;
-        }
-        let length = config[offset] as usize;
-        if length < 2 || offset + length > config.len() {
-            return None;
-        }
-        let kind = config[offset + 1];
-        let body = &config[offset + 2..offset + length];
-        offset += length;
-        Some(Descriptor { kind, body })
+/// Fail the whole configuration on truncation. A missing suffix could
+/// otherwise hide a second matching path or an explicit feedback endpoint.
+fn next_descriptor<'a>(config: &mut &'a [u8]) -> Result<Descriptor<'a>> {
+    let length = config[0] as usize;
+    if length < 2 || length > config.len() {
+        bail!("malformed USB descriptor length");
+    }
+    let (item, remaining) = config.split_at(length);
+    *config = remaining;
+    Ok(Descriptor {
+        kind: item[1],
+        body: &item[2..],
     })
 }
 
@@ -118,7 +112,7 @@ struct Interface {
 impl Interface {
     fn parse(body: &[u8]) -> Option<Self> {
         // bInterfaceNumber, bAlternateSetting, bNumEndpoints, bInterfaceClass, bInterfaceSubClass
-        if body.len() < 5 {
+        if body.len() < 7 || body[5] != 0x20 {
             return None;
         }
         Some(Self {
@@ -144,7 +138,12 @@ struct Candidate {
     interface: u8,
     alt_setting: u8,
     raw_data: bool,
-    subslot_bytes: u8,
+    terminal: u8,
+    interval: u8,
+    word32: bool,
+    endpoints: u8,
+    invalid: bool,
+    asynchronous: bool,
     channels: u8,
     out_endpoint: Option<u8>,
     feedback_endpoint: Option<u8>,
@@ -153,35 +152,46 @@ struct Candidate {
 
 impl Candidate {
     // A zero channel count is not just malformed, it would divide by zero in `max_dsd_rate`.
-    const fn is_native_dsd(&self) -> bool {
+    fn is_native_dsd(&self) -> bool {
         self.raw_data
-            && self.subslot_bytes == NATIVE_SUBSLOT_BYTES
+            && self.word32
+            && !self.invalid
+            && self.alt_setting != 0
+            && self.endpoints == 1 + u8::from(self.feedback_endpoint.is_some())
+            && (!self.asynchronous || self.feedback_endpoint.is_some())
             && self.channels > 0
             && self.out_endpoint.is_some()
     }
 }
 
 /// Locate the native DSD alternate setting and the clock that drives it.
-pub fn find_native_dsd(config: &[u8]) -> Result<NativeDsd> {
+pub fn native_settings(mut config: &[u8]) -> Result<Vec<NativeDsd>> {
     let mut control_interface = None;
-    let mut clock_id = None;
-    let mut clock_fallback = None;
+    // IDs are local to an audio function. Refuse ambiguous composite
+    // configurations rather than touching a different function's clock.
+    let mut clocks = [0u8; 256];
+    let mut terminals = [0u8; 256];
     let mut current: Option<Interface> = None;
     let mut candidate = Candidate::default();
-    let mut found: Option<Candidate> = None;
+    let mut candidates = Vec::new();
 
-    for descriptor in walk(config) {
+    while !config.is_empty() {
+        let descriptor = next_descriptor(&mut config)?;
         match descriptor.kind {
             DESC_INTERFACE => {
-                if candidate.is_native_dsd() && found.is_none() {
-                    found = Some(candidate);
+                if candidate.is_native_dsd() {
+                    candidates.push(candidate);
                 }
                 let interface = Interface::parse(descriptor.body);
                 candidate = Candidate::default();
                 if let Some(interface) = interface {
                     if interface.is_audio_control() {
+                        if control_interface.is_some_and(|id| id != interface.number) {
+                            bail!("multiple audio control interfaces cannot be mapped safely");
+                        }
                         control_interface = Some(interface.number);
                     }
+                    candidate.endpoints = descriptor.body[2];
                     candidate.interface = interface.number;
                     candidate.alt_setting = interface.alt_setting;
                 }
@@ -192,86 +202,155 @@ pub fn find_native_dsd(config: &[u8]) -> Result<NativeDsd> {
                 let Some((&subtype, fields)) = descriptor.body.split_first() else {
                     continue;
                 };
-                if interface.is_audio_control() && subtype == AC_CLOCK_SOURCE {
-                    // bClockID, bmAttributes, bmControls
-                    if fields.len() >= 3 {
-                        clock_fallback.get_or_insert(fields[0]);
-                        if fields[2] & CLOCK_FREQ_HOST_PROGRAMMABLE == CLOCK_FREQ_HOST_PROGRAMMABLE
-                        {
-                            clock_id.get_or_insert(fields[0]);
+                if interface.is_audio_control() {
+                    match subtype {
+                        AC_CLOCK_SOURCE if fields.len() >= 3 => {
+                            clocks[fields[0] as usize] = fields[2];
                         }
+                        // UAC2 Input Terminal bTerminalID and bCSourceID
+                        0x02 if fields.len() >= 5 => terminals[fields[0] as usize] = fields[4],
+                        _ => {}
                     }
-                } else if interface.is_audio_streaming() {
-                    let _ = read_streaming_descriptor(subtype, fields, &mut candidate);
+                } else if interface.is_audio_streaming()
+                    && read_streaming_descriptor(subtype, fields, &mut candidate).is_none()
+                {
+                    candidate.invalid = true;
                 }
             }
             DESC_ENDPOINT => read_endpoint(descriptor.body, &mut candidate),
             _ => {}
         }
     }
-    if candidate.is_native_dsd() && found.is_none() {
-        found = Some(candidate);
-    }
-
-    let Some(found) = found else {
-        bail!("device advertises no native DSD alternate setting (no RAW_DATA format)");
-    };
     let Some(control_interface) = control_interface else {
-        bail!("device has no audio control interface to set the sample clock on");
+        bail!("device has no UAC2 audio control interface");
     };
-    let Some(clock_id) = clock_id.or(clock_fallback) else {
-        bail!("device has no clock source, so its sample rate cannot be set");
-    };
-    Ok(NativeDsd {
-        control_interface,
-        streaming_interface: found.interface,
-        alt_setting: found.alt_setting,
-        clock_id,
-        out_endpoint: found.out_endpoint.expect("checked by is_native_dsd"),
-        feedback_endpoint: found.feedback_endpoint,
-        max_packet: found.max_packet,
-        channels: found.channels,
-    })
+    // Discovery without a recording (device listing and carrier probes)
+    // prefers stereo. Playback always supplies the actual channel count.
+    let mut paths = candidates
+        .into_iter()
+        .chain([candidate])
+        .filter_map(|c| {
+            let clock_id = terminals[c.terminal as usize];
+            if !c.is_native_dsd()
+                || c.terminal == 0
+                || clock_id == 0
+                || clocks[clock_id as usize] & CLOCK_FREQ_HOST_PROGRAMMABLE
+                    != CLOCK_FREQ_HOST_PROGRAMMABLE
+                || c.interval != 1
+            {
+                return None;
+            }
+            Some(NativeDsd {
+                control_interface,
+                streaming_interface: c.interface,
+                alt_setting: c.alt_setting,
+                clock_id,
+                clock_validity: clocks[clock_id as usize] & 0x04 != 0,
+                out_endpoint: c.out_endpoint?,
+                feedback_endpoint: c.feedback_endpoint,
+                max_packet: packet_capacity(c.max_packet).ok()?,
+                channels: c.channels,
+            })
+        })
+        .collect::<Vec<_>>();
+    if paths.is_empty() {
+        bail!("no native DSD path with a supported UAC2 RAW_DATA layout");
+    }
+    paths.sort_by_key(|p| {
+        (
+            p.channels != 2,
+            p.channels,
+            p.streaming_interface,
+            p.alt_setting,
+        )
+    });
+    Ok(paths)
 }
 
-/// Returns `None` for a descriptor too short to hold the field being read, which leaves the
-/// candidate as it was rather than guessing at a truncated format.
+pub fn select_setting(paths: &[NativeDsd], format: DsdFormat) -> Result<NativeDsd> {
+    if let [only] = paths {
+        only.accepts(format)?;
+        return Ok(*only);
+    }
+    let mut compatible = paths.iter().filter(|p| p.accepts(format).is_ok());
+    let Some(&selected) = compatible.next() else {
+        bail!("no native DSD setting supports this rate and channel count");
+    };
+    if compatible.next().is_some() {
+        bail!("multiple compatible native DSD settings, cannot safely choose one");
+    }
+    Ok(selected)
+}
+
 fn read_streaming_descriptor(subtype: u8, fields: &[u8], candidate: &mut Candidate) -> Option<()> {
     match subtype {
         // bTerminalLink, bmControls, bFormatType, bmFormats(4), bNrChannels
         AS_GENERAL => {
             let formats: [u8; 4] = fields.get(3..7)?.try_into().ok()?;
-            candidate.raw_data = u32::from_le_bytes(formats) & FORMAT_TYPE_I_RAW_DATA != 0;
+            candidate.invalid |= candidate.terminal != 0 || fields.len() < 13 || fields[0] == 0;
+            candidate.terminal = fields[0];
+            candidate.raw_data =
+                fields[2] == 1 && u32::from_le_bytes(formats) == FORMAT_TYPE_I_RAW_DATA;
             candidate.channels = *fields.get(7)?;
         }
         // bFormatType, bSubslotSize, bBitResolution
-        AS_FORMAT_TYPE => candidate.subslot_bytes = *fields.get(1)?,
+        AS_FORMAT_TYPE => {
+            candidate.invalid |= candidate.word32 || fields != [1, NATIVE_SUBSLOT_BYTES, 32];
+            candidate.word32 = true;
+        }
         _ => {}
     }
     Some(())
 }
 
+/// USB 2.0 high-speed isochronous wMaxPacketSize encodes up to
+/// three transactions per service interval in bits 12:11.
+pub(super) fn packet_capacity(raw: u16) -> Result<u16> {
+    let count = 1 + ((raw >> 11) & 3);
+    let bytes = raw & 0x07ff;
+    if raw & 0xe000 != 0 || count > 3 || !(1..=1024).contains(&bytes) {
+        bail!("invalid native USB packet size {raw:#06x}");
+    }
+    Ok(bytes * count)
+}
+
 fn read_endpoint(body: &[u8], candidate: &mut Candidate) {
     // bEndpointAddress, bmAttributes, wMaxPacketSize(2), bInterval
-    if body.len() < 4 {
+    let [address, attributes, lo, hi, interval, ..] = *body else {
+        candidate.invalid = true;
         return;
-    }
-    let address = body[0];
-    if body[1] & TRANSFER_TYPE_MASK != TRANSFER_ISOCHRONOUS {
-        return;
-    }
+    };
+    let size = u16::from_le_bytes([lo, hi]);
+    let usage = (attributes >> 4) & 3;
+    let sync = (attributes >> 2) & 3;
+    candidate.invalid |= attributes & TRANSFER_TYPE_MASK != TRANSFER_ISOCHRONOUS
+        || address & 0x0f == 0
+        || address & 0x70 != 0;
     if address & ENDPOINT_DIRECTION_IN == 0 {
+        candidate.invalid |= usage != 0 || candidate.out_endpoint.is_some() || sync == 0;
+        candidate.asynchronous = sync == 1;
+        candidate.interval = interval;
         candidate.out_endpoint = Some(address);
-        candidate.max_packet = u16::from_le_bytes([body[2], body[3]]);
+        candidate.max_packet = size;
     } else {
+        // The scheduler reads only explicit four-byte high-speed feedback.
+        candidate.invalid |= usage != 1
+            || sync != 0
+            || size != 4
+            || !(1..=16).contains(&interval)
+            || candidate.feedback_endpoint.is_some();
         candidate.feedback_endpoint = Some(address);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::NativeDsd;
     use crate::dsd::{DsdFormat, DsdRate};
-    use crate::output::usb::descriptors::{NativeDsd, find_native_dsd};
+
+    fn find_native_dsd(config: &[u8]) -> anyhow::Result<NativeDsd> {
+        Ok(super::native_settings(config)?[0])
+    }
 
     fn interface(number: u8, alt: u8, endpoints: u8, subclass: u8) -> Vec<u8> {
         vec![9, 0x04, number, alt, endpoints, 0x01, subclass, 0x20, 0]
@@ -320,6 +399,112 @@ mod tests {
     }
 
     #[test]
+    fn reject_inconsistent_raw_layouts_and_unusable_feedback() {
+        let config = ru7();
+        let start = config.len() - 45;
+        // Interface protocol, general type, mixed raw/PCM, word type, bit
+        // resolution, output usage, feedback usage, size and interval.
+        for (offset, byte) in [
+            (7, 0),
+            (14, 2),
+            (15, 1),
+            (28, 2),
+            (30, 24),
+            (34, 0x15),
+            (41, 5),
+            (42, 3),
+            (44, 0),
+        ] {
+            let mut bad = config.clone();
+            bad[start + offset] = byte;
+            assert!(find_native_dsd(&bad).is_err(), "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn missing_clock_validity_control_and_relocated_interfaces_are_supported() {
+        let mut blob = ru7();
+        blob[11] = 3;
+        blob[32] = 3;
+        let start = blob.len() - 45;
+        blob[start + 2] = 6;
+        blob[start + 3] = 9;
+        blob[start + 33] = 0x06;
+        blob[start + 40] = 0x87;
+        let path = find_native_dsd(&blob).unwrap();
+        assert!(!path.clock_validity);
+        assert_eq!(
+            (
+                path.control_interface,
+                path.streaming_interface,
+                path.alt_setting
+            ),
+            (3, 6, 9)
+        );
+        assert_eq!((path.out_endpoint, path.feedback_endpoint), (6, Some(0x87)));
+        blob.push(0);
+        assert!(find_native_dsd(&blob).is_err());
+    }
+
+    #[test]
+    fn match_recording_independently_of_descriptor_order() {
+        let mut config = ru7();
+        let stereo = config.split_off(config.len() - 45);
+        let mut surround = stereo.clone();
+        surround[3] = 7;
+        surround[19] = 8;
+        let format = DsdFormat {
+            channels: 2,
+            rate: DsdRate::new(2_822_400),
+        };
+        for (a, b) in [(&stereo, &surround), (&surround, &stereo)] {
+            let blob = [config.as_slice(), a, b].concat();
+            let paths = super::native_settings(&blob).unwrap();
+            assert_eq!(
+                super::select_setting(&paths, format).unwrap().alt_setting,
+                4
+            );
+            assert_eq!(
+                super::select_setting(
+                    &paths,
+                    DsdFormat {
+                        channels: 8,
+                        ..format
+                    }
+                )
+                .unwrap()
+                .alt_setting,
+                7
+            );
+        }
+        surround[19] = 2;
+        config.extend(stereo);
+        config.extend(surround);
+        assert!(super::select_setting(&super::native_settings(&config).unwrap(), format).is_err());
+    }
+
+    #[test]
+    fn select_the_linked_clock_and_validate_high_speed_bandwidth() {
+        let mut config = ru7();
+        config.splice(27..27, [8, 0x24, 0x0a, 8, 3, 7, 0, 0]);
+        assert_eq!(find_native_dsd(&config).unwrap().clock_id, 5);
+        let end = config.len() - 14;
+        config[end + 6] = 2;
+        assert!(find_native_dsd(&config).is_err());
+        config[end + 6] = 1;
+        config[end + 4..end + 6].copy_from_slice(&0x0a80u16.to_le_bytes());
+        let native = find_native_dsd(&config).unwrap();
+        assert_eq!(native.max_packet, 1280);
+        assert_eq!(native.max_dsd_rate(), 40_960_000);
+        for size in [0, 1025, 0x1801, 0x2001] {
+            assert!(super::packet_capacity(size).is_err());
+        }
+        // Remove the referenced source. The unrelated programmable clock is insufficient.
+        config.drain(35..43);
+        assert!(find_native_dsd(&config).is_err());
+    }
+
+    #[test]
     fn the_ru7_native_dsd_path_is_found() {
         let found = find_native_dsd(&ru7()).expect("RU7 advertises native DSD");
 
@@ -330,6 +515,7 @@ mod tests {
                 streaming_interface: 1,
                 alt_setting: 4,
                 clock_id: 5,
+                clock_validity: true,
                 out_endpoint: 0x01,
                 feedback_endpoint: Some(0x81),
                 max_packet: 776,
@@ -446,7 +632,7 @@ mod tests {
         config.truncate(config.len() - 4);
 
         // The final endpoint is lost, so the last candidate no longer qualifies.
-        assert!(find_native_dsd(&config).is_ok());
+        assert!(find_native_dsd(&config).is_err());
         assert!(find_native_dsd(&config[..20]).is_err());
     }
 

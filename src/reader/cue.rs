@@ -21,7 +21,7 @@ const MAX_SHEET_BYTES: u64 = 4 << 20;
 const AUDIO_EXTENSIONS: [&str; 3] = ["dsf", "dff", "flac"];
 
 /// A position in a sheet, in frames of a seventy-fifth of a second.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CueTime(u64);
 
 impl CueTime {
@@ -79,6 +79,13 @@ pub struct Sheet {
     pub tracks: Vec<CueTrack>,
 }
 
+/// Resolve links and aliases without folding distinct paths on case-sensitive volumes.
+pub(crate) fn identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let info = path.metadata().ok()?;
+    info.is_file().then(|| (info.dev(), info.ino()))
+}
+
 impl Sheet {
     pub fn read(path: &Path) -> Result<Self> {
         let size = std::fs::metadata(path)
@@ -114,9 +121,6 @@ impl Sheet {
     }
 
     /// True when this sheet is the track list for `audio`.
-    ///
-    /// Only the file name is compared, because a sheet is looked for in the audio file's own
-    /// folder and that is where its own `FILE` was resolved.
     pub fn covers(&self, audio: &Path) -> bool {
         !self.tracks_in(audio).is_empty()
     }
@@ -124,16 +128,13 @@ impl Sheet {
     /// The tracks the sheet puts in one of the files it names. A sheet that names several
     /// still describes one album, but each file holds only its own share of it.
     pub fn tracks_in(&self, audio: &Path) -> Vec<&CueTrack> {
-        let Some(name) = audio.file_name() else {
-            return Vec::new();
-        };
-        let mut tracks = Vec::new();
-        for track in &self.tracks {
-            if track.file.file_name() == Some(name) {
-                tracks.push(track);
-            }
-        }
-        tracks
+        let id = identity(audio);
+        self.tracks
+            .iter()
+            .filter(|track| {
+                track.file == audio || id.is_some_and(|key| identity(&track.file) == Some(key))
+            })
+            .collect()
     }
 }
 

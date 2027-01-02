@@ -5,7 +5,9 @@ use std::thread;
 use std::time::Duration;
 
 use crate::output::hal::Volume;
-use crate::player::{DeviceInfo, PlayOptions, Playback, Progress, SeekPosition, Target, TrackInfo};
+use crate::player::{
+    DeviceInfo, DsdMode, PlayOptions, Playback, Progress, SeekPosition, Target, TrackInfo,
+};
 use crate::reader::TrackRef;
 
 const POLL: Duration = Duration::from_millis(20);
@@ -19,6 +21,7 @@ enum Command {
         tracks: Vec<TrackRef>,
         index: usize,
         seconds: f64,
+        mode: Option<DsdMode>,
     },
     EditQueue {
         tracks: Vec<TrackRef>,
@@ -186,10 +189,16 @@ impl Engine {
     }
 
     pub fn load(&self, tracks: Vec<TrackRef>, index: usize) {
-        self.load_at(tracks, index, 0.0);
+        self.load_at(tracks, index, 0.0, None);
     }
 
-    pub fn load_at(&self, tracks: Vec<TrackRef>, index: usize, seconds: f64) {
+    pub fn load_at(
+        &self,
+        tracks: Vec<TrackRef>,
+        index: usize,
+        seconds: f64,
+        mode: Option<DsdMode>,
+    ) {
         let mut token = self.cancel.lock().unwrap_or_else(|e| e.into_inner());
         token.store(true, Ordering::Release);
         *token = Arc::new(AtomicBool::new(false));
@@ -198,6 +207,7 @@ impl Engine {
             tracks,
             index,
             seconds,
+            mode,
         });
     }
 
@@ -349,9 +359,19 @@ impl Worker {
                 tracks,
                 index,
                 seconds,
+                mode,
             } => {
+                // START sets policy atomically with the load. Queue replacement
+                // and automatic progression keep the policy of the current run.
+                if let Some(mode) = mode {
+                    self.options.dsd_mode = mode;
+                }
                 self.stop = token;
                 self.playlist = tracks;
+                crate::diagnostics::handover::record(format_args!(
+                    "load replacing={}",
+                    self.session.is_some()
+                ));
                 self.start_at(index, seconds);
             }
             Command::EditQueue { tracks, previous } => {
@@ -367,11 +387,10 @@ impl Worker {
                 self.edit_session(&previous);
             }
             Command::InsertNext(tracks, reply) => {
-                let index = if self.session.is_some() {
-                    self.index + 1
-                } else {
-                    0
-                };
+                let index = self
+                    .session
+                    .as_ref()
+                    .map_or(0, |session| session.insertion_index() + 1);
                 let mut previous: Vec<_> = (0..self.playlist.len()).map(Some).collect();
                 previous.splice(index..index, std::iter::repeat_n(None, tracks.len()));
                 self.playlist.splice(index..index, tracks);
@@ -393,6 +412,9 @@ impl Worker {
                 }
             }
             Command::Stop(next) => {
+                if self.session.is_some() {
+                    crate::diagnostics::handover::record(format_args!("stop_requested"));
+                }
                 self.stop_playback();
                 self.stop = next;
             }
@@ -622,7 +644,7 @@ mod tests {
         let mut worker = Worker {
             target: crate::player::tests::offline_target(),
             options: PlayOptions {
-                dop_only: false,
+                dsd_mode: crate::player::DsdMode::Automatic,
                 exclusive: true,
                 buffer_ms: None,
                 buffer_frames: None,

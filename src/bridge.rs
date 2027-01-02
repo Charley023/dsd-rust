@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::engine::{Engine, Repeat, State, Status};
 use crate::output::hal::Device;
-use crate::player::{PlayOptions, Target};
+use crate::player::{DsdMode, PlayOptions, Target};
 use crate::reader::{self, TrackRef};
 
 fn encode(field: &str) -> String {
@@ -191,6 +191,44 @@ fn import(paths: &[&str], interrupt: &AtomicBool) -> Result<Vec<TrackRef>> {
             }
         }
     }
+    // A parent sheet may reference audio anywhere in a selected subtree.
+    // Resolve coverage across roots before emitting any bare file. Keep
+    // distinct cue windows and the original order of surviving entries.
+    if tracks.iter().any(|t| reader::cue::is_cue(&t.path)) {
+        let mut sheets = std::collections::HashMap::new();
+        let mut covered = HashSet::new();
+        let mut ranges = HashSet::new();
+        let mut selected = Vec::with_capacity(tracks.len());
+        for track in tracks {
+            crate::player::check_cancelled(interrupt)?;
+            if let Some(number) = track.number
+                && reader::cue::is_cue(&track.path)
+            {
+                let sheet = sheets
+                    .entry(track.path.clone())
+                    .or_insert_with(|| reader::cue::Sheet::read(&track.path).ok());
+                if let Some(entry) = sheet.as_ref().and_then(|s| s.track(number))
+                    && let Some(file) = reader::cue::identity(&entry.file)
+                {
+                    covered.insert(file);
+                    if !ranges.insert((file, entry.start, entry.end)) {
+                        continue;
+                    }
+                }
+            }
+            selected.push(track);
+        }
+        tracks = Vec::with_capacity(selected.len());
+        for track in selected {
+            crate::player::check_cancelled(interrupt)?;
+            if track.number.is_none()
+                && reader::cue::identity(&track.path).is_some_and(|key| covered.contains(&key))
+            {
+                continue;
+            }
+            tracks.push(track);
+        }
+    }
     if tracks.is_empty()
         && let Some(error) = failure
     {
@@ -318,7 +356,6 @@ struct Bridge {
     pending: Option<std::sync::mpsc::Receiver<()>>,
     acquisition_error: Option<String>,
     uid: String,
-    dop_only: bool,
     repeat: Repeat,
 }
 
@@ -574,9 +611,10 @@ impl Bridge {
                 self.snapshot()
             }
             [action @ ("PLAY" | "START"), uid, index, offset @ ..] => {
-                let dop_only = match offset {
-                    [] | [_] => false,
-                    [_, "dop-only"] => true,
+                let dsd_mode = match offset {
+                    [] | [_] => DsdMode::Automatic,
+                    [_, "dop-only"] => DsdMode::DopOnly,
+                    [_, "native-only"] => DsdMode::NativeOnly,
                     _ => bail!("invalid DSD transport preference"),
                 };
                 let seconds = offset
@@ -589,9 +627,8 @@ impl Bridge {
                 let index: usize = index.parse()?;
                 ensure!(index < self.tracks.len(), "track index out of range");
                 self.acquisition_error = None;
-                // The worker keeps its options across automatic track changes.
-                // A stopped worker for the same DAC may have the old policy.
-                if self.engine.is_none() || self.uid != *uid || self.dop_only != dop_only {
+                // Retain the output's release history when only the policy changes.
+                if self.engine.is_none() || self.uid != *uid {
                     self.shutdown()
                         .inspect_err(|e| self.acquisition_error = Some(format!("{e:#}")))?;
                     crate::diagnostics::opening(&self.tracks[index], index, uid);
@@ -608,19 +645,18 @@ impl Bridge {
                     self.engine = Some(Engine::spawn(
                         target,
                         PlayOptions {
-                            dop_only,
+                            dsd_mode,
                             exclusive: true,
                             buffer_ms: None,
                             buffer_frames: None,
                         },
                     ));
                     self.uid = uid.to_string();
-                    self.dop_only = dop_only;
                 }
                 let engine = self.engine.as_ref().unwrap();
                 engine.set_repeat(self.repeat);
                 crate::player::check_cancelled(&self.interrupt)?;
-                engine.load_at(self.tracks.clone(), index, seconds);
+                engine.load_at(self.tracks.clone(), index, seconds, Some(dsd_mode));
                 if *action == "START" {
                     self.pending = Some(engine.barrier()?);
                     return Ok(vec!["PENDING".into()]);
@@ -1261,6 +1297,38 @@ mod import_tests {
     }
 
     #[test]
+    fn nested_cue_targets_only_its_own_recording_in_either_selection_order() {
+        let dir = crate::test_dir::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let disc = root.join("Disc2");
+        std::fs::create_dir(&disc).unwrap();
+        let first = root.join("01.dsf");
+        let second = disc.join("01.dsf");
+        std::fs::write(&first, []).unwrap();
+        std::fs::write(&second, []).unwrap();
+        let cue = root.join("Disc2.cue");
+        std::fs::write(
+            &cue,
+            "FILE \"Disc2/01.dsf\" WAVE\n TRACK 01 AUDIO\n INDEX 01 00:00:00\n",
+        )
+        .unwrap();
+        let cancel = AtomicBool::new(false);
+        let first_ref = TrackRef::file(first.clone());
+        assert_eq!(
+            import(&[first.to_str().unwrap()], &cancel).unwrap(),
+            std::slice::from_ref(&first_ref)
+        );
+        let root = root.to_str().unwrap();
+        let disc = disc.to_str().unwrap();
+        for selection in [[root, disc], [disc, root]] {
+            let found = import(&selection, &cancel).unwrap();
+            assert_eq!(found.len(), 2);
+            assert!(found.contains(&first_ref));
+            assert!(found.contains(&TrackRef::of_disc(cue.clone(), 1)));
+        }
+    }
+
+    #[test]
     fn folder_and_explicit_cue_list_each_track_once() {
         let dir = crate::test_dir::tempdir().unwrap();
         let path = dir.path().join("Album/CD 1");
@@ -1290,30 +1358,33 @@ mod queue_tests {
     use super::*;
 
     #[test]
-    fn transport_change_invalidates_the_cached_worker_before_opening() {
-        for previous in [false, true] {
-            // An empty UID makes the replacement fail before device lookup.
-            let mut bridge = Bridge {
-                tracks: vec![TrackRef::file("unused.dsf".into())],
-                engine: Some(crate::player::tests::offline_engine()),
-                dop_only: previous,
-                ..Bridge::default()
-            };
-            assert!(bridge.request(&["START", "", "0", "0", "invalid"]).is_err());
-            assert!(bridge.engine.is_some());
-            let mut command = vec!["START", "", "0", "0"];
-            if !previous {
-                command.push("dop-only");
-            }
-            assert!(
-                bridge
-                    .request(&command)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("Select an output")
-            );
-            assert!(bridge.engine.is_none());
+    fn changing_policy_keeps_the_same_output_worker() {
+        let mut bridge = Bridge {
+            tracks: vec![TrackRef::file("absent-mode-test.dsf".into())],
+            engine: Some(crate::player::tests::offline_engine()),
+            uid: "absent".into(),
+            ..Bridge::default()
+        };
+        assert!(
+            bridge
+                .request(&["START", "absent", "0", "0", "invalid"])
+                .is_err()
+        );
+        // Re-resolving this synthetic UID would fail before the load.
+        for token in [
+            Some("native-only"),
+            None,
+            Some("dop-only"),
+            Some("native-only"),
+            Some("dop-only"),
+            None,
+        ] {
+            let mut command = vec!["START", "absent", "0", "0"];
+            command.extend(token);
+            assert_eq!(bridge.request(&command).unwrap(), ["PENDING"]);
+            bridge.request(&["STOP"]).unwrap();
         }
+        bridge.shutdown().unwrap();
     }
 
     #[test]

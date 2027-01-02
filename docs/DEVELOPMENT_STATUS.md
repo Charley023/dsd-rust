@@ -1,5 +1,11 @@
 # Development status
 
+## 0.1.9 build 26 · January 2, 2027
+
+The [release notes](releases/0.1.9.md) cover the DSD mode selector, one-second interval after releasing an incompatible output, native USB checks, queue edits, album covers and playlist scrolling. Compatible queued tracks continue on the same stream.
+
+Debug and release each passed 291 unit and 5 integration tests. Formatting, strict Clippy, the macOS build, Swift playlist and table checks, standalone checks and ad hoc signature verification passed. The verified disk image contains the tested application. See [testing](TESTING.md#build-26-hardening) for the distinction between host-side checks and independent hardware validation. Native format transitions still require isolated bench verification.
+
 ## Release 0.1.8 · December 30, 2026 · build 17
 
 The owner approved the build 17 source on `main` and the arm64 installer for the latest GitHub release. The [README](../README.md) and [0.1.8 notes](releases/0.1.8.md) cover nested imports, album navigation and shared credits, direct DSF replacement, backup requirements and local SACD corrections. The application and installer are unchanged from build 17.

@@ -139,10 +139,50 @@ fn read_id3<R: Read + Seek>(
         return Ok((TrackTags::default(), None));
     }
     let declared = syncsafe(&header[6..10]) as usize;
+    // Large covers can dominate an external-drive start. Plain v2.3/v2.4
+    // frame sizes are directly seekable. Preserve the complete parser for
+    // artwork, extended headers, unsynchronisation and older tags.
+    if !artwork && declared >= 65536 && matches!(header[3], 3 | 4) && header[5] == 0 {
+        return Ok((
+            read_text_frames(inner, header[3], declared.min(MAX_TAG_BYTES))?,
+            None,
+        ));
+    }
     let mut body = vec![0_u8; declared.min(MAX_TAG_BYTES)];
     let filled = read_available(inner, &mut body)?;
     body.truncate(filled);
     Ok(parse_id3v2(header[3], header[5], body, artwork))
+}
+
+fn read_text_frames<R: Read + Seek>(
+    inner: &mut R,
+    version: u8,
+    mut remaining: usize,
+) -> Result<TrackTags> {
+    let mut tags = TrackTags::default();
+    let mut frame = Vec::new();
+    while remaining >= 10 {
+        frame.resize(10, 0);
+        if read_available(inner, &mut frame)? != 10 || frame[0] == 0 {
+            break;
+        }
+        let size = frame_size(version, &frame[4..8]);
+        remaining -= 10;
+        if size > remaining {
+            break;
+        }
+        remaining -= size;
+        if &frame[..4] == b"APIC" {
+            inner.seek(SeekFrom::Current(size as i64))?;
+            continue;
+        }
+        frame.resize(10 + size, 0);
+        if read_available(inner, &mut frame[10..])? != size {
+            break;
+        }
+        collect_frames(version, 0, &frame, &mut tags, false);
+    }
+    Ok(tags)
 }
 
 /// Read the artist and title out of a DSDIFF edited-master information chunk.
@@ -458,6 +498,51 @@ mod tests {
 
     fn read(bytes: Vec<u8>) -> TrackTags {
         read_id3v2(&mut Cursor::new(bytes), 0).expect("reads")
+    }
+
+    #[test]
+    fn large_artwork_is_skipped_during_text_reads_in_both_id3_versions() {
+        use std::io::{Read, Seek, SeekFrom};
+        struct Measured(Cursor<Vec<u8>>, usize);
+        impl Read for Measured {
+            fn read(&mut self, data: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.read(data)?;
+                self.1 += n;
+                Ok(n)
+            }
+        }
+        impl Seek for Measured {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.0.seek(pos)
+            }
+        }
+        for version in [3, 4] {
+            let mut cover = frame(
+                b"APIC",
+                &format!("image/png\0\x03\0{}", "z".repeat(1 << 20)),
+            );
+            if version == 4 {
+                let n = cover.len() - 10;
+                for (i, shift) in [21, 14, 7, 0].into_iter().enumerate() {
+                    cover[4 + i] = ((n >> shift) & 127) as u8;
+                }
+            }
+            let mut frames = frame(b"TPE1", "Artist");
+            frames.extend(cover);
+            frames.extend(frame(b"TIT2", "After the cover"));
+            let mut reader = Measured(Cursor::new(tag(version, 0, frames)), 0);
+            let tags = read_id3v2(&mut reader, 0).unwrap();
+            assert_eq!(tags.artist.as_deref(), Some("Artist"));
+            assert_eq!(tags.title.as_deref(), Some("After the cover"));
+            assert!(reader.1 < 100);
+            assert_eq!(
+                super::read_id3_artwork(&mut reader, 0)
+                    .unwrap()
+                    .unwrap()
+                    .len(),
+                1 << 20
+            );
+        }
     }
 
     #[test]

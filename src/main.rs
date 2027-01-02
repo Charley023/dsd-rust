@@ -131,7 +131,7 @@ fn run(command: Command) -> Result<()> {
             buffer_frames,
         } => {
             let options = PlayOptions {
-                dop_only: false,
+                dsd_mode: crate::player::DsdMode::Automatic,
                 exclusive: !shared,
                 buffer_ms,
                 buffer_frames,
@@ -146,7 +146,7 @@ fn run(command: Command) -> Result<()> {
             buffer_frames,
         } => {
             let options = PlayOptions {
-                dop_only: false,
+                dsd_mode: crate::player::DsdMode::Automatic,
                 exclusive: !shared,
                 buffer_ms,
                 buffer_frames,
@@ -176,18 +176,10 @@ fn play_all(files: &[PathBuf], device: Option<&str>, options: &PlayOptions) -> R
     let interrupted = Arc::new(AtomicBool::new(false));
     let handler_stop = Arc::clone(&stop);
     let handler_interrupted = Arc::clone(&interrupted);
-    // The handler runs on its own thread, so it can hand the device back itself. A second
-    // signal means the caller is not willing to wait for the tail, so leave at once - but
-    // still release the device, or it stays claimed until macOS notices the process died.
-    // Exiting runs no destructors, so a natively held DAC has to be re-enumerated here too.
+    // The playback owner retires active callbacks before releasing either
+    // device. Repeated interrupts must never close its interfaces in parallel.
     ctrlc::set_handler(move || {
-        if handler_interrupted.swap(true, Ordering::Relaxed) {
-            eprintln!();
-            output::stream::release_claimed_device();
-            output::usb::device::release_claimed_dac();
-            diagnostics::finish();
-            std::process::exit(130);
-        }
+        handler_interrupted.store(true, Ordering::Release);
         handler_stop.store(true, Ordering::Relaxed);
     })?;
 
@@ -226,14 +218,17 @@ fn show_devices(formats: bool) -> Result<()> {
             device
                 .dop_rates
                 .iter()
-                .map(|rate| format!("{}/DSD{}", rate, rate * 16 / 44_100))
+                .filter_map(|rate| {
+                    let multiplier = DsdRate::new(rate * 16).multiplier()?;
+                    Some(format!("{rate}/DSD{multiplier}"))
+                })
                 .collect::<Vec<_>>()
                 .join(" ")
         };
         println!("{marker} {}", device.name);
         println!("    uid       {}", device.uid);
         println!("    current   {:.0} Hz", device.current_rate);
-        println!("    dop       {rates}");
+        println!("    DoP carriers (decoder unverified)    {rates}");
         if !device.native_dsd.is_empty() {
             // Same shape as the dop line: the frame rate the clock runs at, then the DSD
             // rate it carries. Both the 44.1 and 48 kHz families reach a given multiplier,
@@ -246,7 +241,7 @@ fn show_devices(formats: bool) -> Result<()> {
                     Some(format!("{}/DSD{multiplier}", hz / 32))
                 })
                 .collect();
-            println!("    native    {}", native.join(" "));
+            println!("    Native USB candidates    {}", native.join(" "));
         }
         if let Some(owner) = device.hog_owner {
             println!("    exclusive held by process {owner}");

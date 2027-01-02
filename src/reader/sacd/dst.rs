@@ -383,7 +383,7 @@ impl Decoder {
             let coefficients = &self.filters.coefficients[element];
             for tap in 0..TAPS {
                 let used = length.saturating_sub(tap * 8).min(8);
-                for byte in 0_usize..256 {
+                for (byte, contribution) in self.taps[element][tap].iter_mut().enumerate() {
                     let mut total = 0_i32;
                     for index in 0..used {
                         let sign = ((byte >> index) & 1) as i32 * 2 - 1;
@@ -392,7 +392,7 @@ impl Decoder {
                     let Ok(total) = i16::try_from(total) else {
                         bail!("DST filter coefficients sum past what a prediction can hold");
                     };
-                    self.taps[element][tap][byte] = total;
+                    *contribution = total;
                 }
             }
         }

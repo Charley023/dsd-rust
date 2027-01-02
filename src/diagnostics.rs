@@ -1,5 +1,7 @@
 //! Local failure reports. Called from the command and playback workers, never from
 //! a render callback or USB completion. A live session leaves a recovery snapshot.
+pub(crate) mod handover;
+
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -23,6 +25,7 @@ struct Session {
     header: String,
     state: Mutex<State>,
     timing: Mutex<Option<Trace>>,
+    handover: handover::Timeline,
 }
 
 #[derive(Default)]
@@ -184,6 +187,7 @@ fn create_report(path: &Path, bytes: &[u8]) -> io::Result<fs::File> {
 fn prune(directory: &Path) -> io::Result<()> {
     let mut reports = Vec::new();
     let mut claims = Vec::new();
+    let mut handovers = Vec::new();
     for entry in fs::read_dir(directory)?.flatten() {
         if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
             continue;
@@ -192,10 +196,12 @@ fn prune(directory: &Path) -> io::Result<()> {
         let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".log")) else {
             continue;
         };
-        let (group, tail, claim) = if let Some(tail) = stem.strip_prefix("USB-Events-") {
-            (&mut claims, tail, true)
+        let (group, tail, prefix) = if let Some(tail) = stem.strip_prefix("USB-Events-") {
+            (&mut claims, tail, Some("USB-Events"))
+        } else if let Some(tail) = stem.strip_prefix("DSD-Handover-") {
+            (&mut handovers, tail, Some("DSD-Handover"))
         } else if let Some(tail) = stem.strip_prefix("DSD-") {
-            (&mut reports, tail, false)
+            (&mut reports, tail, None)
         } else {
             continue;
         };
@@ -207,11 +213,11 @@ fn prune(directory: &Path) -> io::Result<()> {
         let (Ok(stamp), Ok(pid)) = (stamp.parse::<u128>(), pid.parse::<u32>()) else {
             continue;
         };
-        let sequence = if claim {
+        let sequence = if let Some(prefix) = prefix {
             let Ok(number) = suffix.parse::<u64>() else {
                 continue;
             };
-            if stem != format!("USB-Events-{stamp}-{pid}-{number}") {
+            if stem != format!("{prefix}-{stamp}-{pid}-{number}") {
                 continue;
             }
             number
@@ -220,7 +226,7 @@ fn prune(directory: &Path) -> io::Result<()> {
         };
         group.push((stamp, pid, sequence, entry.path()));
     }
-    for mut files in [reports, claims] {
+    for mut files in [reports, claims, handovers] {
         files.sort_unstable();
         for (_, _, _, old) in files.iter().rev().skip(KEEP) {
             let _ = fs::remove_file(old);
@@ -257,6 +263,10 @@ fn recover(directory: &Path) -> io::Result<()> {
     prune(directory)
 }
 
+pub(crate) fn active() -> bool {
+    SESSION.get().is_some()
+}
+
 pub fn start(mode: &str) {
     let directory = std::env::var_os("DSD_PLAYER_LOG_DIR")
         .map(PathBuf::from)
@@ -284,6 +294,7 @@ pub fn start(mode: &str) {
         ),
         state: Mutex::new(State::default()),
         timing: Mutex::new(None),
+        handover: handover::Timeline::new(),
     };
     if let Err(error) = fs::DirBuilder::new()
         .recursive(true)
@@ -354,6 +365,7 @@ pub fn queue_usb_timing(trace: Trace) {
 
 pub fn finish() {
     end_episode(None);
+    handover::flush("quit");
     flush_native();
     if let Some(session) = SESSION.get() {
         if session
@@ -436,6 +448,7 @@ pub fn opening(track: &TrackRef, index: usize, device: &str) {
 
 pub fn stopped() {
     end_episode(None);
+    handover::flush("stopped");
     flush_native();
     if let Some(session) = SESSION.get()
         && let Ok(mut state) = session.state.lock()
@@ -558,6 +571,7 @@ fn save_report(kind: &str, reason: &str) -> Option<fs::File> {
         utc(now)
     );
     if matches!(kind, "playback" | "shutdown") {
+        handover::flush(kind);
         let pending = session
             .timing
             .lock()
@@ -588,6 +602,7 @@ mod tests {
         let dir = tmp.path();
         for n in 0..35 {
             fs::write(dir.join(format!("USB-Events-1000-55-{n}.log")), b"usb").unwrap();
+            fs::write(dir.join(format!("DSD-Handover-1000-55-{n}.log")), b"timing").unwrap();
             fs::write(
                 dir.join(format!("DSD-{n}-55-playback-00000000.log")),
                 b"report",
@@ -595,6 +610,8 @@ mod tests {
             .unwrap();
         }
         let unrelated = [
+            "DSD-Handover-1-55-x.log",
+            "DSD-Handover-1-55-1-extra.log",
             "USB-Events-1-55-x.log",
             "USB-Events-1-55-1.backup",
             "USB-Events-1-55-1-extra.log",
@@ -611,6 +628,10 @@ mod tests {
         .unwrap();
         prune(dir).unwrap();
         for n in 0..35 {
+            assert_eq!(
+                dir.join(format!("DSD-Handover-1000-55-{n}.log")).exists(),
+                n >= 5
+            );
             assert_eq!(
                 dir.join(format!("USB-Events-1000-55-{n}.log")).exists(),
                 n >= 5

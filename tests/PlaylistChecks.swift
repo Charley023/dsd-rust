@@ -82,6 +82,7 @@ struct PlaylistChecks {
         finder.add(paths: [bad.path, single.path, broken.path])
         try await finish(finder)
         precondition(finder.recordings.count == 4 && finder.recordings.allSatisfy { $0.media != nil })
+        precondition(finder.albums.flatMap(\.tracks) == finder.recordings)
         let before = finder.recordings.map(\.id)
         finder.add(paths: [bad.path, broken.path])
         for _ in 0..<200 where finder.busy { try await Task.sleep(nanoseconds: 10_000_000) }
@@ -89,6 +90,7 @@ struct PlaylistChecks {
         finder.openFiles([folder.appendingPathComponent("vanished.dsf"), single])
         for _ in 0..<200 where finder.busy { try await Task.sleep(nanoseconds: 10_000_000) }
         let mixedFinder = finder.recordings.count == 5 && !finder.transport.active
+        precondition(finder.albums.flatMap(\.tracks) == finder.recordings)
         await finder.shutdown()
         if !mixedFinder { print("Missing Finder source discarded the valid recording"); exit(1) }
 
@@ -338,8 +340,10 @@ struct PlaylistChecks {
         precondition(imported.media?.durationLabel == "3:15")
         let read = await MediaInfo.read(imported, through: timed.backend)
         precondition(read?.durationSeconds == 195.5)
+        let oldRevision = timed.tagRevision
         timed.refreshPlaylistMetadata()
         try await finish(timed)
+        precondition(timed.tagRevision > oldRevision)
         precondition(timed.recordings[0].id == imported.id && timed.recordings[0].media?.durationSeconds == 195.5)
         await timed.shutdown()
         try FileManager.default.removeItem(at: flac)
@@ -549,6 +553,7 @@ struct PlaylistChecks {
         precondition(result.values["Arranger"] == "Mertz" && result.values["Front cover"] != nil)
         let art = try await player.backend.request(["ARTWORK", first.path, ""])
         precondition(art.last == png.map { String(format: "%02x", $0) }.joined())
+        try await checkPlaylistCovers(player, folder: folder, tagged: one, blank: two)
         for file in [one, two] {
             let updated = try Data(contentsOf: file)
             precondition(updated[28..<dsf.count] == dsf[28...])
@@ -710,35 +715,61 @@ struct PlaylistChecks {
     @MainActor private static func checkNativePreference(in folder: URL, spy: URL, log: URL,
                                                         saved: SavedPlaylists) async throws {
         let store = folder.appendingPathComponent("native-preference.json")
-        try saved.save(to: store)
-        let initial = Player(backend: Backend(executable: spy), storeURL: store)
-        await initial.start()
-        precondition(initial.allowNativeDSD && tryRead(store).playback?.allowNativeDSD == nil)
-        let before = try Data(contentsOf: log)
-        initial.setNativeDSD(false)
-        let after = try Data(contentsOf: log)
-        precondition(before == after && tryRead(store).playback?.allowNativeDSD == false)
-        await initial.shutdown()
-
+        var legacy = saved
+        for (value, expected): (Bool?, DSDMode) in [(nil, .automatic), (true, .automatic), (false, .dopOnly)] {
+            legacy.playback?.allowNativeDSD = value
+            try legacy.save(to: store)
+            let memory = tryRead(store).playback
+            precondition(memory?.dsdMode == nil && memory?.resolvedDSDMode == expected)
+        }
         let player = Player(backend: Backend(executable: spy), storeURL: store)
         await player.start()
-        precondition(!player.allowNativeDSD && player.canResume)
+        precondition(player.dsdMode == .dopOnly && player.canResume)
         func settle() async throws {
             for _ in 0..<200 where player.busy { try await Task.sleep(nanoseconds: 10_000_000) }
-            precondition(!player.busy)
+            precondition(!player.busy && player.error.isEmpty, player.error)
         }
         player.resumeSaved()
+        player.setDSDMode(.nativeOnly)
+        precondition(player.dsdMode == .dopOnly)
         try await settle()
         let commands = try String(contentsOf: log, encoding: .utf8)
         precondition(commands.contains("START\tTest Output\t0\t27.25\tdop-only\n"))
         precondition(player.transport.active && player.transport.carrier == "DoP")
-        player.setNativeDSD(true)
-        precondition(!player.allowNativeDSD)
+        player.setDSDMode(.automatic)
+        precondition(player.dsdMode == .dopOnly)
         player.command(["STOP"])
         try await settle()
-        player.setNativeDSD(true)
-        precondition(player.allowNativeDSD && tryRead(store).playback?.allowNativeDSD == true)
+        let before = try Data(contentsOf: log)
+        player.setDSDMode(.nativeOnly)
+        let after = try Data(contentsOf: log)
+        precondition(before == after && tryRead(store).playback?.dsdMode == .nativeOnly)
+        let first = player.recordings[0].id
+        player.play(first)
+        try await settle()
+        let native = try String(contentsOf: log, encoding: .utf8)
+        precondition(native.contains("START\tTest Output\t0\t0.0\tnative-only\n"))
+        precondition(player.transport.carrier == "native DSD")
+        player.command(["PAUSE"])
+        try await settle()
+        player.setDSDMode(.dopOnly)
+        precondition(player.transport.state == "paused" && player.dsdMode == .nativeOnly)
+        player.command(["STOP"])
+        try await settle()
         await player.shutdown()
+
+        let reopened = Player(backend: Backend(executable: spy), storeURL: store)
+        let oldLog = try Data(contentsOf: log)
+        await reopened.start()
+        let newLog = try Data(contentsOf: log)
+        precondition(String(decoding: newLog.dropFirst(oldLog.count), as: UTF8.self) == "HELLO\t1\nOUTPUTS\n")
+        precondition(reopened.dsdMode == .nativeOnly && !reopened.transport.active)
+        reopened.setDSDMode(.automatic)
+        precondition(tryRead(store).playback?.dsdMode == .automatic)
+        reopened.setDSDMode(.dopOnly)
+        precondition(tryRead(store).playback?.allowNativeDSD == false)
+        await reopened.shutdown()
+        print("DSD mode migration, silent restoration, transport commands and playback locks passed")
     }
 
     @MainActor private static func checkRejectedQueue(in folder: URL, spy: URL, log: URL,
@@ -1040,6 +1071,7 @@ struct PlaylistChecks {
                         continue
                     fi
                     printf 'STATUS\tplaying\t0\t27.25\t120\tDSD256\tTest Output\tnative DSD\t352800\t\tinteger\t\n' ;;
+                START*native-only) dop_only=no; printf 'PENDING\n' ;;
                 START*dop-only) dop_only=yes; printf 'PENDING\n' ;;
                 START*built-in*) last_error='Encore: no attached USB DAC'; printf 'PENDING\n' ;;
                 START*) last_error=''; printf 'PENDING\n' ;;
@@ -1369,6 +1401,90 @@ struct PlaylistChecks {
 
     private static func tryRead(_ url: URL) -> SavedPlaylists { try! SavedPlaylists.read(from: url) }
 
+    @MainActor private static func checkPlaylistCovers(_ player: Player, folder: URL, tagged: URL, blank: URL) async throws {
+        let root = folder.appendingPathComponent("Mixed covers", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        func track(_ disc: Int, _ number: Int, from original: URL) throws -> Recording {
+            let discFolder = root.appendingPathComponent("Disc \(disc)", isDirectory: true)
+            try FileManager.default.createDirectory(at: discFolder, withIntermediateDirectories: true)
+            let file = discFolder.appendingPathComponent("\(number).dsf")
+            try FileManager.default.copyItem(at: original, to: file)
+            let fields = ["", "", "", "", "", "", "", "", "\(disc)", "\(number)", "", ""]
+            return Recording(path: file.path, trackNumber: "", title: "\(number)", artist: "", album: "Suite",
+                             metadata: ClassicalMetadata(fields[...]))
+        }
+        func picture(_ url: URL, width: Int) {
+            let context = CGContext(data: nil, width: width, height: 8, bitsPerComponent: 8, bytesPerRow: 0,
+                                    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+            let output = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil)!
+            CGImageDestinationAddImage(output, context.makeImage()!, nil)
+            precondition(CGImageDestinationFinalize(output))
+        }
+        let first = try track(1, 1, from: blank)
+        let second = try track(1, 2, from: tagged)
+        let third = try track(1, 10, from: blank)
+        let later = try track(2, 1, from: blank)
+        let album = AlbumGroup(tracks: [later, third, second, first])
+        let missing = try await AlbumArtwork.playlistCover(AlbumGroup(tracks: [first]), through: player)
+        precondition(missing == nil)
+        picture(third.sourceURL.deletingPathExtension().appendingPathExtension("png"), width: 14)
+        picture(later.sourceURL.deletingPathExtension().appendingPathExtension("png"), width: 16)
+        let shared = root.appendingPathComponent("CoVeR.PNG")
+        try Data("bad cover".utf8).write(to: shared)
+        let embedded = try await AlbumArtwork.playlistCover(album, through: player)
+        precondition(embedded?.width == 1)
+        let sidecar = try await AlbumArtwork.playlistCover(AlbumGroup(tracks: [later, third, first]), through: player)
+        precondition(sidecar?.width == 14)
+        picture(shared, width: 160)
+        let revision = player.tagRevision
+        let cover = try await player.playlistCovers.image(for: album, revision: revision, player: player)
+        precondition(cover?.width == 80)
+        let selected = await AlbumArtwork.load(second, through: player.backend)
+        precondition(selected?.width == 1)
+        try FileManager.default.removeItem(at: shared)
+        let cached = try await player.playlistCovers.image(for: album, revision: revision, player: player)
+        precondition(cached?.width == 80)
+        let refreshed = try await player.playlistCovers.image(for: album, revision: revision + 1, player: player)
+        precondition(refreshed?.width == 1 && !player.transport.active)
+        for state in ["playing", "paused"] {
+            player.transport = Transport(state: state, carrier: "DoP", rate: 176400)
+            precondition(!player.canRefreshArtists)
+            let cold = PlaylistCovers()
+            let image = try await cold.image(for: album, revision: revision, player: player)
+            precondition(image?.width == 1)
+            player.busy = true
+            let hit = try await cold.image(for: album, revision: revision, player: player)
+            precondition(hit?.width == 1)
+            do {
+                _ = try await cold.image(for: album, revision: revision + 1, player: player)
+                preconditionFailure("A new cover read started during a transport operation")
+            } catch is CancellationError {}
+            player.busy = false
+        }
+        // A folder thumbnail can finish while another album is looking
+        // through embedded pictures. Both requests use the same live cache.
+        let slow = AlbumGroup(tracks: try (11...22).map { try track(1, $0, from: blank) })
+        let folderCover = folder.appendingPathComponent("Fast album")
+        try FileManager.default.createDirectory(at: folderCover, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folderCover) }
+        picture(folderCover.appendingPathComponent("cover.png"), width: 18)
+        let fast = AlbumGroup(tracks: [Recording(path: folderCover.appendingPathComponent("disc.iso").path,
+            trackNumber: "1", title: "Sidecar", artist: "", album: "Fast")])
+        var slowFinished = false
+        let scanning = Task { @MainActor in
+            defer { slowFinished = true }
+            return try await player.playlistCovers.image(for: slow, revision: revision, player: player)
+        }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let quick = try await player.playlistCovers.image(for: fast, revision: revision, player: player)
+        precondition(quick?.width == 18 && !slowFinished)
+        scanning.cancel()
+        _ = await scanning.result
+        player.transport = Transport()
+        precondition(player.canRefreshArtists)
+        print("Playlist cover priority, disc order, fallback, cache and separate selected artwork passed")
+    }
+
     private static func checkArtworkAndAlbumOrder(in folder: URL) throws {
         let artURL = folder.appendingPathComponent("Cover.png")
         let context = CGContext(data: nil, width: 12, height: 8, bitsPerComponent: 8, bytesPerRow: 0,
@@ -1401,10 +1517,16 @@ struct PlaylistChecks {
         let sections = AlbumGroup.group([prelude, adagio, otherEdition])
         var disclosure = AlbumDisclosure()
         let otherPlaylist = AlbumGroup.group(ordered)
+        precondition(disclosure.heading(for: nil, in: sections) == nil)
+        precondition(disclosure.heading(for: prelude.id, in: otherPlaylist) == nil)
+        precondition(disclosure.heading(for: prelude.id, in: sections)?.row == 0)
+        precondition(disclosure.heading(for: otherEdition.id, in: sections)?.row == 2)
         precondition(!disclosure.allCollapsed([]) && disclosure.allCollapsed(sections))
         precondition(disclosure.visibleTracks([prelude.id], in: sections).isEmpty)
         disclosure.setCollapsed(false, for: [sections[1]])
         precondition(disclosure.visibleTracks([prelude.id, adagio.id], in: sections) == [adagio.id])
+        precondition(disclosure.heading(for: adagio.id, in: sections)?.row == 1)
+        precondition(disclosure.heading(for: otherEdition.id, in: sections)?.row == 3)
         precondition(disclosure.isCollapsed(sections[0]) && !disclosure.isCollapsed(sections[1]))
         precondition(!disclosure.allCollapsed(sections))
         precondition(disclosure.allCollapsed(otherPlaylist))
@@ -1412,6 +1534,11 @@ struct PlaylistChecks {
         precondition(disclosure.allCollapsed(sections))
         disclosure.setCollapsed(false, for: sections)
         precondition(!sections.contains(where: disclosure.isCollapsed))
+        precondition(disclosure.heading(for: otherEdition.id, in: sections)?.row == 4)
+        let combined = otherPlaylist + sections
+        disclosure.setCollapsed(false, for: otherPlaylist)
+        precondition(disclosure.heading(for: adagio.id, in: combined)?.row == 6)
+        disclosure.setCollapsed(true, for: otherPlaylist)
         precondition(disclosure.allCollapsed(otherPlaylist))
         precondition(AlbumDisclosure().allCollapsed(sections))
         precondition(sections.map { $0.tracks.map(\.id) } == [[prelude.id], [adagio.id], [otherEdition.id]])

@@ -39,7 +39,7 @@ fn read_chunk_header<R: Read>(inner: &mut R) -> Result<Option<ChunkHeader>> {
 
 /// DSDIFF pads every chunk body to an even length.
 fn skip<R: Read>(inner: &mut R, bytes: u64) -> Result<()> {
-    let padded = bytes + bytes % 2;
+    let padded = chunk_end(0, bytes)?;
     let copied = std::io::copy(&mut inner.by_ref().take(padded), &mut std::io::sink())?;
     ensure!(copied == padded, "truncated chunk body");
     Ok(())
@@ -92,6 +92,11 @@ impl<R: Read + Seek + Send + 'static> DffReader<R> {
         let channels = walk
             .channels
             .context("no CHNL chunk giving the channel count")?;
+        ensure!(rate != 0, "zero DSDIFF sample rate");
+        ensure!(
+            data_bytes % u64::from(channels) == 0,
+            "incomplete DSDIFF channel group"
+        );
         walk.id3.fill_missing(walk.tags);
         inner.seek(SeekFrom::Start(data_start))?;
         Ok(Self {
@@ -158,6 +163,7 @@ impl Walk {
 
     /// Read a chunk body and step over the pad byte an odd-length one carries.
     fn read_body<R: Read>(&self, inner: &mut R, size: u64) -> Result<Vec<u8>> {
+        ensure!(size <= 8 << 20, "DSDIFF information chunk exceeds 8 MiB");
         let body = read_exact_vec(inner, size as usize)?;
         if size % 2 == 1 {
             inner.read_exact(&mut [0_u8; 1])?;
@@ -322,6 +328,15 @@ mod tests {
         let body = (file.len() - 12) as u64;
         file[4..12].copy_from_slice(&body.to_be_bytes());
         file
+    }
+
+    #[test]
+    fn malformed_groups_and_unbounded_information_chunks_are_rejected() {
+        assert!(DffReader::new(Cursor::new(dff_file(&[1, 2, 3]))).is_err());
+        let mut file = dff_file(&[1, 2]);
+        let prop = file.windows(4).position(|w| w == b"PROP").unwrap();
+        file[prop + 4..prop + 12].copy_from_slice(&u64::MAX.to_be_bytes());
+        assert!(DffReader::new(Cursor::new(file)).is_err());
     }
 
     #[test]

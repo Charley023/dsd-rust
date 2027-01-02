@@ -84,11 +84,19 @@ final class Player: ObservableObject {
         self.storeURL = storeURL
     }
 
-    @Published private(set) var saved = SavedPlaylists()
+    @Published private(set) var saved = SavedPlaylists() {
+        didSet {
+            if oldValue.selected != saved.selected || oldValue.current.tracks != recordings {
+                albums = AlbumGroup.group(recordings)
+            }
+        }
+    }
     @Published private(set) var tagRevision = 0
     private var requestedArtists = Set<String>()
     private var artistRead: Task<Void, Never>?
-    var canRefreshArtists: Bool { ready && !busy && !starting && !transport.active }
+    let playlistCovers = PlaylistCovers()
+    var canReadPlaylistCovers: Bool { ready && !busy && !starting }
+    var canRefreshArtists: Bool { canReadPlaylistCovers && !transport.active }
     var recordings: [Recording] { saved.current.tracks }
     @Published private(set) var queuedList: UUID?
     private(set) var queued: [Recording] = []
@@ -101,6 +109,8 @@ final class Player: ObservableObject {
     @Published private(set) var bookmark: Bookmark?
     private var queueInstalled = false
     private var operation: Task<Void, Never>?
+    // Keep periodic saves in order with edits, Stop and Quit.
+    private let writes = DispatchQueue(label: "dsd-rust.playlist-writes", qos: .utility)
     private var lastSave = Date.distantPast
     private var revision = 0
     private var receivedOutputs = false
@@ -120,13 +130,14 @@ final class Player: ObservableObject {
         return transport.active || attempted ? transport.state.capitalized : "Idle"
     }
     var canResume: Bool { !transport.active && hasOutput && bookmark != nil }
-    var albums: [AlbumGroup] { AlbumGroup.group(recordings) }
+    private(set) var albums: [AlbumGroup] = []
 
-    @Published private(set) var allowNativeDSD = true
+    @Published private(set) var dsdMode: DSDMode = .automatic
+    var canChangeDSDMode: Bool { ready && !busy && !starting && !transport.active }
 
-    func setNativeDSD(_ allowed: Bool) {
-        guard ready, !busy, !transport.active, allowed != allowNativeDSD else { return }
-        allowNativeDSD = allowed
+    func setDSDMode(_ mode: DSDMode) {
+        guard canChangeDSDMode, mode != dsdMode else { return }
+        dsdMode = mode
         saveProgress()
     }
 
@@ -234,7 +245,7 @@ final class Player: ObservableObject {
             loadedPlaylists = true
             if let memory = saved.playback {
                 selectedDevice = memory.output
-                allowNativeDSD = memory.allowNativeDSD ?? true
+                dsdMode = memory.resolvedDSDMode
                 repeatMode = memory.repeatMode
                 queued = memory.queue
                 queuedList = memory.linkedPlaylist
@@ -525,13 +536,33 @@ final class Player: ObservableObject {
                 refreshed[i].id = tracks[i].id
             }
             try await self.replaceTracks(refreshed)
+            self.tagRevision += 1
         }
     }
 
     private func memory(selection: UUID?) -> PlaybackMemory {
-        PlaybackMemory(output: selectedDevice, allowNativeDSD: allowNativeDSD,
+        PlaybackMemory(output: selectedDevice, allowNativeDSD: dsdMode != .dopOnly, dsdMode: dsdMode,
                        repeatMode: repeatMode, selection: selection,
                        queue: queued, linkedPlaylist: queuedList, bookmark: bookmark)
+    }
+
+    // Only one poll can be outstanding. Suspend it during encoding and the
+    // atomic write while allowing the main actor to keep handling input.
+    private func savePolledProgress() async {
+        guard loadedPlaylists else { return }
+        var snapshot = saved
+        snapshot.playback = memory(selection: selection)
+        let started = Date.now
+        do {
+            try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
+                writes.async { [snapshot, storeURL] in
+                    done.resume(with: Result { try snapshot.save(to: storeURL) })
+                }
+            }
+            lastSave = max(lastSave, started)
+        } catch {
+            if lastSave < started { self.error = error.localizedDescription }
+        }
     }
 
     private func saveProgress() {
@@ -539,7 +570,7 @@ final class Player: ObservableObject {
         var snapshot = saved
         snapshot.playback = memory(selection: selection)
         do {
-            try snapshot.save(to: storeURL)
+            try writes.sync { try snapshot.save(to: storeURL) }
             lastSave = .now
         } catch {
             self.error = error.localizedDescription
@@ -560,7 +591,7 @@ final class Player: ObservableObject {
         // pending. Only a successful QUEUE response can establish the new link.
         let link = next.matchingPlaylist(queuedList, for: queued)
         snapshot.playback?.linkedPlaylist = link
-        try snapshot.save(to: storeURL)
+        try writes.sync { try snapshot.save(to: storeURL) }
         queuedList = link
         saved = snapshot
         selectedAlbumID = heading
@@ -818,7 +849,7 @@ final class Player: ObservableObject {
                 try Task.checkCancellation()
                 playbackOutput = selectedDevice
                 var request = ["START", playbackOutput, String(index), String(seconds)]
-                if !allowNativeDSD { request.append("dop-only") }
+                if dsdMode != .automatic { request.append(dsdMode.rawValue) }
                 reply = try await backend.request(request)
             }
             while reply == ["PENDING"] {
@@ -959,7 +990,7 @@ final class Player: ObservableObject {
                 let oldTrack = playingRecording?.id
                 try apply(status)
                 if oldTrack != playingRecording?.id || Date.now.timeIntervalSince(lastSave) >= 5 {
-                    saveProgress()
+                    await savePolledProgress()
                 }
             }
         } catch {

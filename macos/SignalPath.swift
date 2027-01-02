@@ -159,6 +159,9 @@ struct SignalPath {
                     ("Ring capacity", value("queue_frames", " frames")),
                     ("Underrun silence", value("underrun_frames", " frames")),
                     ("Continuous joins", value("continuous_transitions"))]
+        if stream.carrier == "DoP" || stream.carrier == "native DSD" {
+            rows.append(("DAC decoding", "Not measured by the player"))
+        }
         if stream.carrier == "native DSD" {
             rows += [("USB vendor / product", value("usb_id")),
                      ("Original USB claim", value("claim_ms", " ms") + " · attempts " + value("claim_attempts") + " · final polls " + value("claim_polls")),

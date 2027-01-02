@@ -7,16 +7,13 @@
 
 use std::ffi::{CString, c_void};
 use std::ptr;
-use std::sync::{
-    Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use tracing::debug;
 
-use crate::output::usb::descriptors::{NativeDsd, find_native_dsd};
+use crate::output::usb::descriptors::{NativeDsd, native_settings, select_setting};
 use crate::output::usb::{events::Publications, sys, timing::Timing};
 
 type DeviceRef = *mut *mut sys::IOUSBDeviceInterface500;
@@ -39,6 +36,7 @@ const UAC2_RANGE: u8 = 0x02;
 /// A clock range report is a count followed by (min, max, resolution) triples.
 const SUBRANGE_BYTES: usize = 12;
 const CS_SAM_FREQ_CONTROL: u16 = 0x01;
+const CS_CLOCK_VALID: u16 = 0x02;
 /// Host to device, class request, addressed to an interface.
 const REQUEST_TYPE_SET: u8 = 0x21;
 /// Device to host, class request, addressed to an interface.
@@ -54,15 +52,47 @@ macro_rules! call {
     }};
 }
 
-/// Whether a USB product name and some other name refer to the same device.
-///
-/// Core Audio and USB report different names for one device -- "Cayin RU7 Playback" against
-/// "Cayin RU7" -- and either may be the longer of the two, so whichever contains the other
-/// counts. Matching only one way rejects the very name the `devices` command prints.
-fn names_match(usb: &str, query: &str) -> bool {
-    let usb = usb.trim().to_lowercase();
-    let query = query.trim().to_lowercase();
-    !usb.is_empty() && !query.is_empty() && (query.contains(&usb) || usb.contains(&query))
+/// Match the resolved Core Audio device, never the original search fragment.
+fn names_match(usb: &str, name: &str) -> bool {
+    fn model(name: &str) -> String {
+        let lower = name.trim().to_lowercase();
+        lower
+            .strip_suffix(" playback")
+            .unwrap_or(&lower)
+            .trim()
+            .to_owned()
+    }
+    let usb = model(usb);
+    !usb.is_empty() && usb == model(name)
+}
+
+fn matches_output(
+    product: &str,
+    uid: &str,
+    vendor: Option<&str>,
+    port: Option<u32>,
+    serial: Option<&str>,
+) -> bool {
+    if !uid.starts_with("AppleUSBAudioEngine:") {
+        return false;
+    }
+    let fields: Vec<_> = uid.split(':').collect();
+    let [_, maker, model, identity, interface] = fields.as_slice() else {
+        return false;
+    };
+    if !names_match(product, model)
+        || interface.parse::<u8>().is_err()
+        || maker.is_empty()
+        || vendor.is_some_and(|v| !v.trim().eq_ignore_ascii_case(maker.trim()))
+    {
+        return false;
+    }
+    if let Some(hex) = identity.strip_prefix("0x") {
+        return u32::from_str_radix(hex, 16).is_ok_and(|id| id != 0 && port == Some(id));
+    }
+    serial
+        .filter(|id| !id.is_empty())
+        .is_some_and(|id| id == *identity)
 }
 
 fn ok(result: sys::IOReturn, what: &str) -> Result<()> {
@@ -79,6 +109,7 @@ pub struct Dac {
     pub vendor: u16,
     pub product: u16,
     pub native: NativeDsd,
+    settings: Vec<NativeDsd>,
 }
 
 impl Dac {
@@ -122,18 +153,29 @@ impl Dac {
             let device = device_interface(service)?;
             let result = (|| {
                 let config = config_descriptor(device)?;
-                let native = find_native_dsd(config).ok()?;
+                let settings = native_settings(config).ok()?;
+                let mut speed = 0;
+                if call!(device, GetDeviceSpeed, &raw mut speed)
+                    != sys::kIOReturnSuccess as sys::IOReturn
+                    || speed != sys::kUSBDeviceSpeedHigh as u8
+                {
+                    return None;
+                }
                 let mut vendor = 0;
                 let mut product = 0;
-                call!(device, GetDeviceVendor, &raw mut vendor);
-                call!(device, GetDeviceProduct, &raw mut product);
+                if call!(device, GetDeviceVendor, &raw mut vendor) != 0
+                    || call!(device, GetDeviceProduct, &raw mut product) != 0
+                {
+                    return None;
+                }
                 Some(Self {
                     service,
                     name: registry_string(service, "USB Product Name")
                         .unwrap_or_else(|| format!("USB {vendor:04x}:{product:04x}")),
                     vendor,
                     product,
-                    native,
+                    native: settings[0],
+                    settings,
                 })
             })();
             call!(device, Release);
@@ -183,9 +225,19 @@ impl Dac {
         }
     }
 
-    /// True when `query` names this DAC.
-    pub fn matches(&self, query: &str) -> bool {
-        names_match(&self.name, query)
+    pub fn select(&mut self, format: crate::dsd::DsdFormat) -> Result<()> {
+        self.native = select_setting(&self.settings, format)?;
+        Ok(())
+    }
+
+    pub fn matches(&self, uid: &str) -> bool {
+        matches_output(
+            &self.name,
+            uid,
+            registry_string(self.service, "USB Vendor Name").as_deref(),
+            location_id(self.service),
+            registry_string(self.service, "USB Serial Number").as_deref(),
+        )
     }
 
     /// Force a re-enumeration, win the race for both audio interfaces, and hold them.
@@ -197,8 +249,9 @@ impl Dac {
     pub fn acquire(self, stop: &AtomicBool, dsd_rate: u32) -> Result<Held> {
         crate::player::check_cancelled(stop)?;
         let started = Instant::now();
-        let location =
-            location_id(self.service).context("cannot identify USB port for native DSD")?;
+        let location = location_id(self.service)
+            .filter(|id| *id != 0)
+            .context("cannot identify USB port for native DSD")?;
         let mut trace = Timing::new(started);
         let result = self.claim_at(location, stop, started, &mut trace);
         let status = match &result {
@@ -429,6 +482,7 @@ pub struct ClaimDetails {
 /// Both audio interfaces of one DAC, held open so `usbaudiod` cannot take them back.
 pub struct Held {
     device: DeviceRef,
+    control: InterfaceRef,
     streaming: InterfaceRef,
     pub native: NativeDsd,
     pub name: String,
@@ -439,9 +493,23 @@ pub struct Held {
 // The interfaces are driven from one thread at a time; the session owns them exclusively.
 unsafe impl Send for Held {}
 
+// Only query the optional UAC2 Clock Validity control when advertised.
+fn wait_for_clock(cancel: &AtomicBool, mut valid: impl FnMut() -> Result<bool>) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        crate::player::check_cancelled(cancel)?;
+        if valid()? {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!("USB sample clock did not become valid");
+        }
+        std::thread::sleep(crate::player::PARK);
+    }
+}
+
 impl Held {
-    /// Take ownership of the interfaces and record them where a signal handler can find
-    /// them, so the DAC is handed back even on a path that runs no destructors.
+    /// The session owns both interfaces until the engine has retired.
     fn claim(
         device: DeviceRef,
         control: InterfaceRef,
@@ -451,18 +519,9 @@ impl Held {
     ) -> Self {
         let name = dac.name.clone();
         let native = dac.native;
-        // Reaching here means `race` just opened both interfaces, which the previous holder
-        // must therefore have closed. So an entry still sitting here belongs to a `Held`
-        // that leaked, and handing that DAC back beats dropping its refs on the floor.
-        release_claimed_dac();
-        *CLAIMED.lock().unwrap_or_else(|error| error.into_inner()) = Some(Claim {
-            device,
-            control,
-            streaming,
-            name: name.clone(),
-        });
         Self {
             device,
+            control,
             streaming,
             native,
             name,
@@ -479,14 +538,13 @@ impl Held {
     }
 
     pub fn release(mut self) -> Result<()> {
-        self.owns_claim = false;
-        hand_back_dac()
+        hand_back_dac(&mut self)
     }
 
     /// Select the native DSD alternate setting and set the clock, returning what the DAC
     /// reports back. A DAC that accepts the request but reports a different rate has not
     /// done what was asked, so the readback is checked rather than assumed.
-    pub fn configure(&self, dsd_rate: u32) -> Result<u32> {
+    pub fn configure(&self, dsd_rate: u32, cancel: &AtomicBool) -> Result<u32> {
         let frame_rate = dsd_rate / 32;
         // SAFETY: both interfaces are open for the lifetime of `self`.
         unsafe {
@@ -498,8 +556,18 @@ impl Held {
                 ),
                 "SetAlternateInterface",
             )?;
+            crate::player::check_cancelled(cancel)?;
             self.set_clock(frame_rate)?;
-            let readback = self.clock()?;
+            if self.native.clock_validity {
+                wait_for_clock(cancel, || {
+                    Ok(self.clock_control::<1>(CS_CLOCK_VALID)? == [1])
+                })?;
+            }
+            let readback = u32::from_le_bytes(self.clock_control::<4>(CS_SAM_FREQ_CONTROL)?);
+            crate::diagnostics::handover::record(format_args!(
+                "usb_clock alt={} requested_hz={frame_rate} readback_hz={readback} validity_checked={}",
+                self.native.alt_setting, self.native.clock_validity
+            ));
             if readback != frame_rate {
                 bail!(
                     "{}: asked for {frame_rate} Hz but the clock reports {readback} Hz, so it \
@@ -540,15 +608,15 @@ impl Held {
         }
     }
 
-    unsafe fn clock(&self) -> Result<u32> {
-        let mut value = [0_u8; 4];
+    unsafe fn clock_control<const N: usize>(&self, selector: u16) -> Result<[u8; N]> {
+        let mut value = [0_u8; N];
         let mut request = sys::IOUSBDevRequest {
             bmRequestType: REQUEST_TYPE_GET,
             bRequest: UAC2_CUR,
-            wValue: CS_SAM_FREQ_CONTROL << 8,
+            wValue: selector << 8,
             wIndex: (u16::from(self.native.clock_id) << 8)
                 | u16::from(self.native.control_interface),
-            wLength: 4,
+            wLength: N as u16,
             pData: value.as_mut_ptr().cast::<c_void>(),
             wLenDone: 0,
         };
@@ -560,11 +628,11 @@ impl Held {
             )?;
         }
         anyhow::ensure!(
-            request.wLenDone == 4,
+            request.wLenDone as usize == N,
             "short USB clock readback: {} bytes",
             request.wLenDone
         );
-        Ok(u32::from_le_bytes(value))
+        Ok(value)
     }
 
     /// Pipe references for the data and feedback endpoints, which only exist once the
@@ -597,10 +665,21 @@ impl Held {
                     continue;
                 }
                 if u32::from(direction) == sys::kUSBOut && number == self.native.out_endpoint {
+                    if interval != 1
+                        || (max_packet != self.native.max_packet
+                            && super::descriptors::packet_capacity(max_packet).ok()
+                                != Some(self.native.max_packet))
+                    {
+                        bail!(
+                            "{}: live USB output interval or packet size differs from the selected endpoint",
+                            self.name
+                        );
+                    }
                     data = Some(pipe);
                 } else if u32::from(direction) == sys::kUSBIn
                     && self.native.feedback_endpoint == Some(number | 0x80)
                 {
+                    anyhow::ensure!(max_packet == 4, "Unexpected native USB feedback size");
                     feedback = Some(pipe);
                 }
             }
@@ -627,34 +706,9 @@ impl Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        if self.owns_claim {
-            release_claimed_dac();
+        if let Err(error) = hand_back_dac(self) {
+            crate::diagnostics::output_error(format!("{error:#}"));
         }
-    }
-}
-
-/// The refs needed to hand one DAC back, kept where a signal handler can reach them.
-struct Claim {
-    device: DeviceRef,
-    control: InterfaceRef,
-    streaming: InterfaceRef,
-    name: String,
-}
-
-// SAFETY: the refs are only ever touched under CLAIMED, and `release_claimed_dac` takes the
-// entry before using them, so whichever thread wins releases each exactly once.
-unsafe impl Send for Claim {}
-
-static CLAIMED: Mutex<Option<Claim>> = Mutex::new(None);
-
-/// Hand the claimed DAC back to `usbaudiod`, if one is claimed.
-///
-/// `Held::drop` runs this on the normal path, but a signal handler has to call it too:
-/// `std::process::exit` runs no destructors, and a DAC that is never handed back stays
-/// missing from Core Audio until it is physically replugged.
-pub fn release_claimed_dac() {
-    if let Err(error) = hand_back_dac() {
-        crate::diagnostics::output_error(format!("{error:#}"));
     }
 }
 
@@ -674,22 +728,20 @@ fn handback_result(name: &str, result: Option<sys::IOReturn>) -> Result<()> {
     })
 }
 
-fn hand_back_dac() -> Result<()> {
-    let claimed = CLAIMED
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .take();
-    let Some(claim) = claimed else {
+fn hand_back_dac(claim: &mut Held) -> Result<()> {
+    if !std::mem::take(&mut claim.owns_claim) {
         return Ok(());
-    };
-    // SAFETY: every ref was created in `race`, and taking the entry above means this runs
-    // once for them.
+    }
+    // SAFETY: the owner has retired the stream and exclusively owns the
+    // three references. Clear ownership before any fallible cleanup.
     unsafe {
-        call!(claim.streaming, SetAlternateInterface, 0);
-        call!(claim.streaming, USBInterfaceClose);
+        let begin = Instant::now();
+        let reset = call!(claim.streaming, SetAlternateInterface, 0);
+        let streaming = call!(claim.streaming, USBInterfaceClose);
         call!(claim.streaming, Release);
-        call!(claim.control, USBInterfaceClose);
+        let control = call!(claim.control, USBInterfaceClose);
         call!(claim.control, Release);
+        let released = Instant::now();
 
         // Closing the interfaces is not enough on its own. usbaudiod only looks at a
         // device when it enumerates, so a device it lost stays lost: the DAC would
@@ -697,6 +749,13 @@ fn hand_back_dac() -> Result<()> {
         // through the normal matching path again and the daemon picks it back up.
         let result = reenumerate(claim.device);
         call!(claim.device, Release);
+        // Collect results after returning the device. Never pause between closing
+        // the interfaces and re-enumerating to format or persist a trace.
+        crate::diagnostics::handover::record(format_args!(
+            "usb_release reset={reset} streaming_close={streaming} control_close={control} close_us={} reenumerate={result:?} reenumerate_us={}",
+            released.duration_since(begin).as_micros(),
+            released.elapsed().as_micros()
+        ));
         handback_result(&claim.name, result)
     }
 }
@@ -1103,26 +1162,43 @@ unsafe fn interface_interface(node: sys::io_service_t) -> Option<InterfaceRef> {
 
 /// The active configuration descriptor, including every alternate setting.
 unsafe fn config_descriptor<'a>(device: DeviceRef) -> Option<&'a [u8]> {
-    let mut descriptor: sys::IOUSBConfigurationDescriptorPtr = ptr::null_mut();
-    // SAFETY: the descriptor is owned by IOKit and lives as long as the device interface.
+    // Configuration index zero need not be active on a multi-configuration device.
+    // SAFETY: descriptor storage belongs to the live device interface.
     unsafe {
-        if call!(
-            device,
-            GetConfigurationDescriptorPtr,
-            0,
-            &raw mut descriptor
-        ) != sys::kIOReturnSuccess as sys::IOReturn
-            || descriptor.is_null()
-        {
+        let mut count = 0;
+        if call!(device, GetNumberOfConfigurations, &raw mut count) != 0 {
             return None;
         }
-        let bytes = descriptor.cast::<u8>();
-        // wTotalLength sits at offset 2, little endian.
-        let total = u16::from_le_bytes([*bytes.add(2), *bytes.add(3)]) as usize;
-        if total < 9 {
+        let mut active = 0;
+        if count > 1 && (call!(device, GetConfiguration, &raw mut active) != 0 || active == 0) {
             return None;
         }
-        Some(std::slice::from_raw_parts(bytes, total))
+        for index in 0..count {
+            let mut descriptor: sys::IOUSBConfigurationDescriptorPtr = ptr::null_mut();
+            if call!(
+                device,
+                GetConfigurationDescriptorPtr,
+                index,
+                &raw mut descriptor
+            ) != 0
+                || descriptor.is_null()
+            {
+                return None;
+            }
+            let bytes = descriptor.cast::<u8>();
+            if *bytes < 9 || *bytes.add(1) != 2 {
+                return None;
+            }
+            if count > 1 && *bytes.add(5) != active {
+                continue;
+            }
+            let total = u16::from_le_bytes([*bytes.add(2), *bytes.add(3)]) as usize;
+            if total < 9 {
+                return None;
+            }
+            return Some(std::slice::from_raw_parts(bytes, total));
+        }
+        None
     }
 }
 
@@ -1145,6 +1221,10 @@ fn registry_string(service: sys::io_service_t, key: &str) -> Option<String> {
         if value.is_null() {
             return None;
         }
+        if sys::CFGetTypeID(value) != sys::CFStringGetTypeID() {
+            sys::CFRelease(value);
+            return None;
+        }
         let mut buffer = [0_i8; 256];
         let copied = sys::CFStringGetCString(
             value.cast(),
@@ -1165,38 +1245,32 @@ fn registry_string(service: sys::io_service_t, key: &str) -> Option<String> {
     }
 }
 
-/// Flatten a UAC2 range report into the discrete rates it allows.
-///
-/// A subrange with a resolution walks from min to max in steps; one with a zero resolution
-/// is a single rate, which is how clock sources usually report a fixed rate list.
+/// Only multiples of the CD/DAT base clocks up to the largest
+/// possible USB frame rate can be native DSD or DoP candidates. Check
+/// membership directly, even when a device reports billions of steps.
 fn parse_clock_ranges(report: &[u8]) -> Vec<u32> {
     let Some(count) = report.first_chunk::<2>().map(|n| u16::from_le_bytes(*n)) else {
         return Vec::new();
     };
     let mut rates = Vec::new();
-    for index in 0..count as usize {
-        let start = 2 + index * SUBRANGE_BYTES;
-        let Some(triple) = report.get(start..start + SUBRANGE_BYTES) else {
-            break;
-        };
+    for triple in report[2..]
+        .chunks_exact(SUBRANGE_BYTES)
+        .take(count as usize)
+    {
         let value = |at: usize| {
             u32::from_le_bytes([triple[at], triple[at + 1], triple[at + 2], triple[at + 3]])
         };
         let (min, max, step) = (value(0), value(4), value(8));
-        if step == 0 || min == max {
-            rates.push(min);
-            if max != min {
-                rates.push(max);
-            }
+        if min > max {
             continue;
         }
-        let mut rate = min;
-        while rate <= max {
-            rates.push(rate);
-            let Some(next) = rate.checked_add(step) else {
-                break;
-            };
-            rate = next;
+        for base in [44100, 48000] {
+            for n in 1..=6_144_000 / base {
+                let hz = base * n;
+                if hz >= min && hz <= max && (step == 0 || (hz - min) % step == 0) {
+                    rates.push(hz);
+                }
+            }
         }
     }
     rates.sort_unstable();
@@ -1277,12 +1351,70 @@ mod tests {
     }
 
     #[test]
+    fn wait_for_valid_clock_honors_cancellation_and_read_errors() {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut attempts = 0;
+        super::wait_for_clock(&cancel, || {
+            attempts += 1;
+            Ok(attempts == 2)
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert!(super::wait_for_clock(&cancel, || anyhow::bail!("read failed")).is_err());
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+        assert!(super::wait_for_clock(&cancel, || panic!()).is_err());
+    }
+
+    #[test]
     fn the_core_audio_name_and_the_usb_name_of_one_device_match_either_way_round() {
         assert!(names_match("Cayin RU7", "Cayin RU7 Playback"));
         assert!(names_match("Cayin RU7 Playback", "Cayin RU7"));
-        // The fragment a user would actually type.
-        assert!(names_match("Cayin RU7", "ru7"));
-        assert!(names_match("Cayin RU7", "CAYIN"));
+        assert!(!names_match("Cayin RU7", "ru7"));
+        assert!(!names_match("Studio DAC", "Studio DAC Pro"));
+        let dc = "AppleUSBAudioEngine:iBasso:iBasso DC-Elite:0x03120000:1";
+        assert!(super::matches_output(
+            "iBasso DC-Elite",
+            dc,
+            Some("iBasso"),
+            Some(0x03120000),
+            None
+        ));
+        assert!(!super::matches_output(
+            "iBasso DC-Elite",
+            dc,
+            Some("iBasso"),
+            Some(0x03130000),
+            None
+        ));
+        let studio = "AppleUSBAudioEngine:Studio:Converter:abc:3";
+        for (uid, maker, serial) in [
+            (studio, Some("Studio"), None),
+            (studio, Some("Other"), Some("abc")),
+            ("virtual", Some("Studio"), Some("abc")),
+        ] {
+            assert!(!super::matches_output(
+                "Converter",
+                uid,
+                maker,
+                Some(7),
+                serial
+            ));
+        }
+        let serial = "AppleUSBAudioEngine:Cayin:Cayin RU7:serial:1";
+        assert!(super::matches_output(
+            "Cayin RU7",
+            serial,
+            Some("Cayin"),
+            None,
+            Some("serial")
+        ));
+        assert!(!super::matches_output(
+            "Cayin RU7",
+            serial,
+            Some("Cayin"),
+            None,
+            Some("other")
+        ));
     }
 
     #[test]
@@ -1300,6 +1432,15 @@ mod tests {
             out.extend_from_slice(&field.to_le_bytes());
         }
         out
+    }
+
+    #[test]
+    fn fine_clock_steps_never_expand_to_billions_of_rates() {
+        let mut report = 1_u16.to_le_bytes().to_vec();
+        report.extend(subrange(1, u32::MAX, 1));
+        let rates = parse_clock_ranges(&report);
+        assert!(rates.contains(&705600) && rates.contains(&192000));
+        assert!(rates.len() < 300);
     }
 
     #[test]

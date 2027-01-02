@@ -1,11 +1,59 @@
 import AppKit
 import SwiftUI
 
+/// Keep the original rows and scroll position intact. Only publish changes
+/// when the playing heading crosses the top edge of the playlist.
+@MainActor final class PlayingAlbumPin: NSObject, ObservableObject {
+    @Published private(set) var pinned: UUID?
+    private(set) weak var table: NSTableView?
+    private var heading: AlbumDisclosure.Heading?
+    private var pending = false
+
+    func attach(_ table: NSTableView) {
+        guard self.table !== table, let clip = table.enclosingScrollView?.contentView else { return }
+        self.table = table
+        let center = NotificationCenter.default
+        center.removeObserver(self)
+        clip.postsBoundsChangedNotifications = true
+        table.postsFrameChangedNotifications = true
+        center.addObserver(self, selector: #selector(geometryChanged(_:)), name: NSView.boundsDidChangeNotification, object: clip)
+        center.addObserver(self, selector: #selector(geometryChanged(_:)), name: NSView.frameDidChangeNotification, object: table)
+        scheduleUpdate()
+    }
+
+    func follow(_ heading: AlbumDisclosure.Heading?) {
+        self.heading = heading
+        scheduleUpdate()
+    }
+
+    @objc private func geometryChanged(_ notification: Notification) {
+        if heading != nil { scheduleUpdate() }
+    }
+
+    private func scheduleUpdate() {
+        guard !pending else { return }
+        pending = true
+        DispatchQueue.main.async { [weak self] in self?.update() }
+    }
+
+    private func update() {
+        pending = false
+        var next: UUID?
+        if let table, let heading, heading.row < table.numberOfRows,
+           table.visibleRect.minY > table.rect(ofRow: heading.row).minY {
+            next = heading.id
+        }
+        if pinned != next { pinned = next }
+    }
+}
+
 /// Only the title handles local drags. The chevron, menu and track rows stay independent.
 struct AlbumDragTitle: NSViewRepresentable {
     let player: Player
     let album: AlbumGroup
     let disclosure: AlbumDisclosure
+    let pin: PlayingAlbumPin
+    let pinned: Bool
 
     func makeNSView(context: Context) -> TitleView { TitleView() }
     func updateNSView(_ view: TitleView, context: Context) { view.title = self }
@@ -13,6 +61,14 @@ struct AlbumDragTitle: NSViewRepresentable {
     final class TitleView: NSView {
         var title: AlbumDragTitle?
         private var origin: NSPoint?
+
+        override func scrollWheel(with event: NSEvent) {
+            if let title, title.pinned, let scroll = title.pin.table?.enclosingScrollView {
+                scroll.scrollWheel(with: event)
+            } else {
+                super.scrollWheel(with: event)
+            }
+        }
 
         // Keep the initial press when a title click or drag also activates the window.
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -35,7 +91,8 @@ struct AlbumDragTitle: NSViewRepresentable {
 
         override func mouseDragged(with event: NSEvent) {
             guard let origin, hypot(event.locationInWindow.x - origin.x, event.locationInWindow.y - origin.y) >= 4,
-                  let title, !title.player.busy, let scroll = enclosingScrollView,
+                  let title, !title.player.busy,
+                  let scroll = enclosingScrollView ?? title.pin.table?.enclosingScrollView,
                   let table = scroll.documentView as? NSTableView, let host = window?.contentView else { return }
             self.origin = nil
             let albums = title.player.albums

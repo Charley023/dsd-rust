@@ -4,13 +4,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::audio::AudioFormat;
+use crate::diagnostics::handover::record;
 use crate::dsd::DsdRate;
 use crate::engine::Repeat;
 use crate::output::hal::Volume;
 use crate::output::stream::{
-    Carrier, DOP_PCM_RATES, DeviceBusy, Output, Request, probe_dop_rate, supported_dop_rates,
+    Carrier, DOP_PCM_RATES, DeviceBusy, Output, Request, dop_layouts, probe_dop_rate,
 };
-use crate::output::usb::device::{Dac, Held};
+use crate::output::usb::device::Held;
 use crate::output::usb::session::NativeSession;
 use crate::output::{self, hal::Device};
 use crate::reader::tags::TrackTags;
@@ -26,6 +27,9 @@ const POLL: Duration = Duration::from_millis(20);
 /// A track gets this many goes at claiming a device that is still switching rate.
 const SETUP_ATTEMPTS: u32 = 4;
 const SETTLE: Duration = Duration::from_millis(300);
+/// Minimum interval from output release to setup for a different format.
+/// This is a settling policy, not a measurement of decoder lock.
+const FORMAT_CHANGE_GAP: Duration = Duration::from_secs(1);
 /// Bound the extra wait after an interrupted exclusive Core Audio session.
 const MAX_RESTART_WAIT: Duration = Duration::from_secs(1);
 /// How long to wait for a DAC to reappear in Core Audio after a native claim is released.
@@ -163,9 +167,17 @@ impl SeekPosition {
     }
 }
 
+/// The requested policy. The actual transport is published by the open session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DsdMode {
+    #[default]
+    Automatic,
+    DopOnly,
+    NativeOnly,
+}
+
 pub struct PlayOptions {
-    /// Restrict DSD to Core Audio DoP, leaving PCM and exclusive mode independent.
-    pub dop_only: bool,
+    pub dsd_mode: DsdMode,
     pub exclusive: bool,
     /// An explicit CLI override. Otherwise use the selected transport's default.
     pub buffer_ms: Option<u32>,
@@ -199,40 +211,46 @@ fn sleep_until_or_cancel(stop: &AtomicBool, deadline: Instant) -> Result<()> {
     }
 }
 
+/// An explicit Stop or queue replacement can precede opening the next file.
+/// A retained native claim updates this timestamp when actually handed back.
+#[derive(Clone, Copy)]
+struct PreviousOutput {
+    native: bool,
+    format: AudioFormat,
+    released: Instant,
+}
+
 /// The device a playlist plays to, resolved once: holding a device exclusively moves the
 /// system default elsewhere, so re-resolving between tracks would pick the wrong one.
 pub struct Target {
     pub device: Device,
-    uid: String,
+    pub(crate) uid: String,
     pub name: String,
-    /// Kept so the native USB path can resolve the same DAC: Core Audio and USB report
-    /// different names for one device, so only the user's own query matches both.
-    pub query: Option<String>,
     /// Read once, because `device` goes stale while the DAC is held natively and the rates
     /// are a property of the DAC rather than of the `AudioDeviceID` it happens to have.
-    dop_rates: Vec<u32>,
+    dop_rates: Vec<(u32, u32)>,
     /// DoP carrier rates the DAC's own clock claims that Core Audio does not advertise,
     /// waiting to be probed. A rate leaves this list the first time it is tried, so one the
     /// device turns down does not cost a probe again on every track.
     unprobed_rates: Option<Vec<u32>>,
     /// Unadvertised rates a probe proved the device accepts, which the stream choice has to
     /// be told about because they are in no format list it can read.
-    probed_rates: Vec<u32>,
-    /// The DAC claimed for native DSD, held between tracks. Handing it back re-enumerates
-    /// it, and the next claim would then have to race `usbaudiod` for a window that the
-    /// re-enumeration has already closed.
+    probed_rates: Vec<(u32, u16)>,
+    /// Keep the USB claim for compatible native starts only. Each handback
+    /// re-enumerates the device and requires racing usbaudiod on the next claim.
     pub dac: Option<Held>,
     /// Set once the native path has been taken, because claiming a DAC re-enumerates it and
     /// that retires the `AudioDeviceID` `device` names.
     stale: bool,
     /// QUEUE can release the old stream in a separate command before START.
     restart: Option<Restart>,
+    previous_output: Option<PreviousOutput>,
 }
 
 impl Target {
     pub fn resolve(query: Option<&str>) -> Result<Self> {
         let (device, name) = output::find_device(query)?;
-        let dop_rates = supported_dop_rates(&device);
+        let dop_rates = dop_layouts(&device);
         Ok(Self {
             unprobed_rates: None,
             probed_rates: Vec::new(),
@@ -240,15 +258,83 @@ impl Target {
             uid: device.uid()?,
             device,
             name,
-            query: query.map(str::to_owned),
             dac: None,
             stale: false,
             restart: None,
+            previous_output: None,
         })
+    }
+
+    /// Run before any rate probe or acquisition on either transport. The same
+    /// decoded format comparison also controls gapless joins in Sequence.
+    fn prepare_format(
+        &mut self,
+        next: AudioFormat,
+        mode: DsdMode,
+        stop: &AtomicBool,
+    ) -> Result<()> {
+        let Some(previous) = self.previous_output else {
+            return Ok(());
+        };
+        // Even at the same DSD rate, a policy change can move between
+        // Core Audio and USB. Wait before a possible clock-changing probe.
+        if previous.format == next {
+            let Some(dsd) = next.dsd() else { return Ok(()) };
+            let same_route = match mode {
+                DsdMode::NativeOnly => previous.native,
+                DsdMode::DopOnly => !previous.native,
+                DsdMode::Automatic => {
+                    let rate = dsd.rate.dop_pcm_rate();
+                    if self.known_dop(rate, dsd.channels) {
+                        !previous.native
+                    } else {
+                        previous.native
+                            && self
+                                .unprobed_rates
+                                .as_ref()
+                                .is_some_and(|rates| !rates.contains(&rate))
+                    }
+                }
+            };
+            if same_route {
+                return Ok(());
+            }
+        }
+
+        // Native-to-native rate changes also start from a fully released DAC.
+        self.release_dac()?;
+        let released = self
+            .previous_output
+            .context("Missing release timestamp after DAC handback")?
+            .released;
+        record(format_args!(
+            "format_change_wait from={:?} to={:?} elapsed_us={} minimum_us={} previous_native={} mode={mode:?}",
+            previous.format,
+            next,
+            released.elapsed().as_micros(),
+            FORMAT_CHANGE_GAP.as_micros(),
+            previous.native
+        ));
+        let result = sleep_until_or_cancel(stop, released + FORMAT_CHANGE_GAP);
+        record(format_args!(
+            "format_change_wait_end elapsed_us={} cancelled={}",
+            released.elapsed().as_micros(),
+            result.is_err()
+        ));
+        result?;
+        // The full gap covers the interrupted Core Audio restart budget too.
+        self.restart = None;
+        Ok(())
     }
 
     fn wait_for_restart(&mut self, stop: &AtomicBool) -> Result<()> {
         if let Some(previous) = self.restart {
+            record(format_args!(
+                "restart_wait elapsed_us={} prior_start_us={} restore_hz={}",
+                previous.released.elapsed().as_micros(),
+                previous.startup.as_micros(),
+                previous.original_rate
+            ));
             loop {
                 check_cancelled(stop)?;
                 if previous.ready(previous.released.elapsed(), |rate| {
@@ -262,26 +348,62 @@ impl Target {
                 }
                 thread::sleep(PARK);
             }
+            record(format_args!(
+                "restart_wait_end elapsed_us={}",
+                previous.released.elapsed().as_micros()
+            ));
             self.restart = None;
         }
         Ok(())
     }
 
-    /// True when this device can carry the file as DoP.
+    fn requires_native(
+        &mut self,
+        format: AudioFormat,
+        mode: DsdMode,
+        stop: &AtomicBool,
+    ) -> Result<bool> {
+        let Some(dsd) = format.dsd() else {
+            return Ok(false);
+        };
+        // A DoP probe can change the Core Audio clock or release a retained
+        // native claim. Skip the probe entirely when USB is required.
+        if mode == DsdMode::NativeOnly {
+            return Ok(true);
+        }
+        if self.carries_dop(dsd.rate, dsd.channels, stop)? {
+            return Ok(false);
+        }
+        anyhow::ensure!(
+            mode != DsdMode::DopOnly,
+            "{} cannot carry {format} over DoP. Choose another output or change DSD mode after stopping.",
+            self.name
+        );
+        Ok(true)
+    }
+
+    fn known_dop(&self, rate: u32, channels: u16) -> bool {
+        self.dop_rates
+            .iter()
+            .any(|&(hz, n)| hz == rate && n >= u32::from(channels))
+            || self.probed_rates.contains(&(rate, channels))
+    }
+
+    /// Carrier capacity alone cannot confirm that a DAC decodes DoP.
     ///
     /// A rate Core Audio does not advertise is not one the DAC has refused: the advertised
     /// list is an intersection that is sometimes narrower than the hardware. Where the DAC's
     /// clock claims the rate regardless, setting it and reading it back settles the question,
     /// and a DAC that answers yes skips the native path and the interface race behind it.
-    fn carries_dop(&mut self, rate: DsdRate, stop: &AtomicBool) -> Result<bool> {
+    fn carries_dop(&mut self, rate: DsdRate, channels: u16, stop: &AtomicBool) -> Result<bool> {
         let pcm_rate = rate.dop_pcm_rate();
-        if self.dop_rates.contains(&pcm_rate) || self.probed_rates.contains(&pcm_rate) {
+        if self.known_dop(pcm_rate, channels) {
             return Ok(true);
         }
         check_cancelled(stop)?;
         let unprobed = self
             .unprobed_rates
-            .get_or_insert_with(|| unadvertised_dop_rates(&self.name, &self.dop_rates));
+            .get_or_insert_with(|| unadvertised_dop_rates(&self.uid, &self.name, &self.dop_rates));
         check_cancelled(stop)?;
         if !unprobed.contains(&pcm_rate) {
             return Ok(false);
@@ -290,7 +412,13 @@ impl Target {
         // The probe goes through Core Audio, which cannot see a DAC this process is holding
         // for native DSD, so a claim carried over from an earlier track ends before it.
         self.restore_core_audio(stop)?;
-        let accepted = probe_dop_rate(&self.device, pcm_rate, stop)?;
+        if self.device.hog_owner().is_some() {
+            bail!(
+                "{} is in exclusive use. Close the other player before probing DoP",
+                self.name
+            );
+        }
+        let accepted = probe_dop_rate(&self.device, pcm_rate, channels, stop)?;
         check_cancelled(stop)?;
         if let Some(rates) = &mut self.unprobed_rates {
             rates.retain(|r| *r != pcm_rate);
@@ -302,7 +430,7 @@ impl Target {
             "{}: takes an unadvertised {pcm_rate} Hz DoP carrier",
             self.name
         );
-        self.probed_rates.push(pcm_rate);
+        self.probed_rates.push((pcm_rate, channels));
         Ok(true)
     }
 
@@ -333,7 +461,19 @@ impl Target {
     /// Hand a natively held DAC back to `usbaudiod`. Instant, because picking the device up
     /// again is left to whoever next needs it through Core Audio.
     pub fn release_dac(&mut self) -> Result<()> {
-        self.dac.take().map_or(Ok(()), Held::release)
+        let Some(held) = self.dac.take() else {
+            return Ok(());
+        };
+        record(format_args!(
+            "usb_handback_begin prior_device={} vid={:04x} pid={:04x}",
+            self.device.0, held.details.vendor, held.details.product
+        ));
+        let result = held.release();
+        if let Some(previous) = &mut self.previous_output {
+            previous.released = Instant::now();
+        }
+        record(format_args!("usb_handback_end ok={}", result.is_ok()));
+        result
     }
 
     /// Hand back any native claim and point `device` at the DAC again, ready for Core Audio.
@@ -348,21 +488,32 @@ impl Target {
             return Ok(());
         }
         let name = self.name.clone();
+        record(format_args!(
+            "hal_lookup_begin prior_device={}",
+            self.device.0
+        ));
+        let mut polls = 0;
         let deadline = Instant::now() + REATTACH_TIMEOUT;
         loop {
             check_cancelled(stop)?;
             // A device on its way out is still listed for a moment, but its streams are
             // already gone, so the rates it reports are what says it is really back.
+            polls += 1;
             if let Ok((device, found)) = output::find_device(Some(&self.uid))
                 && device.uid().is_ok_and(|uid| uid == self.uid)
                 && device.output_streams().is_ok_and(|s| !s.is_empty())
             {
+                record(format_args!(
+                    "hal_rediscovered device={} polls={polls} uid_match=true",
+                    device.0
+                ));
                 self.device = device;
                 self.name = found;
                 self.stale = false;
                 return Ok(());
             }
             if Instant::now() >= deadline {
+                record(format_args!("hal_lookup_timeout polls={polls}"));
                 bail!("{name} has not come back to Core Audio since it was handed back");
             }
             thread::sleep(SETTLE);
@@ -377,11 +528,8 @@ impl Target {
 /// setting at a rate its clock reaches drops out of that intersection. The clock's own RANGE
 /// report is the second opinion, and the only rates worth the cost of a probe are the ones
 /// the two disagree on.
-fn unadvertised_dop_rates(name: &str, advertised: &[u32]) -> Vec<u32> {
-    let Ok(dacs) = Dac::discover() else {
-        return Vec::new();
-    };
-    let Some(dac) = dacs.iter().find(|dac| dac.matches(name)) else {
+fn unadvertised_dop_rates(uid: &str, name: &str, advertised: &[(u32, u32)]) -> Vec<u32> {
+    let Ok(dac) = output::usb::session::find_dac(uid, name, None) else {
         return Vec::new();
     };
     let clock = match dac.clock_rates() {
@@ -393,7 +541,7 @@ fn unadvertised_dop_rates(name: &str, advertised: &[u32]) -> Vec<u32> {
     };
     let mut rates = Vec::new();
     for rate in DOP_PCM_RATES {
-        if clock.contains(&rate) && !advertised.contains(&rate) {
+        if clock.contains(&rate) && !advertised.iter().any(|&(hz, _)| hz == rate) {
             rates.push(rate);
         }
     }
@@ -537,7 +685,7 @@ impl Session {
             },
             exclusive: options.exclusive,
             buffer_frames: options.buffer_frames,
-            allow_unadvertised_rate: target.probed_rates.contains(&pcm_rate),
+            allow_unadvertised_rate: target.probed_rates.contains(&(pcm_rate, format.channels())),
         };
         let mut output = Output::open(device, &request, consumer, stop)
             .with_context(|| format!("{} cannot play {format}", target.name))?;
@@ -598,6 +746,13 @@ impl Session {
                 .and_then(|()| bail!("audio reader stopped before Core Audio started"));
             return with_handback(failure, output.close());
         }
+        record(format_args!(
+            "prefill_complete stream_id={} queued_frames={}",
+            device.stream_id,
+            feed.frames_written
+                .load(Ordering::Relaxed)
+                .saturating_sub(initial_frame)
+        ));
         let starting = Instant::now();
         if let Err(error) = output.start(stop) {
             let failure = with_handback(Err(error), stop_reader(&feeder_stop, feeder));
@@ -629,10 +784,19 @@ impl Session {
     ) -> Result<Self> {
         let mut last = None;
         for attempt in 1..=SETUP_ATTEMPTS {
+            record(format_args!(
+                "hal_setup attempt={attempt} device={}",
+                target.device.0
+            ));
             let error = match Self::open(sequence, target, options, stop, seconds) {
                 Ok(session) => return Ok(session),
                 Err(error) => error,
             };
+            record(format_args!(
+                "hal_setup_failed attempt={attempt} cancelled={} cleanup_failed={}",
+                error.is::<PlaybackCancelled>(),
+                error.is::<crate::output::stream::CleanupFailure>()
+            ));
             let Some(busy) = error.downcast_ref::<DeviceBusy>() else {
                 return Err(error);
             };
@@ -763,9 +927,7 @@ pub enum Playback {
 }
 
 impl Playback {
-    /// Open `track`. PCM and DSD alike go through Core Audio at the rate the recording
-    /// wants; only a DAC whose PCM rates cannot carry a DSD file as DoP takes the native
-    /// path, where 32 DSD bits ride in each frame instead of 16.
+    /// PCM always uses Core Audio. DSD follows the worker's selected policy.
     pub fn open_at(
         tracks: &[TrackRef],
         index: usize,
@@ -776,8 +938,22 @@ impl Playback {
         seconds: f64,
     ) -> Result<Self> {
         let track = tracks[index].clone();
+        record(format_args!(
+            "opening index={index} device={} native_held={} stale={} dsd_mode={:?}",
+            target.device.0,
+            target.dac.is_some(),
+            target.stale,
+            options.dsd_mode
+        ));
         crate::diagnostics::opening(&track, index, &target.name);
-        let format = prepare_reader(stop, move || Ok(reader::open(&track)?.format()))?;
+        let prepared = prepare_reader(stop, move || reader::open(&track))?;
+        let format = prepared.format();
+        record(format_args!(
+            "source channels={} dsd_hz={} core_audio_hz={}",
+            format.channels(),
+            format.dsd().map_or(0, |dsd| dsd.rate.hz()),
+            format.carrier_rate()
+        ));
         if let Some(dsd) = format.dsd() {
             anyhow::ensure!(
                 dsd.rate.hz() > 0 && dsd.rate.hz() % 16 == 0,
@@ -785,17 +961,18 @@ impl Playback {
                 dsd.rate
             );
         }
+        target.prepare_format(format, options.dsd_mode, stop)?;
         let sequence = Sequence::new(tracks, index, repeat);
+        sequence.prepare(prepared);
         if target.stale && target.dac.is_none() {
             target.restore_core_audio(stop)?;
         }
-        let carried_as_dop = match format.dsd() {
-            // PCM is carried by locking the device to the file's own sample rate, which every
-            // DAC that plays the rate at all can do.
-            None => true,
-            Some(dsd) => target.carries_dop(dsd.rate, stop)?,
-        };
-        if carried_as_dop {
+        if !target.requires_native(format, options.dsd_mode, stop)? {
+            record(format_args!(
+                "route carrier={} requested_hz={}",
+                format.carrier_name(),
+                format.carrier_rate()
+            ));
             // Core Audio cannot see a DAC this process is holding for native DSD, so a claim
             // carried over from an earlier track ends here.
             target.restore_core_audio(stop)?;
@@ -805,11 +982,6 @@ impl Playback {
             let session = Session::open_retrying(&sequence, target, options, stop, seconds)?;
             return Ok(Self::CoreAudio(Box::new(session)));
         }
-        anyhow::ensure!(
-            !options.dop_only,
-            "{} cannot carry {format} over DoP. Turn on “Allow Native DSD” or choose another output.",
-            target.name
-        );
         // The native path takes both audio interfaces away from usbaudiod for the whole
         // track, which is heavier than hog mode and cannot be shared. Say so rather than
         // quietly doing the opposite of what was asked.
@@ -819,18 +991,31 @@ impl Playback {
         );
         if !options.exclusive {
             bail!(
-                "{} cannot carry {format} over DoP, and the native DSD path always claims the \
-                 device exclusively; drop --shared to play this file",
+                "Native DSD requires exclusive access to {} for {format}. Drop --shared to play this file.",
                 target.name
             );
         }
         if options.buffer_frames.is_some() {
             warn!("--buffer-frames sizes the Core Audio buffer, so it does not apply natively");
         }
+        if target.dac.is_none() && target.device.hog_owner().is_some() {
+            bail!(
+                "{} is in exclusive use. Close the other player before native DSD playback",
+                target.name
+            );
+        }
         // Even a claim that fails may have re-enumerated the DAC, so Core Audio has to look
         // it up again before anything goes back over DoP.
         target.stale = true;
+        record(format_args!(
+            "route carrier=native reused={}",
+            target.dac.is_some()
+        ));
         let session = NativeSession::open(&sequence, target, options.buffer_ms, stop, seconds)?;
+        record(format_args!(
+            "native_started stream_id={} frame_hz={}",
+            session.stream_id, session.info.frame_rate
+        ));
         Ok(Self::Native(Box::new(session)))
     }
 
@@ -866,12 +1051,22 @@ impl Playback {
         self.segment(self.raw_progress().frames_played).info
     }
 
+    pub fn insertion_index(&self) -> usize {
+        match self {
+            Self::Native(session) => session.committed_index(),
+            Self::CoreAudio(_) => self.index(),
+        }
+    }
+
     pub fn edit(
         &self,
         tracks: &[TrackRef],
         previous: &[Option<usize>],
         repeat: Repeat,
     ) -> Result<()> {
+        if let Self::Native(session) = self {
+            return session.edit(tracks, previous, repeat);
+        }
         // The worker selected the occurrence at command dispatch. The output clock may
         // have ticked since then, so keep that same occurrence while remapping its index.
         let segment = self.sequence().current();
@@ -940,6 +1135,12 @@ impl Playback {
         match self {
             Self::Native(s) => s.failure(),
             Self::CoreAudio(s) => {
+                if s.output.state.layout_failed.load(Ordering::Acquire) {
+                    return Some(format!(
+                        "{}: Core Audio output layout changed during playback. Check the DAC and press Play to retry",
+                        s.device.name
+                    ));
+                }
                 let ticks = s.output.state.callbacks.load(Ordering::Relaxed);
                 let (previous, since) = s.heartbeat.get();
                 if ticks != previous {
@@ -996,7 +1197,12 @@ impl Playback {
 
     /// Stop playing and give the target its DAC back, so the next track finds it held.
     pub fn finish(self, target: &mut Target) -> Result<()> {
-        match self {
+        let native = matches!(&self, Self::Native(_));
+        let format = match &self {
+            Self::CoreAudio(session) => session.track.format,
+            Self::Native(session) => AudioFormat::Dsd(session.info.format),
+        };
+        let result = match self {
             Self::CoreAudio(session) => {
                 // A drained stream advances automatically. Only an interrupted
                 // stream needs time after finish drops the exclusive output.
@@ -1014,11 +1220,26 @@ impl Playback {
                 result
             }
             Self::Native(session) => {
+                record(format_args!(
+                    "native_finish_begin stream_id={} frame_hz={}",
+                    session.stream_id, session.info.frame_rate
+                ));
                 let (dac, result) = session.finish();
+                record(format_args!(
+                    "native_finish_end ok={} held={}",
+                    result.is_ok(),
+                    dac.is_some()
+                ));
                 target.dac = dac;
                 result
             }
-        }
+        };
+        target.previous_output = Some(PreviousOutput {
+            native,
+            format,
+            released: Instant::now(),
+        });
+        result
     }
 }
 
@@ -1325,7 +1546,12 @@ pub(crate) mod tests {
             ready.recv_timeout(Duration::from_secs(2)).unwrap();
             let result = session.seek(SeekPosition::Absolute(0.0));
             assert!(result.unwrap_err().is::<PlaybackCancelled>());
-            session.finish().unwrap();
+            let mut target = offline_target();
+            let format = session.track.format;
+            Playback::CoreAudio(Box::new(session))
+                .finish(&mut target)
+                .unwrap();
+            assert_eq!(target.previous_output.unwrap().format, format);
             send.send(()).unwrap();
             assert_eq!(calls(), ["stop", "destroy"]);
             owner.join().unwrap();
@@ -1338,14 +1564,58 @@ pub(crate) mod tests {
             device: Device(0),
             uid: "absent".into(),
             name: "absent".into(),
-            query: None,
             dop_rates: vec![],
             unprobed_rates: None,
             probed_rates: vec![],
             dac: None,
             stale: true,
             restart: None,
+            previous_output: None,
         }
+    }
+
+    #[test]
+    fn dsd_modes_respect_the_carrier_and_leave_pcm_alone() {
+        use super::*;
+        use DsdMode::*;
+        let mut target = offline_target();
+        let stop = AtomicBool::new(false);
+        target.dop_rates = vec![(176_400, 2), (352_800, 2), (705_600, 2)];
+        target.unprobed_rates = Some(vec![]);
+        for hz in [2_822_400, 5_644_800, 11_289_600] {
+            let dsd = stereo_dsd(hz);
+            assert!(!target.requires_native(dsd, Automatic, &stop).unwrap());
+            assert!(!target.requires_native(dsd, DopOnly, &stop).unwrap());
+            assert!(target.requires_native(dsd, NativeOnly, &stop).unwrap());
+        }
+        let fast = stereo_dsd(22_579_200);
+        assert!(target.requires_native(fast, Automatic, &stop).unwrap());
+        assert!(target.requires_native(fast, NativeOnly, &stop).unwrap());
+        assert!(target.requires_native(fast, DopOnly, &stop).is_err());
+        let pcm = AudioFormat::Pcm(crate::audio::PcmFormat {
+            rate: 96_000,
+            bits: 24,
+            channels: 2,
+        });
+        for mode in [Automatic, DopOnly, NativeOnly] {
+            assert!(!target.requires_native(pcm, mode, &stop).unwrap());
+        }
+    }
+
+    #[test]
+    fn native_only_skips_even_unadvertised_dop_probes() {
+        use super::*;
+        let mut target = offline_target();
+        target.unprobed_rates = Some(vec![176_400]);
+        // A probe on this stale target would attempt HAL rediscovery.
+        let stop = AtomicBool::new(true);
+        assert!(
+            target
+                .requires_native(stereo_dsd(2_822_400), DsdMode::NativeOnly, &stop)
+                .unwrap()
+        );
+        assert_eq!(target.unprobed_rates, Some(vec![176_400]));
+        assert!(target.stale);
     }
 
     #[test]
@@ -1358,12 +1628,26 @@ pub(crate) mod tests {
         std::fs::write(&path, file).unwrap();
         let mut target = offline_target();
         target.stale = false;
-        target.dop_rates = vec![705_600];
+        target.dop_rates = vec![(705_600, 2), (192_000, 2)];
         target.unprobed_rates = Some(vec![]);
         let stop = Arc::new(AtomicBool::new(false));
-        assert!(target.carries_dop(DsdRate::new(11_289_600), &stop).unwrap());
+        assert!(
+            target
+                .carries_dop(DsdRate::new(11_289_600), 2, &stop)
+                .unwrap()
+        );
+        assert!(
+            !target
+                .carries_dop(DsdRate::new(11_289_600), 6, &stop)
+                .unwrap()
+        );
+        assert!(
+            target
+                .carries_dop(DsdRate::new(3_072_000), 2, &stop)
+                .unwrap()
+        );
         let options = PlayOptions {
-            dop_only: true,
+            dsd_mode: DsdMode::DopOnly,
             exclusive: true,
             buffer_ms: None,
             buffer_frames: None,
@@ -1382,10 +1666,203 @@ pub(crate) mod tests {
             .expect("DoP cannot carry this rate")
             .to_string();
         assert!(
-            error.contains("DSD512") && error.contains("Allow Native DSD"),
+            error.contains("DSD512") && error.contains("DSD mode"),
             "{error}"
         );
         assert!(!target.stale && target.dac.is_none());
+    }
+
+    fn stereo_dsd(rate: u32) -> crate::audio::AudioFormat {
+        crate::audio::AudioFormat::Dsd(crate::dsd::DsdFormat {
+            rate: crate::dsd::DsdRate::new(rate),
+            channels: 2,
+        })
+    }
+
+    #[test]
+    fn format_gap_precedes_native_routing_even_after_queue_replacement() {
+        use super::*;
+        let dir = crate::test_dir::tempdir().unwrap();
+        let (track, _) = crate::sequence::tests::fixture(dir.path(), "512.dsf", 64, 22_579_200, 2);
+        let mut target = offline_target();
+        target.stale = false;
+        target.unprobed_rates = Some(vec![]);
+        let released = Instant::now();
+        target.previous_output = Some(PreviousOutput {
+            native: false,
+            format: stereo_dsd(2_822_400),
+            released,
+        });
+        // DoP-only rejects this synthetic track before any actual USB access.
+        let result = Playback::open_at(
+            &[track],
+            0,
+            Repeat::Off,
+            &mut target,
+            &PlayOptions {
+                dsd_mode: DsdMode::DopOnly,
+                exclusive: true,
+                buffer_ms: None,
+                buffer_frames: None,
+            },
+            &Arc::default(),
+            0.0,
+        );
+        assert!(result.err().unwrap().to_string().contains("DSD mode"));
+        assert!(released.elapsed() >= FORMAT_CHANGE_GAP);
+        assert!(target.dac.is_none() && !target.stale);
+    }
+
+    #[test]
+    fn load_applies_new_policy_without_losing_the_last_release() {
+        use super::*;
+        let dir = crate::test_dir::tempdir().unwrap();
+        let (track, _) = crate::sequence::tests::fixture(dir.path(), "mode.dsf", 64, 22_579_200, 2);
+        let mut target = offline_target();
+        target.stale = false;
+        target.unprobed_rates = Some(vec![]);
+        let released = Instant::now();
+        target.previous_output = Some(PreviousOutput {
+            native: true,
+            format: stereo_dsd(22_579_200),
+            released,
+        });
+        let mut worker = crate::engine::Engine::spawn(
+            target,
+            PlayOptions {
+                dsd_mode: DsdMode::NativeOnly,
+                exclusive: true,
+                buffer_ms: None,
+                buffer_frames: None,
+            },
+        );
+        worker.load_at(vec![track], 0, 0.0, Some(DsdMode::DopOnly));
+        let status = worker.wait_status(&AtomicBool::new(false)).unwrap();
+        assert!(status.error.unwrap().contains("DSD mode"));
+        assert!(released.elapsed() >= FORMAT_CHANGE_GAP);
+        worker.shutdown().unwrap();
+    }
+
+    #[test]
+    fn format_change_uses_the_original_deadline_across_stop_and_replacement() {
+        use super::*;
+        let mut target = offline_target();
+        let stop = Arc::new(AtomicBool::new(false));
+        let slow = stereo_dsd(2_822_400);
+        let released = Instant::now();
+        target.previous_output = Some(PreviousOutput {
+            native: false,
+            format: stereo_dsd(22_579_200),
+            released,
+        });
+        let cancel = stop.clone();
+        let thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(25));
+            cancel.store(true, Ordering::Release);
+        });
+        assert!(
+            target
+                .prepare_format(slow, DsdMode::DopOnly, &stop)
+                .unwrap_err()
+                .is::<PlaybackCancelled>()
+        );
+        thread.join().unwrap();
+        assert_eq!(target.previous_output.unwrap().released, released);
+        stop.store(false, Ordering::Release);
+        // Simulate the time spent stopped or opening the new source.
+        target.previous_output.as_mut().unwrap().released -= FORMAT_CHANGE_GAP;
+        let start = Instant::now();
+        target
+            .prepare_format(slow, DsdMode::DopOnly, &stop)
+            .unwrap();
+        assert!(start.elapsed() < FORMAT_CHANGE_GAP);
+    }
+
+    #[test]
+    fn route_changes_wait_even_at_the_same_rate() {
+        use super::*;
+        let mut target = offline_target();
+        let format = stereo_dsd(2_822_400);
+        let cancelled = AtomicBool::new(true);
+        target.dop_rates.push((176_400, 2));
+        for native in [false, true] {
+            target.previous_output = Some(PreviousOutput {
+                native,
+                format,
+                released: Instant::now(),
+            });
+            for mode in [DsdMode::Automatic, DsdMode::NativeOnly, DsdMode::DopOnly] {
+                let wait = native != (mode == DsdMode::NativeOnly);
+                assert_eq!(
+                    target.prepare_format(format, mode, &cancelled).is_err(),
+                    wait
+                );
+            }
+        }
+        target.dop_rates.clear();
+        assert!(
+            target
+                .prepare_format(format, DsdMode::Automatic, &cancelled)
+                .is_err()
+        );
+        target.unprobed_rates = Some(vec![]);
+        target
+            .prepare_format(format, DsdMode::Automatic, &cancelled)
+            .unwrap();
+    }
+
+    #[test]
+    fn unchanged_transport_only_needs_a_gap_for_a_changed_format() {
+        use super::*;
+        let mut target = offline_target();
+        let stereo = stereo_dsd(2_822_400);
+        let stop = AtomicBool::new(false);
+        let start = Instant::now();
+        target
+            .prepare_format(stereo, DsdMode::DopOnly, &stop)
+            .unwrap();
+        target.previous_output = Some(PreviousOutput {
+            native: false,
+            format: stereo,
+            released: start,
+        });
+        target
+            .prepare_format(stereo, DsdMode::DopOnly, &stop)
+            .unwrap();
+        assert!(start.elapsed() < FORMAT_CHANGE_GAP);
+
+        // A cancelled wait must return before any device lookup or rate probe.
+        stop.store(true, Ordering::Release);
+        let pcm = crate::audio::PcmFormat {
+            channels: 2,
+            rate: 176_400,
+            bits: 24,
+        };
+        let surround = AudioFormat::Dsd(crate::dsd::DsdFormat {
+            channels: 6,
+            ..stereo.dsd().unwrap()
+        });
+        for (from, to) in [
+            (stereo_dsd(11_289_600), stereo),
+            (stereo, surround),
+            (stereo, AudioFormat::Pcm(pcm)),
+            (
+                AudioFormat::Pcm(pcm),
+                AudioFormat::Pcm(crate::audio::PcmFormat { bits: 16, ..pcm }),
+            ),
+        ] {
+            target.previous_output = Some(PreviousOutput {
+                native: false,
+                format: from,
+                released: start,
+            });
+            assert!(
+                target
+                    .prepare_format(to, DsdMode::DopOnly, &stop)
+                    .unwrap_err()
+                    .is::<PlaybackCancelled>()
+            );
+        }
     }
 
     #[test]
@@ -1546,7 +2023,7 @@ pub(crate) mod tests {
         crate::engine::Engine::spawn(
             offline_target(),
             PlayOptions {
-                dop_only: false,
+                dsd_mode: DsdMode::Automatic,
                 exclusive: true,
                 buffer_ms: Some(10),
                 buffer_frames: None,

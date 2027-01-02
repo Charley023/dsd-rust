@@ -24,6 +24,7 @@ struct Bus {
     clock_reads: usize,
     fail_clock_read: Option<usize>,
     reject_feedback: bool,
+    feedback_word: Option<u32>,
     attempts: Vec<(u64, i64)>,
     accepted: VecDeque<(*mut c_void, sys::IOAsyncCallback1)>,
 }
@@ -57,11 +58,11 @@ unsafe extern "C" fn sample_bus(
 unsafe extern "C" fn read_feedback(
     _: *mut c_void,
     _: u8,
-    _: *mut c_void,
+    data: *mut c_void,
     frame: u64,
     _: u32,
     _: u32,
-    _: *mut sys::IOUSBLowLatencyIsocFrame,
+    packets: *mut sys::IOUSBLowLatencyIsocFrame,
     callback: sys::IOAsyncCallback1,
     token: *mut c_void,
 ) -> sys::IOReturn {
@@ -70,6 +71,15 @@ unsafe extern "C" fn read_feedback(
         b.now_us += b.feedback_delay_us.unwrap_or_default();
         if b.reject_feedback {
             return -1;
+        }
+        if let Some(word) = b.feedback_word {
+            // SAFETY: the simulated pipe owns a four-byte buffer per frame
+            // and the frame list until the queued callback returns it.
+            unsafe {
+                data.cast::<[u8; 4]>().write(word.to_le_bytes());
+                (*packets).frStatus = 0;
+                (*packets).frActCount = 4;
+            }
         }
         b.accepted.push_back((token, callback));
         0
@@ -327,7 +337,7 @@ fn the_failed_schedule_reaches_one_private_playback_report() {
 
 #[test]
 fn isolated_gap_does_not_reproduce_the_deadline() {
-    for rate in [352_800, 705_600] {
+    for rate in [88_200, 176_400, 352_800, 705_600] {
         assert_eq!(replay(rate, true, -128_000, LAST_GAP_US, 0), (61_196, 0));
         assert_eq!(replay(rate, true, -128_000, 89_713, 0), (38_287, 0));
     }
@@ -432,7 +442,7 @@ fn prime_with_feedback(bus: Bus, rate: usize, check: impl FnOnce(&Engine, &Bus))
 fn first_audio_window_follows_feedback_submission_even_when_the_call_outlasts_start_lead() {
     // Observed DSD512 first feedback submission took 12,048 microseconds.
     // The mock advances time, never forces a rejection for this case.
-    for rate in [352_800, 705_600] {
+    for rate in [88_200, 176_400, 352_800, 705_600] {
         for (delay, first) in [(12_048, 53_505_682), (0, 53_505_670), (9_000, 53_505_679)] {
             prime_with_feedback(
                 Bus {
@@ -519,6 +529,41 @@ fn feedback_failure_preserves_error_and_skips_all_audio() {
 }
 
 #[test]
+fn startup_needs_a_successful_transfer_and_valid_explicit_feedback() {
+    for valid in [false, true] {
+        BUS.set(Bus {
+            feedback_word: Some(if valid {
+                (352800.0 / 8000.0 * 65536.0) as u32
+            } else {
+                0
+            }),
+            feedback_delay_us: Some(0),
+            ..Default::default()
+        });
+        with_engine(352800, true, |engine| {
+            let mut data = [0u8; 4 * UFRAMES_PER_XFER];
+            let mut frames = [sys::IOUSBLowLatencyIsocFrame::default(); UFRAMES_PER_XFER];
+            engine.feedback_pipe = Some(2);
+            engine.feedback = Some(Slot {
+                data: data.as_mut_ptr().cast(),
+                frames: frames.as_mut_ptr(),
+                audio_frames: 0,
+            });
+            engine.prime();
+            callback(14_000);
+            assert!(!engine.state.usb_start.ready(true));
+            callback(14_000);
+            assert_eq!(engine.state.usb_start.ready(true), valid);
+            engine.running = false;
+            while BUS.with_borrow(|b| !b.accepted.is_empty()) {
+                callback(0);
+            }
+            assert_eq!(engine.in_flight.load(Ordering::Relaxed), 0);
+        });
+    }
+}
+
+#[test]
 fn output_without_feedback_samples_the_clock_only_once() {
     BUS.set(Bus {
         feedback_delay_us: Some(0),
@@ -526,11 +571,16 @@ fn output_without_feedback_samples_the_clock_only_once() {
     });
     with_engine(705600, true, |engine| {
         engine.prime();
+        assert!(engine.state.usb_start.submitted.get().is_some());
+        assert!(!engine.state.usb_start.ready(false));
         BUS.with_borrow(|b| {
             assert_eq!(b.clock_reads, 1);
             assert_eq!(b.attempts.len(), NUM_SLOTS);
             assert_eq!(b.attempts[0], (53_505_670, 10_000));
         });
+        callback(14_000);
+        assert!(engine.state.usb_start.ready(false));
+        assert!(!engine.state.usb_start.ready(true));
         engine.running = false;
         while BUS.with_borrow(|b| !b.accepted.is_empty()) {
             callback(0);
@@ -606,7 +656,7 @@ fn december_gap(rate: usize, depth: usize, extra_delay_us: i64) -> i64 {
 
 #[test]
 fn december_deadline_and_catch_up() {
-    for rate in [352_800, 705_600] {
+    for rate in [88_200, 176_400, 352_800, 705_600] {
         assert_eq!(december_gap(rate, 32, 0), -4993);
         assert_eq!(december_gap(rate, NUM_SLOTS, 0), 123_007);
         // A longer stall must still stop, never skip to a later frame.
@@ -616,7 +666,7 @@ fn december_deadline_and_catch_up() {
 
 #[test]
 fn pause_drains_only_submitted_audio_then_resume_and_seek_preserve_accounting() {
-    for rate in [352_800, 705_600] {
+    for rate in [88_200, 176_400, 352_800, 705_600] {
         BUS.set(Bus {
             feedback_delay_us: Some(0),
             ..Default::default()
