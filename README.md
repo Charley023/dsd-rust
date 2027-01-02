@@ -33,10 +33,6 @@ Build 26 · macOS 13 or later · 2.45 MiB · [Release notes](docs/releases/0.1.9
   submitted to the DAC. If the next track is already buffered for USB output,
   your selection follows it.
 
-> **iBasso DC-Elite** — Select **DoP only** before listening. Switching to
-> native DSD512 can produce harsh output. The one-second delay has yet to
-> be verified on hardware for this issue.
-
 ## Install
 
 1. Quit any running copy of Rust in Peace or DSD Player.

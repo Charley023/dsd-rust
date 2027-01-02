@@ -21,7 +21,7 @@ Compare the baseline executable hash with the value in [DEVELOPMENT_STATUS.md](D
 
 The normal test suite exercises same-rate transport changes, mode changes on a stopped worker, alternate settings in different orders, relocated endpoints, malformed layouts, identity mismatches, optional clock validity, and simulated USB feedback and completions. The Swift checks cover playlist mutations and a local SACD thumbnail while embedded reads are queued. CI runs the offscreen playlist table test.
 
-The listening hold below still applies. On an isolated bench, inspect `usb_clock` and `usb_start` in the handover log. Times for first submission, output completion and valid feedback are relative to worker dispatch. An absent feedback timestamp is expected for an output without a feedback pipe. Compare against an independent capture before drawing conclusions about the DAC. Build 26 changes `native_started` to follow transfer acknowledgement, so its timestamp has a different meaning from build 22.
+On an isolated bench, inspect `usb_clock` and `usb_start` in the handover log. Times for first submission, output completion and valid feedback are relative to worker dispatch. An absent feedback timestamp is expected for an output without a feedback pipe. Compare against an independent capture before drawing conclusions about the DAC. Build 26 changes `native_started` to follow transfer acknowledgement, so its timestamp has a different meaning from build 22.
 
 ## Build 24 playlist covers during playback
 
@@ -29,15 +29,13 @@ The offscreen check renders six initially uncached SACD thumbnails with simulate
 
 ## Build 23 format changes
 
-The [listening hold](#build-22-handover-diagnostics) remains in effect. The offline tests exercise the one-second deadline before route selection, cancellation, elapsed idle time, format comparison, and output closure. A synthetic stereo DSD64 sequence crosses SACD ISO (DST) → DSF → SACD ISO at both 16 and 32 bits per carrier word. It checks each channel bit and the position of each track change.
+The offline tests exercise the one-second deadline before route selection, cancellation, elapsed idle time, format comparison, and output closure. A synthetic stereo DSD64 sequence crosses SACD ISO (DST) → DSF → SACD ISO at both 16 and 32 bits per carrier word. It checks each channel bit and the position of each track change.
 
 For isolated bench validation only, compare DSD64 ↔ DSD512 and DSD256 → DSD64, both by direct replacement and by natural advancement. Include a native-to-native rate change on a device that supports two such rates. Check successful release before setup, at least 1,000,000 µs elapsed at an uncancelled `format_change_wait_end`, and a fresh claim for changed native formats. A Stop during the wait must prevent startup. A matching ISO/DSF queue should retain the stream ID without a format wait. Measure physical output separately.
 
 ## Build 22 handover diagnostics
 
-**Use DoP only on the DC-Elite.** Switching to native DSD512 can produce harsh output. This guidance supersedes older listening instructions for that path. Keep native transition tests on an isolated bench.
-
-For further investigation, verify a known synthetic payload offline. Instrument the native interface setting, clock readback and validity where available, first feedback, first submission and first completion. Reserve physical validation for an isolated bench with headphones, speakers and amplifiers disconnected. Correlate the USB payload with independent, suitably attenuated electrical capture. Compare idle starts, direct switches and explicit stops in both directions. A clean host trace alone cannot clear the hold.
+For further investigation, verify a known synthetic payload offline. Instrument the native interface setting, clock readback and validity where available, first feedback, first submission and first completion. Reserve physical validation for an isolated bench with headphones, speakers and amplifiers disconnected. Correlate the USB payload with independent, suitably attenuated electrical capture. Compare idle starts, direct switches and explicit stops in both directions. A host trace alone cannot confirm decoder lock.
 
 Use **Help → Show Diagnostic Logs in Finder**. Compare `DSD-Handover-*.log` and matching playback reports by PID, UTC origin and sequence. Check for `native_held=true` on direct replacement, `stop_requested` on the control, and a new HAL device ID after handback when applicable. Compare the intervals from `usb_handback_end` to `hal_rediscovered` and `AudioDeviceStart_begin`. The first successful poll bounds the rediscovery time. Check the requested and observed clocks, exclusive owner, each start status and `call_us`, and the post-close snapshot. Check the dropped-event count before drawing conclusions. The USB acquisition filename records save time and cannot date handback.
 
@@ -134,7 +132,7 @@ The Rust tests exercise error reports, permissions, retention, panic capture, gr
 1. In build 25 or later, check **Automatic**, **DoP only** and **Native only** at the minimum window width. Open the help beside **Experimental**. The mode stays locked during startup, playback and pause. Help remains available during steady playback and pause.
 2. Verify that stores with the old switch off restore DoP only. On or absent restores Automatic. Save and reopen each mode. Selecting a mode or restoring it must issue no playback command.
 3. Use the scripted Swift checks and offline Rust tests to verify automatic selection, explicit mode requests, same-worker policy changes and preservation of the release deadline, PCM independence and both unsupported and advertised DoP rates. The simulated USB schedule includes native DSD64, DSD128, DSD256 and DSD512.
-4. Keep the [DC-Elite listening hold](#build-22-handover-diagnostics). For isolated bench checks, compare the requested mode with the actual signal path and independently verify the output. Native DSD64 on a compatible DAC uses an 88,200 Hz word clock, compared with 176,400 Hz over DoP. Verify refusal without fallback when the chosen method is unavailable.
+4. For isolated bench checks, compare the requested mode with the actual signal path and independently verify the output. Native DSD64 on a compatible DAC uses an 88,200 Hz word clock, compared with 176,400 Hz over DoP. Verify refusal without fallback when the chosen method is unavailable.
 
 ## Native USB deadline regression
 

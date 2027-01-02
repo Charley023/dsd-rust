@@ -4,7 +4,9 @@
 
 The [release notes](releases/0.1.9.md) cover the DSD mode selector, one-second interval after releasing an incompatible output, native USB checks, queue edits, album covers and playlist scrolling. Compatible queued tracks continue on the same stream.
 
-Debug and release each passed 291 unit and 5 integration tests. Formatting, strict Clippy, the macOS build, Swift playlist and table checks, standalone checks and ad hoc signature verification passed. The verified disk image contains the tested application. See [testing](TESTING.md#build-26-hardening) for the distinction between host-side checks and independent hardware validation. Native format transitions still require isolated bench verification.
+Debug and release each passed 291 unit and 5 integration tests. Formatting, strict Clippy, the macOS build, Swift playlist and table checks, standalone checks and ad hoc signature verification passed. The verified disk image contains the tested application. See [testing](TESTING.md#build-26-hardening) for the distinction between host-side checks and independent hardware validation.
+
+The listener reported no audible issues when changing playback formats on the iBasso DC-Elite after the one-second interval was added. The exact sequence of rates and transports was not recorded for this test. The result supports keeping the interval. It does not isolate the cause or establish a minimum delay for other devices.
 
 ## Release 0.1.8 · December 30, 2026 · build 17
 
